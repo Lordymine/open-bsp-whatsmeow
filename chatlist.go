@@ -390,7 +390,7 @@ func (s *Server) handleChatJoin(w http.ResponseWriter, r *http.Request) {
 
 // roomFailed answers a write on a group WhatsApp did not make: its rate; no such
 // group; the account no admin there, or the group forbidding it; any other
-// refusal of WhatsApp's for good; else the link's.
+// refusal of WhatsApp's for good; else the link's, or one whose answer was lost.
 func roomFailed(w http.ResponseWriter, r *http.Request, chat string, err error) {
 	var iq *whatsmeow.IQError
 	switch {
@@ -473,7 +473,7 @@ func (s *Server) handleChatCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var info *types.GroupInfo
-	err := s.manager.limited(r.Context(), session, familyGroups, 0, func() (err error) {
+	err := s.manager.changing(r.Context(), session, familyGroups, func() (err error) {
 		info, err = s.manager.wireOf(session).CreateGroup(r.Context(), whatsmeow.ReqCreateGroup{Name: name, Participants: members})
 		return err
 	})
@@ -516,7 +516,7 @@ func (s *Server) handleChatRename(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	err := s.manager.limited(r.Context(), session, familyGroups, 0, func() error {
+	err := s.manager.changing(r.Context(), session, familyGroups, func() error {
 		return s.manager.wireOf(session).SetGroupName(r.Context(), jid, name)
 	})
 	if err != nil {
@@ -534,7 +534,7 @@ func (s *Server) handleChatLeave(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	err := s.manager.limited(r.Context(), session, familyGroups, 0, func() error {
+	err := s.manager.changing(r.Context(), session, familyGroups, func() error {
 		return s.manager.wireOf(session).LeaveGroup(r.Context(), jid)
 	})
 	if err != nil {
@@ -562,7 +562,7 @@ func (s *Server) handleChatAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var seats []types.GroupParticipant
-	err := s.manager.limited(r.Context(), session, familyGroups, 0, func() (err error) {
+	err := s.manager.changing(r.Context(), session, familyGroups, func() (err error) {
 		seats, err = s.manager.wireOf(session).UpdateGroupParticipants(r.Context(), jid, members, whatsmeow.ParticipantChangeAdd)
 		return err
 	})
@@ -613,7 +613,7 @@ func (s *Server) handleChatRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var gone []types.GroupParticipant
-	err = s.manager.limited(r.Context(), session, familyGroups, 0, func() (err error) {
+	err = s.manager.changing(r.Context(), session, familyGroups, func() (err error) {
 		gone, err = s.manager.wireOf(session).UpdateGroupParticipants(r.Context(), jid, seats, whatsmeow.ParticipantChangeRemove)
 		return err
 	})

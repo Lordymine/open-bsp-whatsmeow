@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -36,6 +37,11 @@ func (f *fakeWire) LeaveGroup(_ context.Context, jid types.JID) error {
 func (f *fakeWire) UpdateGroupParticipants(_ context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantChange) ([]types.GroupParticipant, error) {
 	f.count("UpdateGroupParticipants")
 	return f.seats(jid, changes, action)
+}
+
+func (f *fakeWire) SendAppState(context.Context, appstate.PatchInfo) error {
+	f.count("SendAppState")
+	return f.patch()
 }
 
 var (

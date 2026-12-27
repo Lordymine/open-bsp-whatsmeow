@@ -372,10 +372,6 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, session *Session, 
 		apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 		return
 	}
-	// every call to WhatsApp within the account's limits (limits.go)
-	limited := func(family callFamily, call func() error) error {
-		return s.manager.limited(r.Context(), session, family, 0, call)
-	}
 
 	switch req.Type {
 	case "message":
@@ -400,7 +396,7 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, session *Session, 
 		}
 
 		var resp whatsmeow.SendResponse
-		err = limited(familySend, func() (err error) {
+		err = s.manager.changing(r.Context(), session, familySend, func() (err error) {
 			resp, err = wire.SendMessage(r.Context(), chat, message, whatsmeow.SendRequestExtra{ID: messageID})
 			return err
 		})
@@ -445,9 +441,13 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, session *Session, 
 			ts, err := time.Parse(time.RFC3339, value)
 			return err == nil && time.Since(ts) <= time.Minute
 		}
+		// Neither has an answer to lose: one that fails never left.
+		say := func(call func() error) error {
+			return s.manager.limited(r.Context(), session, familySend, 0, call)
+		}
 
 		if recent("typing") {
-			if err := limited(familySend, func() error {
+			if err := say(func() error {
 				return session.Client.SendChatPresence(
 					r.Context(), chat, types.ChatPresenceComposing, types.ChatPresenceMediaText)
 			}); err != nil {
@@ -468,7 +468,7 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, session *Session, 
 				sender = addressJID(senderSegment)
 			}
 
-			if err := limited(familySend, func() error {
+			if err := say(func() error {
 				return session.Client.MarkRead(r.Context(), []types.MessageID{id}, time.Now(), chat, sender)
 			}); err != nil {
 				callFailed(w, r, err)
@@ -490,8 +490,8 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, session *Session, 
 			return
 		}
 		patch := appstate.BuildContact(chat.ToNonAD(), name, !req.Contact.Remove)
-		if err := limited(familySend, func() error {
-			return session.Client.SendAppState(r.Context(), patch)
+		if err := s.manager.changing(r.Context(), session, familySend, func() error {
+			return wire.SendAppState(r.Context(), patch)
 		}); err != nil {
 			callFailed(w, r, err)
 			return

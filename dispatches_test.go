@@ -167,7 +167,7 @@ func TestTheKeyedMessageIDSurvivesARestart(t *testing.T) {
 	st := openStore(t, path)
 	session, server := sendServer(t, st, wire)
 	dispatch := "/sessions/" + session.key().String() + "/dispatch"
-	if resp, data := dispatchCall(t, server, dispatch, "", "k-1", textTo("hola")); resp.StatusCode != http.StatusServiceUnavailable {
+	if resp, data := dispatchCall(t, server, dispatch, "", "k-1", textTo("hola")); resp.StatusCode != http.StatusGatewayTimeout {
 		t.Fatalf("a send that timed out: %d %s", resp.StatusCode, data)
 	}
 	// the process ends while it sends again

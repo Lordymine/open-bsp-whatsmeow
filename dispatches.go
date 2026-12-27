@@ -25,7 +25,7 @@ import (
 //   - a key answered 2xx or 422: the same answer, Idempotent-Replayed, nothing
 //     sent;
 //   - a key answered anything else (a 429 or a 503 among them): sent again,
-//     since nothing went out;
+//     since nothing went out, or, answered 504, since the id settles it;
 //   - a key sent with another body: 422 key_reused.
 //
 // WhatsApp's id for the message is derived from the session and the key, so a

@@ -33,6 +33,8 @@ type fakeWire struct {
 	create func(whatsmeow.ReqCreateGroup) (*types.GroupInfo, error)
 	seats  func(types.JID, []types.JID, whatsmeow.ParticipantChange) ([]types.GroupParticipant, error)
 	write  func(call string, group types.JID) error // a rename, a leave
+	patch  func() error                             // of the address book
+	down   bool                                     // no link
 }
 
 func (f *fakeWire) Download(_ context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error) {
@@ -58,7 +60,7 @@ func (f *fakeWire) asked(call string) int {
 	return f.calls[call]
 }
 
-func (f *fakeWire) IsConnected() bool { return true }
+func (f *fakeWire) IsConnected() bool { return !f.down }
 
 func (f *fakeWire) IsOnWhatsApp(_ context.Context, phones []string) ([]types.IsOnWhatsAppResponse, error) {
 	f.count("IsOnWhatsApp")
