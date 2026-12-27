@@ -13,9 +13,9 @@ import (
 )
 
 // Outbox is contract 1's push, how a batch reaches whatsapp-web-webhook (contract
-// 2's is the stream, posted: push.go). WhatsApp is told a message arrived once the handler is done with it (intake.go), and never sends it again
-// after: so the batch is written to bridge_outbox first, the handler returns, and
-// the post is the outbox's. A lane per session posts its rows oldest first and deletes
+// 2's is the stream, posted: push.go). WhatsApp is told a message arrived once the
+// handler is done with it (intake.go), and never sends it again after: so the batch
+// is written to bridge_outbox first, the handler returns, and the post is the outbox's. A lane per session posts its rows oldest first and deletes
 // each one the receiver took or refused for good; anything that may clear on its
 // own is posted again on DELIVERY_BACKOFF. The rows live in the session store,
 // so a restart resumes where the last process stopped.
@@ -520,7 +520,6 @@ const (
 
 // deliveryVerdict is what a post's answer says of its batch. Only a 4xx is about the
 // content. Every 5xx means later, whatever its number.
-
 func deliveryVerdict(err error) verdict {
 	if err == nil {
 		return delivered
