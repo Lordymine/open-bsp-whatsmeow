@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,7 +58,7 @@ func TestAPairingTheStoreRefusesLeavesTheSessionItsOwnerHad(t *testing.T) {
 	keys := pairedSealed(t, path, sealer, "org")
 	m, _ := startedBridge(t, path, sealer, time.Hour)
 	m.ackedRetry = []time.Duration{time.Millisecond}
-	m.unlinkWait = time.Nanosecond // WhatsApp does not answer in time
+	logsOut(m)
 	key := sessionKey{owner: "org", address: sealedNumber}
 	old := m.Get(key)
 	if err := m.store.SaveFilter(ctx, key.String(), ruleOf(t, `{"revision": "r1", "mode": "none"}`), nil); err != nil {
@@ -69,6 +70,9 @@ func TestAPairingTheStoreRefusesLeavesTheSessionItsOwnerHad(t *testing.T) {
 	}
 
 	refused := sealedPairing(t, m, "org", 2, ruleOf(t, `{"revision": "r2", "mode": "all"}`))
+	if !m.mayLink(refused.Pending, *refused.Client.Store.ID) {
+		t.Fatal("a code scanned in time links no device")
+	}
 	m.handleEvent(refused, &events.PairSuccess{ID: *refused.Client.Store.ID})
 	m.handleEvent(refused, &events.Connected{}) // its device's own connection comes all the same
 	if state := refused.Pending.state(); state.Status != "error" || state.Reason != pairRejected || state.Error == "" {
@@ -178,6 +182,9 @@ func TestACodeScannedInTimeCounts(t *testing.T) {
 		if state := pending.state(); state.Status != "paired" || state.Address != sealedNumber {
 			t.Errorf("the pairing is %+v, want paired", state)
 		}
+		if left := rows(t, m, "bridge_unheld"); len(left) != 0 {
+			t.Errorf("a session's device is one to log out: %v", left)
+		}
 	}
 }
 
@@ -215,18 +222,111 @@ func TestAStopWaitsForTheDeviceBeingLinked(t *testing.T) {
 	}
 }
 
+// logsOut has WhatsApp log out each device m asks it to, which drops it from the store,
+// and answers what was asked, a JID each.
+func logsOut(m *Manager) func() []string {
+	var mu sync.Mutex
+	var asked []string
+	m.unlinkWait = time.Millisecond // nothing here connects
+	m.wire = func(session *Session) waWire {
+		return &fakeWire{logout: func() error {
+			mu.Lock()
+			defer mu.Unlock()
+			asked = append(asked, session.Client.Store.ID.String())
+			return session.Client.Store.Delete(context.Background())
+		}}
+	}
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string{}, asked...)
+	}
+}
+
+// A device no session holds is logged out by the next start when its process did not:
+// one whose pairing the store refused or a kill cut between the scan and the save, and
+// one a new pairing replaced. The session its owner has goes on. Catches the phone
+// listing for good a device nobody reads, and the logout of one the bridge did not
+// leave: another program's, or one a session holds.
+func TestTheNextStartLogsOutWhatNoSessionHolds(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		ctx := context.Background()
+		sealer := &fileSealer{path: writeKey(t, t.TempDir(), "a")}
+		path := newStore()
+		pairedSealed(t, path, sealer, "org") // device 1
+		unreached := func(m *Manager) { m.unlinkWait = time.Millisecond }
+		m, _ := startedBridge(t, path, sealer, time.Hour, unreached)
+		m.ackedRetry = []time.Duration{}
+
+		replaces := sealedPairing(t, m, "org", 2, nil)
+		m.handleEvent(replaces, &events.PairSuccess{ID: *replaces.Client.Store.ID})
+		cut := sealedPairing(t, m, "org", 3, nil)
+		if !m.mayLink(cut.Pending, *cut.Client.Store.ID) {
+			t.Fatal("a code scanned in time links no device")
+		}
+		linkedDevice(t, m.store, ownNumber, 7) // of no pairing here
+		m.unlinking.Wait()
+		if left := rows(t, m, "whatsmeow_device"); len(left) != 4 {
+			t.Fatalf("the store holds %d devices, want the 4 no logout reached", len(left))
+		}
+
+		// under a sealer that does not open them they are left for later
+		m, _ = startedBridge(t, path, &fileSealer{path: writeKey(t, t.TempDir(), "b")}, time.Hour, unreached)
+		m.unlinking.Wait()
+		if left := rows(t, m, "whatsmeow_device"); len(left) != 4 {
+			t.Fatalf("the store holds %d devices, want the 4 whose keys do not open", len(left))
+		}
+
+		// v0.4.1 paired the number meanwhile, and was given a JID that was to be logged out
+		if err := markUnheldOn(ctx, m.store.DB, replaces.DeviceJID, "org"); err != nil {
+			t.Fatal(err)
+		}
+		var asked func() []string
+		m, dials := startedBridge(t, path, sealer, time.Hour, func(m *Manager) { asked = logsOut(m) })
+		m.unlinking.Wait()
+		got := asked()
+		sort.Strings(got)
+		if want := []string{sealedNumber + ":1@s.whatsapp.net", sealedNumber + ":3@s.whatsapp.net"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("logged out %v, want %v", got, want)
+		}
+		held := m.Get(sessionKey{owner: "org", address: sealedNumber})
+		if held == nil || held.DeviceJID != replaces.DeviceJID || dials.Load() != 3 {
+			t.Errorf("the session held is %+v, after %d dials", held, dials.Load())
+		}
+		if unheld, err := m.store.Unheld(ctx); err != nil || len(unheld) != 0 {
+			t.Errorf("still to log out: %v (%v)", unheld, err)
+		}
+	})
+}
+
+// A device is written down before it is linked, or it is not: a store that cannot take
+// it would not take its session. Catches one linked with nothing to say whose it is.
+func TestADeviceThatCannotBeWrittenDownIsNotLinked(t *testing.T) {
+	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
+	if _, err := m.store.DB.Exec(`create trigger refuse before insert on bridge_unheld
+		begin select raise(abort, 'refused'); end`); err != nil {
+		t.Fatal(err)
+	}
+	pending, links := scanned(t, m, server, nil)
+	if state := pending.state(); links || state.Status != "error" || state.Reason != pairRejected || state.Error != pairNotSaved {
+		t.Errorf("the device is linked: %v, and the pairing is %+v", links, state)
+	}
+	m.linking.Wait() // a stop has nothing to wait for
+}
+
 // A bridge that stops lets a device it is logging out go first: one whose pairing could
 // not be saved, or the one a new pairing replaced. Catches the logout the end of the
 // process cut, and the phone listing a device no session holds.
 func TestAStopWaitsForALogout(t *testing.T) {
 	for _, saved := range []bool{false, true} {
 		m, _ := pullHarness(t)
-		m.ackedRetry, m.unlinkWait = []time.Duration{}, time.Millisecond
-		m.log = warnHook{Logger: waLog.Noop, warned: func(said string) {
-			if strings.HasPrefix(said, "Log out the device") {
-				time.Sleep(300 * time.Millisecond) // WhatsApp takes its time
-			}
-		}}
+		logsOut(m)
+		answers := m.wire
+		m.wire = func(session *Session) waWire {
+			time.Sleep(300 * time.Millisecond) // WhatsApp takes its time
+			return answers(session)
+		}
+		m.ackedRetry = []time.Duration{}
 		held := heldSession(t, m, "org", sealedNumber, 1)
 		device := linkedDevice(t, m.store, sealedNumber, 2)
 		stays := device.ID.String()
@@ -334,6 +434,9 @@ func TestAPairingUnderTheJIDItReplacesIsKept(t *testing.T) {
 				m.handleEvent(paired, &events.PairSuccess{ID: *device.ID})
 				if m.Get(key) != paired {
 					t.Fatal("the pairing did not take the session's place")
+				}
+				if left := rows(t, m, "bridge_unheld"); len(left) != 0 {
+					t.Errorf("the new device is one to log out, under the old one's JID: %v", left)
 				}
 				state := deviceState(t, m)
 

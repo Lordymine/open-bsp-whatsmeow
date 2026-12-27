@@ -622,6 +622,10 @@ func unsealStore(ctx context.Context, st *Store) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("load devices: %w", err)
 	}
+	unheld, err := st.Unheld(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("load the devices to log out: %w", err)
+	}
 	unsealed := 0
 	var failed []error
 	for _, device := range devices {
@@ -641,11 +645,15 @@ func unsealStore(ctx context.Context, st *Store) (int, error) {
 			failed = append(failed, fmt.Errorf("%s: %w", jid, err))
 			continue
 		}
-		if mapping == nil {
+		owner, known := unheld[jid]
+		if mapping != nil {
+			owner, known = mapping.OrganizationID, true
+		}
+		if !known {
 			failed = append(failed, fmt.Errorf("%s: no session names it, so the owner its keys are bound to is unknown", jid))
 			continue
 		}
-		if err := st.keys.restore(ctx, device, mapping.OrganizationID); err != nil {
+		if err := st.keys.restore(ctx, device, owner); err != nil {
 			failed = append(failed, fmt.Errorf("%s: %w", jid, err))
 			continue
 		}

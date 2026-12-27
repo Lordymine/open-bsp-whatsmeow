@@ -221,6 +221,11 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 		return nil, fmt.Errorf("create bridge_pushes: %w", err)
 	}
 
+	// The devices still to be logged out (unheld.go).
+	if _, err := db.ExecContext(ctx, createUnheld); err != nil {
+		return nil, fmt.Errorf("create bridge_unheld: %w", err)
+	}
+
 	// What intake keeps before it tells WhatsApp a message arrived (intake.go): the
 	// offline queue held while it drains, the history syncs still to import, and
 	// the tries of a message not written yet.
@@ -529,7 +534,8 @@ func saveMappingOn(ctx context.Context, db execer, m SessionMapping) error {
 
 // SavePairing writes what makes a completed pairing its owner's session, all of it
 // or nothing: its mapping, in place of the one of the device it replaces (replaced,
-// "" for none); where its stream is posted; and its rule (API.md, Pairing a number
+// "" for none), which is the one to log out from here on (unheld.go) and the new one no
+// longer; where its stream is posted; and its rule (API.md, Pairing a number
 // again): the one the pairing named, when it named one; else the one kept, when it
 // replaces a session; else none, so a rule left under the key does not judge a
 // pairing that named none. A pairing that leaves the stream, for contract 1's push,
@@ -547,8 +553,15 @@ func (s *Store) SavePairing(ctx context.Context, m SessionMapping, replaced stri
 		if _, err := tx.ExecContext(ctx, `delete from bridge_sessions where device_jid = $1`, replaced); err != nil {
 			return err
 		}
+		if err := markUnheldOn(ctx, tx, replaced, m.OrganizationID); err != nil {
+			return err
+		}
 	}
 	if err := saveMappingOn(ctx, tx, m); err != nil {
+		return err
+	}
+	// last, since WhatsApp may have given the new device the JID of the old one
+	if _, err := tx.ExecContext(ctx, `delete from bridge_unheld where device_jid = $1`, m.DeviceJID); err != nil {
 		return err
 	}
 	if m.Delivery == deliveryPull {

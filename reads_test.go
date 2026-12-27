@@ -34,7 +34,16 @@ type fakeWire struct {
 	seats  func(types.JID, []types.JID, whatsmeow.ParticipantChange) ([]types.GroupParticipant, error)
 	write  func(call string, group types.JID) error // a rename, a leave
 	patch  func() error                             // of the address book
+	logout func() error                             // of the device
 	down   bool                                     // no link
+}
+
+func (f *fakeWire) Logout(context.Context) error {
+	f.count("Logout")
+	if f.logout == nil {
+		return errors.New("no link to log out on")
+	}
+	return f.logout()
 }
 
 func (f *fakeWire) Download(_ context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error) {

@@ -20,6 +20,7 @@ type waWire interface {
 	SendMessage(ctx context.Context, to types.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
 	SendAppState(ctx context.Context, patch appstate.PatchInfo) error
 	Download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
+	Logout(ctx context.Context) error // of a device no session holds (unlink)
 
 	// the account's groups, read whole (groups.go), and the writes on a group
 	// (chatlist.go)

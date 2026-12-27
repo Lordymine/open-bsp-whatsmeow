@@ -68,7 +68,8 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   and ends its posts and its logouts within 10 seconds more.
   Give it 30 before killing it (Docker gives 10 unless told otherwise). One that is
   killed loses nothing it had written; a send under way is left unsure, and a code
-  scanned at that very moment may leave the phone listing a device no session has.
+  scanned at that very moment pairs nothing: the next start logs its device out, as
+  it does any whose logout did not end.
 - **No Supabase credentials** — the bridge only holds the shared
   `BRIDGE_TOKEN` and talks to the three edge functions over HTTP.
 - **One replica by design** — a WhatsApp session is a single WebSocket.

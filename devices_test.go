@@ -80,7 +80,7 @@ func freshDatabase(t *testing.T, server string) string {
 
 // startedBridge is a bridge on the store at path, sealing with sealer, started as
 // a process starts: what it dials is counted, never sent to WhatsApp.
-func startedBridge(t *testing.T, path string, sealer Sealer, retry time.Duration) (*Manager, *atomic.Int32) {
+func startedBridge(t *testing.T, path string, sealer Sealer, retry time.Duration, before ...func(*Manager)) (*Manager, *atomic.Int32) {
 	t.Helper()
 	st := openStore(t, path)
 	st.UseSealer(sealer)
@@ -90,6 +90,9 @@ func startedBridge(t *testing.T, path string, sealer Sealer, retry time.Duration
 	m.connect = func(*Session) error { dials.Add(1); return nil }
 	m.keysRetry = retry
 	m.jitter = func() time.Duration { return 0 } // dialled as Start runs, to be counted
+	for _, set := range before {
+		set(m)
+	}
 	if err := m.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}

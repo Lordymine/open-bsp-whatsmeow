@@ -103,6 +103,7 @@ func TestPairingANumberAgainReplacesItsSession(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			m, held := pullHarness(t)
+			logsOut(m)
 			number := held.Address
 			key := sessionKey{owner: "org", address: number}
 

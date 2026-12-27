@@ -433,7 +433,8 @@ type Manager struct {
 // Stop closes every session's link and then ends every post, for SHUTDOWN_WAIT at most:
 // a receiver that hangs is cut, and what it was sent is posted again by the next start.
 // A device being linked is a session first, closed with the others, and one being logged
-// out is let go. The store is let go after it all, and not before.
+// out is let go; cut, the next start logs it out (unheld.go). The store is let go after
+// it all, and not before.
 func (m *Manager) Stop() {
 	m.mu.Lock()
 	m.stopping.Store(true) // under mayLink's lock: no device is linked from here on
@@ -454,7 +455,7 @@ func (m *Manager) Stop() {
 	select {
 	case <-ended:
 	case <-time.After(SHUTDOWN_WAIT):
-		m.log.Warnf("Still ending %s after the stop: cut, and what was under way is done again by the next start", SHUTDOWN_WAIT)
+		m.log.Warnf("Still ending %s after the stop: cut. The next start posts what is owed and logs out what is to be", SHUTDOWN_WAIT)
 	}
 }
 
@@ -550,6 +551,11 @@ func (m *Manager) Start(ctx context.Context) error {
 		return fmt.Errorf("load devices: %w", err)
 	}
 
+	unheld, err := m.store.Unheld(ctx)
+	if err != nil {
+		return fmt.Errorf("load the devices to log out: %w", err)
+	}
+
 	for _, device := range devices {
 		if device.ID == nil {
 			continue
@@ -558,6 +564,10 @@ func (m *Manager) Start(ctx context.Context) error {
 		mapping, err := m.store.GetMapping(ctx, device.ID.String())
 		if err != nil {
 			return fmt.Errorf("load mapping for %s: %w", device.ID, err)
+		}
+		if owner, left := unheld[device.ID.String()]; left {
+			m.endUnheld(ctx, device, owner)
+			continue
 		}
 		if mapping == nil {
 			m.log.Warnf("Device %s has no OpenBSP mapping; skipping", device.ID)
@@ -900,6 +910,9 @@ const (
 	pairRejected     = "rejected"      // anything else WhatsApp refused
 )
 
+// pairNotSaved is what a pairing the store would not take says.
+const pairNotSaved = "the bridge could not save the session: pair again"
+
 // fail ends the pairing in error, for reason, unless it already ended or its device is
 // being linked, whose own end is the pairing's: answers whether it did.
 func (p *PendingSession) fail(reason, message string) bool {
@@ -930,7 +943,24 @@ func (p *PendingSession) expire() {
 // stopping: its consumer heard that it failed, and the phone would list a device nobody
 // asked for. A code scanned in time counts, whatever the clock says from here on, and a
 // stop waits until its device is a session's, or is not linked after all (linkEnded).
-func (m *Manager) mayLink(pending *PendingSession) bool {
+//
+// It is written down as one to log out until then (unheld.go), and is not linked when
+// that fails: the store would not take its session either.
+func (m *Manager) mayLink(pending *PendingSession, device types.JID) bool {
+	if !m.beginLink(pending) {
+		return false
+	}
+	session := pending.Session
+	if err := markUnheldOn(context.Background(), m.store.DB, device.String(), session.OrganizationID); err != nil {
+		m.log.Errorf("Write down the device %s before it is linked failed, not linking it: %v", device, err)
+		m.linkEnded(session)
+		pending.fail(pairRejected, pairNotSaved)
+		return false
+	}
+	return true
+}
+
+func (m *Manager) beginLink(pending *PendingSession) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	pending.mu.Lock()
@@ -1057,7 +1087,7 @@ func (m *Manager) CreateSession(
 		createdAt: time.Now(),
 	}
 	session.Pending = pending
-	session.Client.PrePairCallback = func(types.JID, string, string) bool { return m.mayLink(pending) }
+	session.Client.PrePairCallback = func(device types.JID, _, _ string) bool { return m.mayLink(pending, device) }
 	session.Client.AddEventHandlerWithSuccessStatus(func(evt any) bool { return m.handleEvent(session, evt) })
 
 	m.mu.Lock()
@@ -1231,15 +1261,10 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	}, replaced, session.firstRule); err != nil {
 		m.log.Errorf("Save the pairing of %s for %s failed, unlinking it: %v", ownJID, key, err)
 		session.retired.Store(true) // nothing it hears from here on is a session's
-		m.unlinking.Go(func() {
-			// WhatsApp ends the pairing's connection for the device's own, the one
-			// that can log it out
-			session.Client.WaitForConnection(m.unlinkWithin())
-			m.unlink(session)
-		})
+		m.unlinking.Go(func() { m.unlink(session) })
 		m.linkEnded(session)
 		if session.Pending != nil {
-			session.Pending.fail(pairRejected, "the bridge could not save the session: pair again")
+			session.Pending.fail(pairRejected, pairNotSaved)
 		}
 		return
 	}
@@ -1314,7 +1339,8 @@ func (m *Manager) savePairing(ctx context.Context, mapping SessionMapping, repla
 	return err
 }
 
-// UNLINK_WAIT is how long a replaced session's device is given to log out.
+// UNLINK_WAIT is how long a device no session holds is given to connect, and then to log
+// out.
 const UNLINK_WAIT = 30 * time.Second
 
 func (m *Manager) unlinkWithin() time.Duration {
@@ -1387,24 +1413,21 @@ func (m *Manager) forgetLocked(ctx context.Context, old *Session) {
 	}
 }
 
-// unlink logs a device out of WhatsApp, a replaced session's or one whose pairing
-// could not be saved, which drops it from the session store. One that cannot reach
-// WhatsApp is dropped from the store all the same: nothing runs it, a restart does
-// not bring it back, and the phone lists it until WhatsApp retires it or the person
-// removes it.
+// unlink logs a device no session holds out of WhatsApp, which drops it from the
+// session store, once it is connected: one just linked is on the pairing's connection
+// yet, which cannot. One that does not reach WhatsApp stays, nothing running it, and the
+// next start tries again (unheld.go).
 func (m *Manager) unlink(session *Session) {
+	device := session.Client.Store.ID
+	session.Client.WaitForConnection(m.unlinkWithin())
 	ctx, cancel := context.WithTimeout(context.Background(), m.unlinkWithin())
 	defer cancel()
-	err := session.Client.Logout(ctx)
-	if err == nil {
+	err := m.wireOf(session).Logout(ctx)
+	if err == nil || errors.Is(err, whatsmeow.ErrNotLoggedIn) { // the phone removed it already
 		return
 	}
-	device := session.Client.Store
-	m.log.Warnf("Log out the device %s, which no session of ours holds, failed, dropping it here only: %v", device.ID, err)
+	m.log.Warnf("Log out the device %s, which no session holds, failed, again on the next start: %v", device, err)
 	session.Client.Disconnect()
-	if err := device.Delete(context.Background()); err != nil { // the logout may have taken all the time there was
-		m.log.Errorf("Drop the device %s failed: %v", device.ID, err)
-	}
 }
 
 // sameConsumer answers whether o's traffic reaches whoever s's does: the same
