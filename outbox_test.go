@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -182,6 +185,127 @@ func TestOutboxGivesUpOnAPersistentFault(t *testing.T) {
 		if id != "poison" {
 			t.Fatalf("posts = %v, want only poison retries after next", got)
 		}
+	}
+}
+
+// What WhatsApp kept over a long outage goes in batches a receiver gets through, in the
+// order a batch is read, and one it never takes costs what it carries and nothing else.
+// Catches the whole queue in one batch: too much for the time a post has, it failed
+// each time it was posted, and five minutes of 500 lost all the outage.
+func TestALongQueueIsSeveralBatches(t *testing.T) {
+	lines, fault, backoff := BATCH_LINES, FAULT_WINDOW, DELIVERY_BACKOFF
+	t.Cleanup(func() { BATCH_LINES, FAULT_WINDOW, DELIVERY_BACKOFF = lines, fault, backoff })
+	BATCH_LINES, FAULT_WINDOW, DELIVERY_BACKOFF = 5, 20*time.Millisecond, []time.Duration{5 * time.Millisecond}
+
+	m, session := pullHarness(t)
+	var (
+		mu    sync.Mutex
+		taken []string
+	)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch WebhookBatch
+		_ = json.NewDecoder(r.Body).Decode(&batch)
+		if batch.lines() > 5 || batch.Session == "" || batch.OrganizationAddress != session.Address {
+			t.Errorf("posted %d lines of %q, session %q", batch.lines(), batch.OrganizationAddress, batch.Session)
+		}
+		var said []string
+		for _, contact := range batch.Contacts {
+			said = append(said, "name "+contact.Address)
+		}
+		for _, message := range batch.Messages {
+			if message.ExternalID == "m7" {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			said = append(said, message.ExternalID)
+		}
+		for _, status := range batch.Statuses {
+			said = append(said, "read "+status.ExternalID)
+		}
+		mu.Lock()
+		taken = append(taken, said...)
+		mu.Unlock()
+	}))
+	t.Cleanup(receiver.Close)
+	session.Delivery, session.WebhookURL, session.receiver = deliveryPush, receiver.URL, m.openbsp.at(receiver.URL)
+
+	session.beginDrain()
+	want := []string{"name ana"}
+	for i := range 12 {
+		id := fmt.Sprintf("m%d", i)
+		batch := batchOf(id)
+		if i == 0 {
+			batch.Contacts = []WebhookContact{{Address: "ana"}}
+		}
+		if err := m.deliver(session, batch); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.deliver(session, WebhookBatch{OrganizationAddress: session.Address, Statuses: []WebhookStatus{{ExternalID: id}}}); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, id)
+	}
+	for i := range 12 {
+		want = append(want, fmt.Sprintf("read m%d", i))
+	}
+	if err := m.flushOffline(session); err != nil {
+		t.Fatal(err)
+	}
+
+	owed := 1
+	for deadline := time.Now().Add(5 * time.Second); owed > 0 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if err := m.store.DB.QueryRow(`select count(*) from bridge_outbox`).Scan(&owed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var lost []string
+	at := 0
+	for _, line := range want {
+		if at < len(taken) && taken[at] == line {
+			at++
+			continue
+		}
+		lost = append(lost, line)
+	}
+	if owed != 0 || at != len(taken) || len(lost) == 0 || len(lost) > 5 || !slices.Contains(lost, "m7") {
+		t.Errorf("the receiver took %v and is owed %d; lost %v, want the one batch of m7 and the rest in order", taken, owed, lost)
+	}
+}
+
+// A batch is bounded in bytes too, whoever reads it, and a line larger than that by
+// itself goes alone. Catches a halving that never ends, or that drops a line.
+func TestABatchOfLongMessagesIsSeveral(t *testing.T) {
+	most := BATCH_BYTES
+	t.Cleanup(func() { BATCH_BYTES = most })
+	BATCH_BYTES = 10_000
+
+	m, session := pullHarness(t)
+	whole := WebhookBatch{OrganizationAddress: session.Address, History: true, Request: "r1"}
+	for i, size := range []int{3000, 3000, 3000, 3000, 30_000, 3000, 10} {
+		whole.Messages = append(whole.Messages, WebhookMessage{ExternalID: fmt.Sprint(i),
+			Content: MessageContent{Version: "1", Type: "text", Text: strings.Repeat("a", size)}})
+	}
+	if err := m.outbox.Deliver(session, whole); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	items := readStream(t, m.stream, session.key().String(), "", 0)
+	for _, item := range items {
+		var batch WebhookBatch
+		if err := json.Unmarshal(item.Body, &batch); err != nil || !batch.History || batch.Request != "r1" {
+			t.Errorf("a batch lost what it is of: %.120s (%v)", item.Body, err)
+		}
+		if len(item.Body) > 10_000 && len(batch.Messages) > 1 {
+			t.Errorf("%d messages in a batch of %d bytes", len(batch.Messages), len(item.Body))
+		}
+		for _, message := range batch.Messages {
+			ids = append(ids, message.ExternalID)
+		}
+	}
+	if got := strings.Join(ids, ""); got != "0123456" || len(items) == len(ids) {
+		t.Errorf("%d batches carry %q, want all seven in order, the short ones together", len(items), got)
 	}
 }
 

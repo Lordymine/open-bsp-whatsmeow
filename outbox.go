@@ -67,6 +67,16 @@ var (
 	FAULT_WINDOW    = 5 * time.Minute
 )
 
+// BATCH_LINES and BATCH_BYTES are the most one batch carries: how many things it says
+// (a message, a receipt, a name) and what they take as JSON. A receiver works through a
+// batch before it answers, and one it cannot get through in the time a post has fails
+// each time it is posted, then goes whole: what WhatsApp kept over a long outage has no
+// other bound. History's own batches (historyBatchSize) are well under it.
+var (
+	BATCH_LINES = 500
+	BATCH_BYTES = 1 << 20
+)
+
 // Where a row is posted, by what it is: a batch to the webhook, a word (a gap)
 // where every session event goes.
 const (
@@ -132,12 +142,29 @@ func (o *Outbox) Start(ctx context.Context) error {
 // refuses the write gets the batch posted right here instead, on the event loop
 // with no retry. An error is the batch neither kept nor sent: the message it came
 // from is left for WhatsApp to send again (intake.go).
+//
+// One that says more than a batch carries (BATCH_LINES, BATCH_BYTES) is queued as
+// several, each half before the other, in the order a batch is read: a message is never
+// behind what acts on it. A line too large by itself is a batch of its own. When only
+// the first of them are kept the error says so all the same, and they come twice.
 func (o *Outbox) Deliver(session *Session, batch WebhookBatch) error {
 	key := session.key().String()
 	batch.Session = key
-	payload, err := json.Marshal(batch)
-	if err != nil {
-		return err
+	lines := batch.lines()
+	tooLarge := lines > BATCH_LINES
+	var payload []byte
+	if !tooLarge {
+		var err error
+		if payload, err = json.Marshal(batch); err != nil {
+			return err
+		}
+		tooLarge = len(payload) > BATCH_BYTES && lines > 1
+	}
+	if tooLarge {
+		if err := o.Deliver(session, batch.take(lines/2)); err != nil {
+			return err
+		}
+		return o.Deliver(session, batch)
 	}
 
 	if stream, ok := session.receiver.(*Stream); ok {

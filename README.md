@@ -36,9 +36,11 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
     pulls or the bridge posts to it. Only an acknowledgement or the window takes
     anything out of it ([The stream](#the-stream)).
   - **Contract 1's push** (OpenBSP) keeps each batch in `bridge_outbox`. A lane
-    per session posts them oldest first, retrying an outage on a 1 s → 1 min
-    ladder for the window and a 500 for 5 minutes; a 4xx is the receiver's final
-    answer and is dropped.
+    per session posts them oldest first, one at a time, retrying an outage on a
+    1 s → 1 min ladder for the window and a 500 for 5 minutes, while those behind
+    it go on; a 4xx is the receiver's final answer and is dropped. A batch has 30
+    seconds to be answered, and says at most 500 things (messages, receipts,
+    names) in 1 MB, so one the receiver never takes costs that and no more.
 - **Files fit in memory** — a file is held whole while it is handled, so the
   ones handled at once, over every session, have room for 364 MB, each counted
   twice, and one that does not fit waits. The files carried (downloaded, sent, a
@@ -178,10 +180,20 @@ way it is posted to are v0.4.1's.
 
 **What either is told** changes in this:
 
-- **All that WhatsApp's queue brings after an outage comes in one batch**, where the
-  edits, deletions, receipts and room lines among it were posted at once and could
-  come before the message they speak of. The names that came with those messages come
-  too, which were lost.
+- **All that WhatsApp's queue brings after an outage comes together**, where the edits,
+  deletions, receipts, room lines, typing and `chat_seen` among it were sent at once
+  and could come before the message they speak of. The names that came with those
+  messages come too, which were lost.
+- **So one batch may hold several lines of one thing**: a message's `delivered` and
+  its `read`, a group message's readers one by one, a person's name and their
+  profile. Merge each into what you keep key by key, as deep as it goes, and never in
+  place of the one before.
+- **No batch is larger than 500 things in 1 MB**, a thing being a message, a receipt or
+  a name. v0.4.1 posted the queue's messages as one batch, however many: a receiver
+  that could not get through it in 30 seconds was posted it again until the window
+  ended, and one that answered `500` for 5 minutes lost all of it. A longer queue now
+  comes as several batches, its messages first, and one that fails costs itself
+  alone. An ordinary one comes in one, as before.
 - **A picture, a video, a document or a place with a bot's buttons under it comes as
   itself**, the choices on its content's `interactive`. Before, the buttons came alone
   and the picture was lost.
@@ -411,7 +423,9 @@ How it is read, posted and acknowledged, and how a medium's `uri` resolves, is
 - A medium over 50 MB is a `media_placeholder` with the reason. A picture goes
   with the profile that carries it, so a profile in a stream carries its picture
   every time, where contract 1's push reuses what the receiver kept.
-- What WhatsApp kept while the bridge was away comes as one batch, however large.
+- What WhatsApp kept while the bridge was away comes together, as one batch when it
+  is at most 500 things (messages, receipts, names) and 1 MB, and as several of those
+  when it is more.
 - Pairing, `/dispatch` and the rest are the same however a session is delivered; but
   a relative `media_url` is resolved against contract 1's receiver alone, so with a
   stream it must be absolute.

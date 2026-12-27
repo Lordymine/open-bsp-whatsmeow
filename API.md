@@ -529,9 +529,10 @@ Content-Type: application/json
   was taken, or gave up on one still being read. They have the same cursors, ids and
   `uri`s, and newer items may follow them. A consumer that keeps each file as it
   fetches it does not fetch it again, so the next post goes faster.
-- **A post can be large.** A batch of history holds up to 200 messages, and one after
-  an outage all that WhatsApp kept meanwhile, so a consumer, and any proxy before it,
-  takes bodies of 16 MB. A post is larger only when one item is, by itself.
+- **A post can be large.** A batch of history holds up to 200 messages, and what
+  WhatsApp kept over an outage comes in batches of up to 500 lines, so a consumer, and
+  any proxy before it, takes bodies of 16 MB. A post is larger only when one item is,
+  by itself.
 
 ### Items
 

@@ -512,10 +512,38 @@ func (b *WebhookBatch) add(next WebhookBatch) {
 	b.ChatSeen = append(b.ChatSeen, next.ChatSeen...)
 }
 
-// flushOffline ends the hold and posts everything held for the session as one
-// batch: the whole queue is one arrival. Held rows a previous process left are
-// part of it. The rows go only once the batch is written; a release that fails
-// keeps holding, and tries again after DRAIN_GRACE.
+// lines is how many things b says, whatever they are.
+func (b *WebhookBatch) lines() int {
+	return len(b.Messages) + len(b.Statuses) + len(b.Contacts) + len(b.Rooms) +
+		len(b.Edits) + len(b.Revokes) + len(b.Typing) + len(b.ChatSeen)
+}
+
+// take takes the first n lines out of b, as a batch like it, in the order a consumer
+// reads them: the names and the messages before what acts on them.
+func (b *WebhookBatch) take(n int) WebhookBatch {
+	first := *b
+	first.Contacts, b.Contacts = cut(b.Contacts, &n)
+	first.Messages, b.Messages = cut(b.Messages, &n)
+	first.Rooms, b.Rooms = cut(b.Rooms, &n)
+	first.Edits, b.Edits = cut(b.Edits, &n)
+	first.Revokes, b.Revokes = cut(b.Revokes, &n)
+	first.Statuses, b.Statuses = cut(b.Statuses, &n)
+	first.Typing, b.Typing = cut(b.Typing, &n)
+	first.ChatSeen, b.ChatSeen = cut(b.ChatSeen, &n)
+	return first
+}
+
+// cut cuts a list after its first n, less when it has fewer, and takes them off n.
+func cut[T any](list []T, n *int) (first, rest []T) {
+	at := min(*n, len(list))
+	*n -= at
+	return list[:at], list[at:]
+}
+
+// flushOffline ends the hold and posts everything held for the session together, as
+// one batch when one carries it (Outbox.Deliver): the whole queue is one arrival. Held
+// rows a previous process left are part of it. The rows go only once all of it is
+// written; a release that fails keeps holding, and tries again after DRAIN_GRACE.
 func (m *Manager) flushOffline(session *Session) error {
 	session.offlineMu.Lock()
 	defer session.offlineMu.Unlock()
@@ -552,7 +580,7 @@ func (m *Manager) flushOffline(session *Session) error {
 	}
 
 	if held > 0 {
-		m.log.Infof("Queue drained for %s — posting %d message(s), and what was said of them, as one", key, len(whole.Messages))
+		m.log.Infof("Queue drained for %s — posting %d message(s), and what was said of them, together", key, len(whole.Messages))
 		if err := m.outbox.Deliver(session, whole); err != nil {
 			return m.releaseLater(session, err)
 		}
