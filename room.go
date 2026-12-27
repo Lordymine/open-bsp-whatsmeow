@@ -132,16 +132,23 @@ func (r *room) leave() {
 
 // A file on its way holds its room, and its session's events, for as long as it takes,
 // and a connection that stays open and says nothing takes for ever. So a transfer ends
-// when nothing of it moved for a while, however long the whole of it takes.
+// when nothing of it moved for a while.
 var (
 	// DOWNLOAD_STALL is how long a server may send nothing of a file before the
 	// next one is asked, and DOWNLOAD_PATIENCE how long nothing may come from any.
 	DOWNLOAD_STALL    = 20 * time.Second
 	DOWNLOAD_PATIENCE = time.Minute
 
+	// DOWNLOAD_LONGEST is how long a download may take that does come, 100 MB at
+	// 110 kB a second: one that crawls holds the room of every session's files its
+	// size. It is not tried again, being as slow the next time.
+	DOWNLOAD_LONGEST = 15 * time.Minute
+
 	// DOWNLOAD_RETRY is the wait before each try again of a download that stalled,
-	// its room given back meanwhile: as many tries as one that fails gets.
-	DOWNLOAD_RETRY = []time.Duration{time.Second, 2 * time.Second, 3 * time.Second, 4 * time.Second}
+	// its room given back meanwhile: as many tries as one that fails gets, the last
+	// ones far enough apart to outlive a server that is out for a few minutes. The
+	// session's own events wait behind the file.
+	DOWNLOAD_RETRY = []time.Duration{time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute}
 
 	// UPLOAD_STALL is how long the other end may take nothing of a file it is sent,
 	// and UPLOAD_ANSWER how long WhatsApp has to answer once it was sent whole.
@@ -155,8 +162,11 @@ var (
 	FILE_READ_TIMEOUT = 10 * time.Minute
 )
 
-// errStalled is a transfer nothing moved in.
-var errStalled = errors.New("the transfer stalled")
+// errStalled is a transfer nothing moved in, and errCrawled a download too slow to end.
+var (
+	errStalled = errors.New("the transfer stalled")
+	errCrawled = errors.New("the download was still coming")
+)
 
 // stall ends a transfer, by its context, when nothing moves in it. A nil one ends none.
 type stall struct {

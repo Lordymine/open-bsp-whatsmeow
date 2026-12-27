@@ -235,14 +235,19 @@ func (d download) once(ctx context.Context, size int64) ([]byte, *room, error) {
 
 // within has the client read the file, so many bytes at most: errOverLimit when it has
 // more, errStalled when nothing of it came for DOWNLOAD_PATIENCE, whatever the client
-// was waiting for.
+// was waiting for, and errCrawled when it is still coming after DOWNLOAD_LONGEST.
 func (d download) within(ctx context.Context, size int64) ([]byte, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	watch := watchStall(cancel, DOWNLOAD_PATIENCE)
 	defer watch.stop()
+	longest := time.AfterFunc(DOWNLOAD_LONGEST, func() { cancel(errCrawled) })
+	defer longest.Stop()
 	data, err := d.read(context.WithValue(ctx, mediaReadKey{}, mediaRead{size, watch}))
 	if err != nil {
+		if errors.Is(context.Cause(ctx), errCrawled) {
+			return nil, fmt.Errorf("%w after %s", errCrawled, DOWNLOAD_LONGEST)
+		}
 		return nil, ofStall(ctx, err)
 	}
 	if int64(len(data)) > size {
@@ -346,7 +351,7 @@ func (m *Manager) fetchHistory(ctx context.Context, session *Session, row *pendi
 			hold: func(ctx context.Context, size int64) (*room, error) {
 				return historyLane.hold(ctx, size*HISTORY_INFLATES, "")
 			},
-			read:  func(ctx context.Context) ([]byte, error) { return session.Client.Download(ctx, &row.notif) },
+			read:  func(ctx context.Context) ([]byte, error) { return m.wireOf(session).Download(ctx, &row.notif) },
 			touch: touch,
 			let:   let,
 		}).run(ctx); err != nil {

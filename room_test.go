@@ -377,13 +377,16 @@ func TestADownloadThatStalledLetsTheOthersGoFirst(t *testing.T) {
 	}
 }
 
-// A download that is slow, and comes, is carried however long it takes. Catches a time
-// for the whole of a file, which a large one on a slow link does not make.
-func TestASlowDownloadIsCarried(t *testing.T) {
+// A download that is slow, and comes, is carried, unless it crawls: past DOWNLOAD_LONGEST
+// its message arrives without it, asked for once. Catches a file cut for being slow, and
+// one that holds the room of every session's files for as long as it crawls.
+func TestASlowDownloadIsCarriedUnlessItCrawls(t *testing.T) {
 	setFor(t, &DOWNLOAD_STALL, 200*time.Millisecond)
 	setFor(t, &DOWNLOAD_PATIENCE, 300*time.Millisecond)
-	setFor(t, &DOWNLOAD_RETRY, nil)
+	setFor(t, &DOWNLOAD_RETRY, []time.Duration{time.Millisecond})
+	var asked atomic.Int32
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
 		for range 20 {
 			_, _ = w.Write([]byte("%"))
 			w.(http.Flusher).Flush()
@@ -391,11 +394,21 @@ func TestASlowDownloadIsCarried(t *testing.T) {
 		}
 	}))
 	defer cdn.Close()
-	m, session, _ := intakeHarness(t)
-	m.wire = func(*Session) waWire { return &cdnClient{&fakeWire{}, session.Client, cdn.URL} }
-	m.handleEvent(session, documentFrom("D1", 20))
-	if message := onlyMessage(t, m, session); message.Content.File == nil || message.Content.File.Size != 20 {
-		t.Errorf("a slow file arrived as %+v, %v", message.Content, message.Status)
+	for longest, carried := range map[time.Duration]bool{time.Minute: true, 400 * time.Millisecond: false} {
+		setFor(t, &DOWNLOAD_LONGEST, longest)
+		asked.Store(0)
+		m, session, _ := intakeHarness(t)
+		m.wire = func(*Session) waWire { return &cdnClient{&fakeWire{}, session.Client, cdn.URL} }
+		m.handleEvent(session, documentFrom("D1", 20))
+		message := onlyMessage(t, m, session)
+		if !carried {
+			wantPlaceholder(t, message, "download media: the download was still coming after 400ms")
+		} else if message.Content.File == nil || message.Content.File.Size != 20 {
+			t.Errorf("a slow file arrived as %+v, %v", message.Content, message.Status)
+		}
+		if n := asked.Load(); n != 1 {
+			t.Errorf("within %s it was asked for %d times", longest, n)
+		}
 	}
 }
 

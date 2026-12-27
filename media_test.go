@@ -475,6 +475,81 @@ func TestAHistorySyncThatWaitsIsNotTried(t *testing.T) {
 	}
 }
 
+// onServers is a history sync whose blob is WhatsApp's servers' to give, as a large one's
+// is, and that blob.
+func onServers(evt *events.Message) (*events.Message, []byte) {
+	notif := evt.Message.ProtocolMessage.HistorySyncNotification
+	blob := notif.InitialHistBootstrapInlinePayload
+	notif.InitialHistBootstrapInlinePayload, notif.FileLength = nil, proto.Uint64(uint64(len(blob)))
+	return evt, blob
+}
+
+// While a history sync is downloaded it has room for what it is expected to inflate to.
+// Catches the room of the blob alone: syncs that come at once inflate past what there is.
+func TestAHistorySyncHasItsRoomWhileItIsDownloaded(t *testing.T) {
+	m, session, _ := intakeHarness(t)
+	evt, blob := onServers(historySyncEvent(t, "HS1", roomAt))
+	var held atomic.Int64
+	m.wire = func(*Session) waWire {
+		return &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) {
+			held.Store(used(historyLane))
+			return blob, nil
+		}}
+	}
+	m.handleEvent(session, evt)
+	awaitImport(t, m.store)
+	if want := int64(len(blob)) * HISTORY_INFLATES; held.Load() != want {
+		t.Errorf("a sync of %d bytes is downloaded with room for %d, want %d", len(blob), held.Load(), want)
+	}
+	if got := len(streamMessages(t, m.stream, session.key().String())); got != 1 {
+		t.Errorf("%d messages imported, want 1", got)
+	}
+}
+
+// A history sync that inflates to more than its download had room for waits for the rest
+// untried, its try taken back. Catches a sync let go because the process stopped, as
+// often as it may, while the sync was only waiting.
+func TestAHistorySyncThatWaitsAgainIsNotTried(t *testing.T) {
+	setFor(t, &historyLane, newLane(4<<20))
+	m, session, _ := intakeHarness(t)
+	evt, blob := onServers(inlineHistory(t, "HS1", &waHistorySync.HistorySync{
+		SyncType: waHistorySync.HistorySync_RECENT.Enum(),
+		Conversations: []*waHistorySync.Conversation{{
+			ID: proto.String(anaJID.String()), Name: proto.String(strings.Repeat("a", 2<<20)),
+		}},
+	}))
+	tries := func() (tries int) {
+		if err := m.store.DB.QueryRow(`select tries from bridge_history_pending`).Scan(&tries); err != nil {
+			t.Error(err)
+		}
+		return tries
+	}
+	came := make(chan int, 1)
+	var others *room
+	m.wire = func(*Session) waWire {
+		return &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) {
+			// meanwhile the others take what is left
+			held, err := historyLane.hold(context.Background(), historyLane.size-int64(len(blob))*HISTORY_INFLATES, "")
+			if err != nil {
+				t.Error(err)
+			}
+			others = held
+			came <- tries()
+			return blob, nil
+		}}
+	}
+	m.handleEvent(session, evt)
+	if counted := <-came; counted != 1 {
+		t.Errorf("a sync being downloaded has %d tries", counted)
+	}
+	time.Sleep(100 * time.Millisecond) // it waits by now
+	if counted := tries(); counted != 0 {
+		t.Errorf("a sync that waits again has %d tries", counted)
+	}
+	others.leave()
+	awaitImport(t, m.store)
+}
+
 // A history sync that fails before there is room for it was tried all the same: it is
 // let go with a gap after INTAKE_TRIES. Catches one tried for ever, and every sync
 // behind it with it.
