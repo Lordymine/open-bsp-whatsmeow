@@ -1,16 +1,25 @@
 # Contract
 
-What the bridge posts to its consumers, and what each consumer does with it.
+What the bridge tells its consumers, and what each consumer does with it.
 Two consumers read it: OpenBSP (`generic-webhook` and `whatsapp-web-management`
 in open-bsp-api) and liquen (`src/connect/whatsapp/ingest.ts`). What the bridge
 takes from them (`/dispatch`, `/sessions`, the reads) is [API.md](API.md),
 bridge contract 2, and what is WhatsApp's own in it the README's HTTP API.
 
-The tables below are the reference. A change to what the bridge posts, or to
+The tables below are the reference. A change to what the bridge sends, or to
 what a consumer does with it, changes its row in the same commit. A cell marked
 **gap** breaks one of the rules below.
 
 ## The wire
+
+What happens in a session is told in batches and in words, whose bodies are the
+same however they travel. Under contract 2 they are one stream, in the order they
+happened, which its consumer pulls or the bridge posts to it (API.md, Delivery); a
+medium waits in the bridge, and its `uri` is a URL the consumer fetches there with
+its bearer, until the item naming it is acknowledged.
+
+Contract 1's push, which OpenBSP and liquen use, posts each on its own, under one
+base address:
 
 - `POST /whatsapp-web-webhook`: a batch of `messages`, `statuses`, `contacts`,
   `rooms`, `edits`, `revokes`, `typing` and `chat_seen`; `history` marks the
@@ -23,14 +32,8 @@ what a consumer does with it, changes its row in the same commit. A cell marked
   posted directly; `gap` and `history_done` go through the outbox, in their
   place among the batches.
 
-That is push, how the wire travels to a consumer that takes connections. The
-other way is pull: a session paired with `delivery: "pull"` posts nothing, and
-the same three wait in the bridge as one stream, in the order they happened,
-the lifecycle words among the batches, until its consumer reads them
-(`POST /sessions/{session}/pull`, API.md's Pull). An item is a batch or a
-lifecycle word, its body what push would have posted; a medium's `uri` is a URL
-the consumer fetches from the bridge with its bearer, there until the item
-naming it is read. Everything below holds the same either way.
+A word posted so has no `id` and no `timestamp`, which a stream's have. Everything
+below holds the same either way.
 
 Every batch carries `session`, the session it is of as `<address>@<owner>`,
 and every word `session` and `owner` beside `organization_id` and `address`:
@@ -85,8 +88,8 @@ arm automation, while a room line informs and wakes nobody.
 | Item | Bridge | OpenBSP | liquen |
 |---|---|---|---|
 | Text (`conversation`, `extendedTextMessage`; a press on a bot's button reads as its option) | sends `text` | stored | stored |
-| Image, audio, video, video note (`ptvMessage`, a video), an instant photo or video (`instantImageMessage`, `instantVideoMessage`), document, sticker | sends `file`, bytes through `/media` | stored | stored |
-| A medium whose bytes did not land (failed download or upload, one gone from the CDN, one too large; every medium in a pairing's history) | sends `media_placeholder`, the reason in `status` | stored | stored |
+| Image, audio, video, video note (`ptvMessage`, a video), an instant photo or video (`instantImageMessage`, `instantVideoMessage`), document, sticker | sends `file`, with `voice`, `round` (a video note) or `animation` (a GIF) where it is one | stored | stored; `voice`, `round` and `animation` ignored |
+| A medium whose bytes did not land (failed download or upload, one gone from the CDN, one too large, one that stalls or crawls; every medium in a pairing's history) | sends `media_placeholder`, the reason in `status`, its `file.size` the one the sender declared | stored | stored |
 | Reaction (`reactionMessage`, `encReactionMessage`) | sends `reaction`, `re_message_id` its target | stored | stored |
 | Location | sends `location` | stored | stored |
 | Contact cards | sends `contacts` | stored | stored |
@@ -96,7 +99,8 @@ arm automation, while a room line informs and wakes nobody.
 | Option added to a poll (`pollAddOptionMessage`, plain or secret-encrypted) | used: kept on the poll; the next vote's tally lists it | – | – |
 | Order (`orderMessage`) | sends `order`, its items fetched with the order's token; `unsupported` `order` when they cannot be | stored | stored |
 | Group invitation (`groupInviteMessage`) | sends `group_invite`, the caption as text | stored | stored |
-| A bot's buttons or list | sends `interactive` | stored | stored |
+| A bot's buttons or list | sends `interactive`; a button only WhatsApp's app can follow is one of its `links`, `action` saying what it does | stored | stored |
+| A bot's buttons under a picture, a video, a document or a place | sends that part, the choices on its `interactive` | stored | stored, the file or the place alone: **gap**, `interactive` is ignored |
 | A wrapped message (`spoilerMessage`, `groupStatusMessageV2`, `groupStatusMentionMessage`, `botForwardedMessage`, any `FutureProofMessage` it is all of) | sends what it wraps | as that | as that |
 | Pin (`pinInChatMessage`) | sends a room line (below) | – | – |
 | Post in a channel the account runs | sends, as the account's own | stored | stored |
@@ -144,13 +148,13 @@ The bridge sends each field when it knows it.
 
 | Item | Bridge | OpenBSP | liquen |
 |---|---|---|---|
-| Edit (`MESSAGE_EDIT`, plain or secret-encrypted) | sends `edits` | used: the original's `content.text`, `content.mentions` and `status.edited`; before the original, the row the original lands on, keeping the edited text; `external_id`, marks and facts ignored | stored, its own line |
+| Edit (`MESSAGE_EDIT`, plain or secret-encrypted) | sends `edits`, with `conversation_name` | used: the original's `content.text`, `content.mentions` and `status.edited`; before the original, the row the original lands on, keeping the edited text; `external_id`, `conversation_name`, marks and facts ignored | stored, its own line; `conversation_name` ignored |
 | Edit the bridge cannot read: new content with no text, or a secret it cannot open | sends `unsupported` `edit` under its own id, `re_message_id` the original, as the Cloud API does | stored | stored |
 | Secret-encrypted edit of an event or a poll | sends `unsupported` `edit`, `re_message_id` the original | stored | stored |
 | Any other secret-encrypted change (a scheduled message, …) | sends `unsupported` `secretEncrypted`, `re_message_id` the original | stored | stored |
 | Revoke | sends `revokes` | used: the original's `status.deleted`; before the original, an empty row in its chat the original lands on, which stays deleted; `external_id` ignored | stored, its own line |
-| Receipt: delivered, read, read-self | sends `statuses` | used: merged into the row's `status` | used: merged into the line's status |
-| Receipt: played, played-self (a voice note heard, a view-once medium opened) | sends `statuses`, `played` | used: merged into the row's `status`, shown as read | used: the `played` stage past `read`, stamped `played_at` |
+| Receipt: delivered, read, read-self | sends `statuses`, `by` who read it | used: merged into the row's `status`; `by` ignored | used: merged into the line's status; `by` ignored |
+| Receipt: played, played-self (a voice note heard, a view-once medium opened) | sends `statuses`, `played`, `by` who played it | used: merged into the row's `status`, shown as read; `by` ignored | used: the `played` stage past `read`, stamped `played_at`; `by` ignored |
 | Receipt: retry, sender, server-error, inactive, peer_msg, hist_sync | drops: no content, the devices' own bookkeeping | – | – |
 
 ## Room lines
@@ -192,10 +196,10 @@ What the bridge takes from these events and does not send:
 | Item | Bridge | OpenBSP | liquen |
 |---|---|---|---|
 | `contacts`: a pushname heard live or in history | sends | used: `contacts_addresses.extra` | used: name cache; the account's own name onto its connection |
-| `contacts`: a person's profile, `extra.profile` (`about`, `verified_name`, `verified_level`, `picture_id`, `picture`, `lid`, `devices`, `read_at`), read the first time the account meets them, again when WhatsApp says their picture or about changed (`Picture`, `UserAbout`) if the account read them before, and whenever `GET /profiles` asks | sends, the picture's thumbnail through `/media` | used: `contacts_addresses.extra.profile`, the picture in storage | ignored: the feed is a name cache there; the picture is stored |
+| `contacts`: a person's profile, `extra.profile` (`about`, `verified_name`, `verified_level`, `picture_id`, `picture`, `lid`, `devices`, `read_at`), read the first time the account meets them, again when WhatsApp says their picture or about changed (`Picture`, `UserAbout`) if the account read them before, and whenever `GET /profiles` asks | sends, the picture's thumbnail as a medium | used: `contacts_addresses.extra.profile`, the picture in storage | ignored: the feed is a name cache there; the picture is stored |
 | `typing` (`ChatPresence`) | sends | ignored | used: `status.typing` on the chat's newest lines |
 | `chat_seen`: a chat the session's rule refuses, content-free (`address`, `kind`, `name`, `members`, `last_activity`, `ignored`, `reason`), on first sight, on a rename and daily while it has traffic, a chat on `ignore` on first sight and a rename only (API.md, Seen chats) | sends, only under a rule: with none nothing is refused | ignored: an unknown feed | ignored: an unknown feed |
-| Media bytes | sends to `/media`; a profile picture with `folder=pictures` | stored, a picture with the pictures | stored |
+| Media bytes | sends to `/media`, a profile picture with `folder=pictures`; a stream's are fetched | stored, a picture with the pictures | stored |
 
 ## Session events
 
@@ -203,16 +207,17 @@ What the bridge takes from these events and does not send:
 |---|---|---|---|
 | `connected` on pairing, also of a number its owner held, whose old session it replaces; `extra.device` and `device_jid` name the device linked | sends | used: the account connected; `device` ignored | used: `connected`; `device` ignored |
 | `connected` on a reconnect (no `device_jid`) | sends | used: lifts a `replaced` or `outdated` issue, nothing else, and not while another organization has the number connected | used: `connected` |
-| `disconnected` | sends | ignored: whatsmeow reconnects by itself | used: `unavailable` |
+| `disconnected` | sends; as the bridge stops, on a stream alone | ignored: whatsmeow reconnects by itself | used: `unavailable` |
 | `disconnected` with `cause: "keys_unavailable"`, once, for a session whose keys do not open (locked, API.md, Sealing) | sends | ignored, as any `disconnected` | used: `unavailable`; `cause` ignored |
-| `logged_out`: `cause: "unlinked"` when the phone or WhatsApp unlinked the device, with WhatsApp's `reason` code when it gives one; `cause: "replaced"` to the consumer of a session its owner paired again to deliver elsewhere, before that pairing's `connected` | sends | used: disconnected, with an issue; `cause` ignored | used: `signed_out`; `cause` ignored |
+| `logged_out`: `cause: "unlinked"` when the phone or WhatsApp unlinked the device, with WhatsApp's `reason` code when it gives one; `cause: "replaced"` to contract 1's receiver of a session its owner paired again to deliver elsewhere, before that pairing's `connected` | sends | used: disconnected, with an issue; `cause` ignored | used: `signed_out`; `cause` ignored |
 | `temporary_ban` | sends | used: disconnected, with an issue | used: `suspended` |
 | `replaced` (`StreamReplaced`), two minutes later, unless the process ended or reconnected | sends | used: disconnected, with the issue `replaced` | used: `unavailable` |
 | `client_outdated` (`ClientOutdated`), once a process | sends | used: disconnected, with the issue `outdated` | used: `failing` |
-| `profile`: the account's own, `extra.profile` in a person's profile's shape, read when the session connects, daily since, and when WhatsApp says its picture or about changed (`Picture`, `UserAbout`) | sends, the picture's thumbnail through `/media` | used: `organizations_addresses.extra.profile`, the picture in storage | ignored |
-| `gap`: items lost, `extra` `cause` (`window`, `intake`), `from`, `to`, `count`, `chats` (API.md, Gaps), in its place among the batches, through the outbox for push | sends | ignored: an unknown word | ignored: an unknown word |
+| `profile`: the account's own, `extra.profile` in a person's profile's shape, read when the session connects, daily since, and when WhatsApp says its picture or about changed (`Picture`, `UserAbout`) | sends, the picture's thumbnail as a medium | used: `organizations_addresses.extra.profile`, the picture in storage | ignored |
+| `gap`: items lost, `extra` `cause` (`window`, `intake`), `from`, `to`, `count`, `chats` (API.md, Gaps), in its place among the batches | sends | ignored: an unknown word | ignored: an unknown word |
 | `history_done`: a history request ended, `extra` `request`, `chat`, `messages`, `reason` (API.md, History), after the request's batches | sends | ignored: an unknown word | ignored: an unknown word |
 | `session` and `owner` on every word | sends | ignored: unknown fields; `organization_id` and `address` name the session | ignored: unknown fields |
+| `id` and `timestamp` on every word, the same however often it comes | sends on a stream alone | – | – |
 | A word the consumer does not know | | ignored | ignored |
 
 ## whatsmeow events the bridge takes with nothing to post
@@ -222,7 +227,7 @@ What the bridge takes from these events and does not send:
 | `AppStateSyncError` | fetches the collection whole, at most once an hour; the snapshot posts no line |
 | `LabelEdit` | keeps the label's name for later `labels` |
 | `NewsletterJoin`, `NewsletterLeave` | keeps which channels the account runs |
-| `OfflineSyncPreview`, `OfflineSyncCompleted` | holds the offline queue and posts it as one batch |
+| `OfflineSyncPreview`, `OfflineSyncCompleted` | holds all that the offline queue brings, messages and what acts on them, and sends it as one batch |
 
 ## whatsmeow events the bridge does not take
 

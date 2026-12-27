@@ -28,12 +28,17 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   no database to lend. Either way the container is disposable —
   kill/update/restart it freely; the state is not in it.
 - **Inbound traffic outlives a failed post** — WhatsApp has the message acked
-  before the bridge sees it, so every batch for `whatsapp-web-webhook` is
-  written to `bridge_outbox` (same database) first. A lane per session posts
-  them oldest first, retrying an outage on a 1 s → 1 min ladder for the
-  session's window (12 hours unless it or `WINDOW_HOURS` says otherwise) and a
-  500 for 5 minutes; a 4xx is the receiver's final answer and is dropped. What
-  the window drops, a `gap` word says. A restart resumes every lane.
+  before the bridge sees it, so all of it is written to the same database
+  first, and kept until the consumer has it or the session's window ends (12
+  hours unless it or `WINDOW_HOURS` says otherwise), which a `gap` word says. A
+  restart loses none of it. How it is delivered is the consumer's contract:
+  - **Contract 2** keeps one stream per session, in order, which the consumer
+    pulls or the bridge posts to it. Only an acknowledgement or the window takes
+    anything out of it ([The stream](#the-stream)).
+  - **Contract 1's push** (OpenBSP) keeps each batch in `bridge_outbox`. A lane
+    per session posts them oldest first, retrying an outage on a 1 s → 1 min
+    ladder for the window and a 500 for 5 minutes; a 4xx is the receiver's final
+    answer and is dropped.
 - **Files fit in memory** — a file is held whole while it is handled, so the
   ones handled at once, over every session, have room for 364 MB, each counted
   twice, and one that does not fit waits. The files carried (downloaded, sent, a
@@ -41,21 +46,27 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   own, and in either the files up to 4 MB and the larger ones do: a file waits
   for its own kind alone, in the order they came. Under a memory limit, give the
   bridge 1 GB: with all of it taken the process peaks under 900 MB.
-- **A file has a limit** — 50 MB for a pull session, 100 MB for a push one. One
+- **A file has a limit** — 50 MB in a stream, 100 MB for contract 1's push. One
   its sender declares over it is not downloaded, and none is read past it
   whatever it declared: its message arrives as a `media_placeholder` with the
   reason, as does one whose file stopped the process three times.
 - **A file that stops moving is let go** — a server of WhatsApp's that sends
   nothing for 20 seconds is left for the next one, and a download that stalls
-  is tried five times, then its message arrives as a `media_placeholder`; a slow
-  one that comes has all the time it takes. A push receiver that takes nothing
-  for 30 seconds is let go, and so is a consumer that reads nothing for 10. A
-  receiver that is slow and takes the file has up to 5 minutes for it. One
+  is tried five times over some seven minutes, then its message arrives as a
+  `media_placeholder`, as does one still coming after 15 minutes. The session's
+  own events wait meanwhile, no other's. A consumer that reads nothing of a file
+  for 10 seconds is let go, and so is contract 1's receiver when it takes nothing
+  for 30. A receiver that is slow and takes the file has up to 5 minutes for it. One
   receiver has half the room at most, so beside a slow one the others' files up
   to 50 MB go on, until one over 50 MB is next: it may not fit before the slow
   receiver is through, and every session's files over 4 MB wait behind it, as
   they do behind two slow receivers with 100 MB each. Messages and smaller files
   go on.
+- **A stop lets what is under way end** — on SIGTERM the bridge takes no more
+  calls, lets those it has finish for 10 seconds, closes each session's link and
+  says `disconnected` in its stream, and ends its posts within 10 seconds more.
+  Give it 30 before killing it (Docker gives 10 unless told otherwise). One that is
+  killed loses nothing it had written; a send under way is left unsure.
 - **No Supabase credentials** — the bridge only holds the shared
   `BRIDGE_TOKEN` and talks to the three edge functions over HTTP.
 - **One replica by design** — a WhatsApp session is a single WebSocket.
@@ -67,15 +78,15 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 | Env             | Required | Description                                             |
 | --------------- | -------- | ------------------------------------------------------- |
 | `DATABASE_URL`  | yes      | Database DSN; the engine follows the scheme. `postgres://…` — `search_path=whatsmeow` and `default_query_exec_mode=simple_protocol` appended if absent (the latter is required behind transaction-mode poolers like Supavisor 6543). `file:…` / `sqlite:…` — embedded SQLite, no server to run; `foreign_keys`, `journal_mode=WAL` and `busy_timeout` pragmas appended if absent. Put the file on a persistent volume: it holds the session |
-| `OPENBSP_URL`   | no       | Where a session delivers when its pairing named no `webhook_url`, e.g. `http://kong:8000/functions/v1`. Unset ⇒ every push pairing must name one; a pull pairing names none |
-| `BRIDGE_TOKEN`  | yes      | Shared bearer token (must match `WHATSAPP_WEB_TOKEN` in OpenBSP), both ways: the bridge posts with it, and every call to the bridge, a pull consumer's reads included, carries it |
+| `OPENBSP_URL`   | no       | Where a session paired under contract 1 delivers when its pairing named no `webhook_url`, e.g. `http://kong:8000/functions/v1`. Unset ⇒ every such pairing must name one. Contract 2's push always names its own, and a pull pairing names none |
+| `BRIDGE_TOKEN`  | yes      | Shared bearer token (must match `WHATSAPP_WEB_TOKEN` in OpenBSP), both ways: the bridge posts with it, and every call to the bridge, the reads of a stream and its files included, carries it |
 | `LISTEN_ADDR`   | no       | Default `:$PORT` (PaaS convention) or `127.0.0.1:8081`. `unix:<path>` listens on a Unix socket that only the bridge's own user may open; a live bridge already on the path is refused |
 | `EXIT_WITH_STDIN` | no     | Set: the bridge exits when its stdin closes, so a parent that holds the other end takes it along when it goes, however it goes |
 | `LOG_LEVEL`     | no       | Default `INFO`. Levels are colored on a terminal unless `NO_COLOR` is set |
 | `HISTORY_DAYS`  | no       | How many days of history a pairing that names no range asks the phone for, as a full sync. Default `60`. The request rides the pairing, so a number already paired keeps what it got |
 | `HISTORY_MAX_MB` | no      | The largest history sync the bridge imports, in MB as it inflates. Default `128`. What one takes in memory is many times that. See [History and memory](#history-and-memory) |
-| `WINDOW_HOURS`  | no       | How long an item stays owed (unread in a pull session's stream, undelivered in a push session's outbox) for a session that asks no `window_hours` of its own. Default `12`, v0.3.0's. Past it the item is dropped and a `gap` word says so |
-| `WINDOW_MAX_HOURS` | no    | The longest window a session may ask; more is `422 invalid`. Default `168` (a week), and never shorter than `WINDOW_HOURS`. A pull session's unread media are kept with their items, so a longer window costs disk |
+| `WINDOW_HOURS`  | no       | How long an item stays owed, pulled or posted, for a session that asks no `window_hours` of its own. Default `12`, v0.3.0's. Past it the item is dropped and a `gap` word says so |
+| `WINDOW_MAX_HOURS` | no    | The longest window a session may ask; more is `422 invalid`. Default `168` (a week), and never shorter than `WINDOW_HOURS`. A stream's media are kept with their items, so a longer window costs disk |
 | `DEVICE_NAME`   | no       | The name the phone lists the bridge under in Linked devices. Default `OpenBSP`. Fixed at pairing: a device already linked keeps its name |
 | `SEALER`        | no       | What seals each session's long-term keys: `kms`, `file`, or unset for none, as before. See [Sealing](#sealing) |
 | `SEALER_KMS_KEY` | with `kms` | The Cloud KMS key's resource name, `projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`. The process calls it with its application default credentials, which must be allowed to encrypt and decrypt with it |
@@ -140,6 +151,60 @@ they rely on the disk's own encryption.
   forgets it alone, and the phone lists it until WhatsApp retires it or the
   person removes it.
 
+## Upgrading to v0.5.0
+
+v0.5.0 opens a v0.4.1 store as it is, sealed or not, and every session goes on
+from where it was; there is no step to run. It serves contract 2.1, whose additions
+API.md lists ([Since 2.0](API.md#since-20)).
+
+**For a consumer of contract 2:**
+
+- **A send whose outcome nobody knows answers `504 unconfirmed`**, where it was a
+  `503` that said `sent: false`. Send it again under the same `Idempotency-Key`.
+- **Push is the stream, posted**: to the `webhook_url` itself, what a pull would
+  answer, acknowledged by a `2xx` ([Push](API.md#push)). A number that v0.4 paired
+  with `delivery: "push"` is delivered as before until it is paired again.
+- **A rule that names what no chat can match is `422 invalid`**, where it was taken:
+  what is neither a number, a JID nor `self`.
+- The stream says `disconnected` when the bridge stops.
+
+**For a consumer of contract 1,** such as OpenBSP, its routes, its errors and the
+way it is posted to are v0.4.1's.
+
+**What either is told** changes in this:
+
+- **All that WhatsApp's queue brings after an outage comes in one batch**, where the
+  edits, deletions, receipts and room lines among it were posted at once and could
+  come before the message they speak of. The names that came with those messages come
+  too, which were lost.
+- **A picture, a video, a document or a place with a bot's buttons under it comes as
+  itself**, the choices on its content's `interactive`. Before, the buttons came alone
+  and the picture was lost.
+- New fields, which a consumer that does not know them passes over: `by` on a
+  status, `conversation_name` on an edit, `voice`, `round` and `animation` on a file,
+  `phone` on a session and a pairing, `left_out` on a send's answer.
+- A `media_url` that is not `http` or `https` is a `422`, where it was a `503` tried
+  again for ever; a request's body over 4 MB is a `413`; and a person may be written
+  `+<E.164>`.
+
+And a stop takes up to 20 seconds when something is under way (above).
+
+## Going back from v0.5.0 to v0.4.1
+
+Stop one and start the other: v0.4.1 opens the store as it is, sealed or not, no
+number is paired again, and v0.5.0 takes the store up again later. Meanwhile:
+
+- **A session whose stream v0.5.0 posts is not posted to.** v0.4.1 takes it for one
+  that pulls, and keeps what happens in its stream for as long as its window. It may be
+  pulled, or v0.5.0 posts it once it is back.
+- **A send that carried `engaged_until`** through v0.5.0, sent again under its key,
+  answers `422 key_reused` for 24 hours after it was sent, so ask again for those whose
+  answer never came before going back.
+- **`self` in a rule names no chat**: write the account's number beside it.
+- **When v0.5.0 was stopped in the middle of WhatsApp's queue**, the messages it held
+  come, and the edits and receipts beside them do not. So go back once the sessions are
+  connected and quiet.
+
 ## Upgrading from v0.3.0
 
 - **The store migrates on its first open.** v0.4.0 moves each session's rows
@@ -195,7 +260,7 @@ DATABASE_URL=file:whatsmeow.db BRIDGE_TOKEN=change-me ./bridge-linux-amd64
 ```
 
 Each release is also an image, `ghcr.io/matiasbattocchia/open-bsp-whatsmeow:<tag>`
-(for example `:v0.4.0`), built from the Dockerfile for `linux/amd64` and
+(for example `:v0.5.0`), built from the Dockerfile for `linux/amd64` and
 `linux/arm64`; pin it by its digest to run exactly what was released.
 
 Self-hosters can use docker-compose, building from source as below, or with
@@ -214,14 +279,16 @@ services:
       BRIDGE_TOKEN: change-me
     # volumes: ["whatsmeow-data:/data"]
     ports: ["8081:8081"]
+    stop_grace_period: 30s
 ```
 
 ## HTTP API (server-to-server only, bearer `BRIDGE_TOKEN`)
 
 The bridge's HTTP API is [API.md](API.md), bridge contract 2, which it shares
-with open-bsp-gotd, its Telegram twin: sessions keyed by owner and number, the
-stream filter, `chat_seen`, the read family, gaps, idempotent sends and the
-capabilities (`GET /capabilities`) that say where the two platforms differ.
+with open-bsp-gotd, its Telegram twin: sessions keyed by owner and account, the
+stream, pulled or posted, its filter, `chat_seen`, the read family, gaps,
+idempotent sends and the capabilities (`GET /capabilities`) that say where the two
+platforms differ.
 It also serves contract 1, what v0.3.0 served, unchanged for a consumer that
 does not send `Bridge-Contract: 2`: the routes below. They name a session by
 its number, `{address}`, which keeps working while one owner holds the number
@@ -249,7 +316,9 @@ What follows is what is WhatsApp's own in them.
   `{session_id, status: "pending", qr_code?}` or `{..., pairing_code?}`.
   `webhook_url` is where THIS session's traffic (webhook batches, media
   uploads, session events, relative `media_url` fetches) goes, kept with its
-  mapping; absent ⇒ `OPENBSP_URL`. One bridge can serve many consumers.
+  mapping; absent ⇒ `OPENBSP_URL`. One bridge can serve many consumers. With
+  `Bridge-Contract: 2` it is the address the session's stream is posted to
+  instead, as written, and is required.
   `delivery: "pull"` posts nothing: the traffic waits in the bridge for its
   consumer to read (below), and the pairing names no `webhook_url`. Absent or
   `"push"`, it is posted. The choice is kept with the mapping.
@@ -261,9 +330,9 @@ What follows is what is WhatsApp's own in them.
   hears the ask at pairing only; a session a restart brings back posts
   whatever history still comes.
   An owner pairing a number it already holds replaces that session once the
-  new device is paired, as [API.md](API.md#pairing-a-number-again) says; what
-  the bridge keeps for the session goes, as at a logout, and the old
-  session's outbox batches still go to its own receiver. Another owner's
+  new device is paired, as [API.md](API.md#pairing-an-account-again) says; what
+  the bridge keeps for the session goes, as at a logout, and the batches the
+  old session's outbox holds still go to its own receiver. Another owner's
   pairing of the number is a session of its own, with its own linked device
   and stream, and touches nothing of the first.
 - `GET /sessions/pending/{session_id}` — poll during pairing (QR codes
@@ -274,7 +343,7 @@ What follows is what is WhatsApp's own in them.
 - `GET /sessions/{address}` — `{address, connected, logged_in}`, in contract
   2's shape, which carries them.
 - `POST /sessions/{address}/pull`, `GET /sessions/{address}/media/{id}` — a
-  pull session's stream and its media: [Pull delivery](#pull-delivery).
+  session's stream and its media: [The stream](#the-stream).
 - `GET /contacts/{address}?q=…` — the address book's read side:
   `{contacts: [{address, extra: {name}}]}`, the entries matching `q`. A name
   matches case-insensitively on a substring and digits match the address, so
@@ -291,7 +360,7 @@ What follows is what is WhatsApp's own in them.
   the bridge does not hold (WhatsApp logged it out already, or it never paired).
   A logout, asked for or WhatsApp's, drops what the bridge keeps for the
   account (polls, choices, votes, profiles read) but what it still owes the
-  consumer: the outbox's batches, a pull session's stream.
+  consumer: its stream, or the outbox's batches.
 - The groups, on the session `{address}`; `{group}` is the group's JID, the
   `conversation_address` its messages carry. Members are canonical phone
   digits both ways. Each call answers when WhatsApp has; the group stays
@@ -321,33 +390,28 @@ What follows is what is WhatsApp's own in them.
   - `DELETE /groups/{address}/{group}/members` — `{members}` takes them
     out; somebody not in the group is a 404 before anything is sent.
 
-## Pull delivery
+## The stream
 
-A consumer that accepts no connections (a pod in a cluster, an agent in a
-sandbox) pairs with `delivery: "pull"` and reads its session instead of being
-posted to. Everything a push session posts is kept for it, in the bridge's
-database beside the outbox: one stream per session, in the order it happened —
-webhook batches, the media they name, profile pictures, session events.
-`type: "batch"`'s `body` is what `POST /whatsapp-web-webhook` carries;
-`type: "event"`'s is what `POST /whatsapp-web-management/sessions/events`
-carries.
+Under contract 2 everything that happens in a session is kept in the bridge's
+database as one stream, in order: batches, the media they name, profile pictures,
+the session's words. A consumer that accepts no connections (a pod in a cluster, an
+agent in a sandbox) pairs with `delivery: "pull"` and reads it; to one that does
+(`"push"`) the bridge posts the very same. A pull pairing of contract 1 has it too.
 
-How the stream is read and acknowledged (`POST /sessions/{session}/pull`), and
-how a medium's `uri` resolves (`GET /sessions/{session}/media/<id>`), is
-[API.md](API.md#pull)'s Pull and Media. What is WhatsApp's own:
+How it is read, posted and acknowledged, and how a medium's `uri` resolves, is
+[API.md](API.md#delivery)'s Delivery and Media. What is WhatsApp's own:
 
 - A medium over 50 MB is a `media_placeholder` with the reason. A picture goes
-  with the profile that carries it, so a pull session's profile carries its
-  picture every time, where a push session's reuses what the receiver kept.
-- An item unread past its session's window is dropped, as a push session's
-  undelivered batch is, and a `gap` word in its place says so.
-- Pairing, `/dispatch` and the rest are the same for either delivery; a pull
-  session's `media_url` must be absolute, having no receiver to resolve a
-  relative one against.
+  with the profile that carries it, so a profile in a stream carries its picture
+  every time, where contract 1's push reuses what the receiver kept.
+- What WhatsApp kept while the bridge was away comes as one batch, however large.
+- Pairing, `/dispatch` and the rest are the same however a session is delivered; but
+  a relative `media_url` is resolved against contract 1's receiver alone, so with a
+  stream it must be absolute.
 
 ## Status / TODO (v0)
 
-What the bridge posts, and what each consumer does with it, is in
+What the bridge sends, and what each consumer does with it, is in
 [CONTRACT.md](CONTRACT.md).
 
 Working end to end:
@@ -355,9 +419,10 @@ Working end to end:
 - Text messages in/out (echoes included: phone-sent messages become
   outgoing rows, bridge-sent ones dedupe on `external_id`)
 - Media in/out (image, audio, video, document, sticker; a video note in is a
-  video, an instant photo or video an image or a video). Inbound:
-  `Download()` (fetch+decrypt) → webhook `/media` → FilePart with the
-  returned `internal://` URI; on failure the message is preserved with an
+  video, an instant photo or video an image or a video; `voice`, `round` and
+  `animation` on the file tell a voice note, a video note and a GIF). Inbound:
+  `Download()` (fetch+decrypt) → the stream, or contract 1's webhook `/media` →
+  FilePart with the `uri` either gives; on failure the message is preserved with an
   error status. Outbound: GET the signed `media_url` from the dispatcher →
   `Upload()` (encrypt+push to WhatsApp CDN) → per-kind protobuf, enforcing
   WhatsApp's per-type size caps (oversize = permanent 422). An audio whose
@@ -380,8 +445,10 @@ Working end to end:
 - A bot's choices in, and presses out — reply buttons, lists, native-flow
   buttons and template quick replies read as DataPart kind `interactive` (the
   body as its text; `form`, `header`, `footer`, `button`, `options` each with
-  `id` and `title`, and `links` for URL and call buttons), kept in
-  `bridge_interactive`. A text whose `re_message_id` is one of them and that
+  `id` and `title`, and `links` for URL and call buttons and, with an `action`,
+  the ones only WhatsApp's app can follow), kept in `bridge_interactive`. Choices
+  under a picture, a video, a document or a place come on that part's
+  `interactive`. A text whose `re_message_id` is one of them and that
   names an option by title or id goes out as the response that form expects
   (buttons, list, native-flow or template reply); naming none of its options
   is a 422 that lists them

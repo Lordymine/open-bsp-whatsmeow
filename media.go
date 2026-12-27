@@ -25,9 +25,9 @@ import (
 // (MEDIA_TRIES).
 
 const (
-	// MEDIA_MAX is the largest file the bridge reads for a push session, whose
-	// receiver has a cap of its own: the most a send may carry too. A stream
-	// keeps smaller ones (STREAM_MEDIA_MAX).
+	// MEDIA_MAX is the largest file the bridge reads for contract 1's receiver,
+	// which has a cap of its own: the most a send may carry too. A stream keeps
+	// smaller ones (STREAM_MEDIA_MAX).
 	MEDIA_MAX = 100 << 20
 
 	// PICTURE_MAX is the largest profile picture the bridge reads.

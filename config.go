@@ -53,8 +53,8 @@ type Config struct {
 // DEFAULT_WINDOW_HOURS is the window a session has when neither it nor
 // WINDOW_HOURS names one: the 12 hours v0.3.0 gave every session.
 // DEFAULT_WINDOW_MAX_HOURS is the most a session may ask when WINDOW_MAX_HOURS
-// says nothing: a week, which a pull session pays for in disk with its unread
-// media.
+// says nothing: a week, which a session pays for in disk with the media nobody has
+// acknowledged.
 const (
 	DEFAULT_WINDOW_HOURS     = 12
 	DEFAULT_WINDOW_MAX_HOURS = 168

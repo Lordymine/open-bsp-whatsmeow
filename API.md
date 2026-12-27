@@ -9,8 +9,8 @@ maps its platform onto the items below, row by row.
 Contract 1 is what open-bsp-whatsmeow v0.3.0 serves. It stays, unchanged, for a
 consumer that does not ask for contract 2 ([Contract 1](#contract-1)).
 
-This is a draft. The choices it makes that no decision settled are listed at
-the end, each with its reason ([Provisional choices](#provisional-choices)).
+This copy is contract 2.1: what it adds to 2.0, which open-bsp-whatsmeow v0.4.0
+serves, is listed in [Since 2.0](#since-20).
 
 ## Principles
 
@@ -28,9 +28,10 @@ the end, each with its reason ([Provisional choices](#provisional-choices)).
 
 | Word | Meaning |
 |---|---|
-| owner | An opaque string the consumer names at pairing. A consumer such as Sonar passes its organization's id. |
-| address | The account's own phone number, canonical digits (E.164 without `+`), on both platforms. |
+| owner | An opaque string the consumer names at pairing. A consumer such as a CRM passes its organization's id. |
+| address | The account's id on its platform: its phone number on WhatsApp (digits, E.164 without the `+`), its user id on Telegram. |
 | session | One paired account of one owner: owner plus address. |
+| stream | What a session owes its consumer, oldest first. The consumer pulls it, or the bridge posts it. |
 | chat | A conversation, by the platform's own reference (below). |
 | item | One entry of a session's stream: a batch or a word. |
 | batch | Traffic: `messages`, `statuses`, `contacts`, `rooms`, `edits`, `revokes`, `typing`, `chat_seen`. |
@@ -41,19 +42,29 @@ Chat references are each platform's native spelling:
 | | WhatsApp | Telegram |
 |---|---|---|
 | Direct chat | phone digits, or `<lid>@lid` when no number is known | the user's id, `777000111` |
+| The account's own chat | its address: its own number | its address: its own user id (Saved Messages) |
 | Group | `<id>@g.us` | basic group `-4123456789` |
 | Channel | `<id>@newsletter` (one the account runs) | `-1001234567890` |
 | Broadcast list | `<id>@broadcast` | none |
 
 A reference in a path is percent-encoded as one segment.
 
+**`+<E.164>` is the spelling of a phone number that both bridges take,** wherever a
+call names a person: a dispatch's `conversation_address`, a group's `members`, a path.
+It is how a consumer writes to somebody it has no chat with yet. Digits alone are
+WhatsApp's own reference and name a user's id on Telegram, so a consumer that has a
+number, and no address the bridge gave it, writes the `+`. The answer to a send names
+the chat's own reference, and items never carry the `+`.
+
 ## Versions and capabilities
 
 ### The header
 
-Every response carries `Bridge-Contract: 2.0`, the highest contract the bridge
-serves, as `<major>.<minor>`. A minor version only adds: new routes, fields,
-feeds, words and capability keys. A major version breaks.
+Every response carries `Bridge-Contract`, the highest contract the bridge
+serves, as `<major>.<minor>`: `2.1` for this document, `2.0` for a bridge that
+serves all of it but what [Since 2.0](#since-20) adds. A minor version only
+adds: new routes, fields, feeds, words and capability keys. A major version
+breaks.
 
 A request opts into contract 2's breaking behaviours with the request header
 `Bridge-Contract: 2`:
@@ -67,7 +78,8 @@ A request opts into contract 2's breaking behaviours with the request header
 
 Routes new in contract 2 always behave this way, header or not: no consumer of
 contract 1 calls them. A request naming a major version the bridge does not
-serve answers `400 {code: "contract_unsupported", supported: ["1", "2"]}`.
+serve answers `400 {code: "contract_unsupported", supported: ["1", "2"]}`,
+`supported` the majors it serves (`["2"]` from a bridge born on contract 2).
 
 ### GET /capabilities
 
@@ -81,13 +93,13 @@ What the bridge can do, for every session it holds. Bearer as everywhere.
   the key that says so. Never `404`, which keeps its meaning of an unknown
   session, chat or peer.
 
-The two declarations:
+The two declarations, open-bsp-whatsmeow's:
 
 ```json
 {
-  "contract": "2.0",
+  "contract": "2.1",
   "platform": "whatsapp",
-  "bridge": "open-bsp-whatsmeow/0.4.1",
+  "bridge": "open-bsp-whatsmeow/0.5.0",
   "delivery": ["push", "pull"],
   "pairing": {"methods": ["qr", "phone"], "steps": []},
   "window": {"default_hours": 12, "max_hours": 168},
@@ -97,31 +109,39 @@ The two declarations:
   "members": {"roles": ["creator", "admin", "member"], "joined_at": false, "invited_by": false, "paged": false},
   "people": {"kinds": ["phone", "lid"], "about": true, "picture_visibility": false},
   "media": {"fetch": "eager", "until": "ack", "max_bytes": 52428800},
+  "formatting": "inline",
   "dispatch": {"sends": true, "idempotency": true},
   "revokes": {"chatless": false},
   "sessions": {"import": false, "release": false},
+  "feeds": ["messages", "statuses", "contacts", "rooms", "edits", "revokes", "typing",
+            "chat_seen"],
   "words": ["connected", "disconnected", "logged_out", "temporary_ban", "replaced",
             "client_outdated", "profile", "gap", "history_done"]
 }
 ```
 
+open-bsp-gotd's:
+
 ```json
 {
-  "contract": "2.0",
+  "contract": "2.1",
   "platform": "telegram",
   "bridge": "open-bsp-gotd/0.1.0",
-  "delivery": ["pull"],
+  "delivery": ["push", "pull"],
   "pairing": {"methods": ["qr", "phone"], "steps": ["code", "password"]},
   "window": {"default_hours": 12, "max_hours": 168},
-  "filter": {"watch_only": ["broadcast", "min_members"]},
+  "filter": {"watch_only": ["broadcast", "min_members"], "followed_channels": "watched"},
   "chats": {"list": "all", "join": ["link", "handle"]},
   "history": {"at_pairing": false, "read": "page", "request": "since"},
   "members": {"roles": ["creator", "admin", "member"], "joined_at": true, "invited_by": true, "paged": true},
   "people": {"kinds": ["id", "username", "phone"], "about": true, "picture_visibility": true},
   "media": {"fetch": "lazy", "until": "ack", "max_bytes": 52428800},
+  "formatting": "entities",
   "dispatch": {"sends": true, "idempotency": true},
   "revokes": {"chatless": true},
   "sessions": {"import": true, "release": true},
+  "feeds": ["messages", "statuses", "contacts", "rooms", "edits", "revokes", "typing",
+            "chat_seen"],
   "words": ["connected", "disconnected", "logged_out", "banned", "restricted",
             "profile", "gap", "history_done"]
 }
@@ -129,10 +149,10 @@ The two declarations:
 
 | Key | WhatsApp | Telegram | Why they differ |
 |---|---|---|---|
-| `delivery` | push, pull | pull | Push is the OpenBSP webhook; nothing needs it on Telegram yet |
 | `pairing.steps` | none | `code`, `password` | Telegram's login sends a code back, then an optional password |
 | `chats.list` | `seen`: every group, plus the other chats seen since pairing | `all`: the account's dialogs | WhatsApp keeps no chat list on the server |
 | `chats.join` | none | by invite link or `@handle` | |
+| `filter.followed_channels` | not declared | `watched` | A channel the account follows and does not run is delivered only when the rule's `watch` names it, whatever the mode and with no rule too ([How a rule judges](#how-a-rule-judges)). On WhatsApp the bridge drops what comes of it, and nothing of it is ever delivered |
 | `history.read` | none | `page`: synchronous pages | WhatsApp history lives on the phone |
 | `history.request` | `before_message`: through the phone, best effort | `since`: from the server, complete | |
 | `history.at_pairing` | yes | no | WhatsApp's pairing carries a history sync |
@@ -140,8 +160,13 @@ The two declarations:
 | `people.kinds` | phone, LID | id, `@username`, phone | |
 | `people.picture_visibility` | no | yes | Telegram flags a picture as public or contacts-only |
 | `media.fetch` | `eager` | `lazy` | WhatsApp's media must be fetched and decrypted before its link expires |
+| `formatting` | not declared at 2.0; `inline` | `entities` | WhatsApp marks formatting inside the text, which the bridge writes as Markdown (`**bold**`); Telegram keeps it beside the text ([Formatting](#formatting)) |
 | `revokes.chatless` | no | yes | Telegram names some deletes by message id alone |
-| `sessions.import`, `release` | no | yes, while the operator enables import | Moving a live Telegram session between holders ([below](#moving-a-session-import-start-release)) |
+| `feeds` | not declared at 2.0; all eight | all eight | The lists a batch may carry ([Items](#items)), by the names they have there. A server that leaves one out never sends it, and one that declares no `feeds` sends them all |
+| `sessions.import`, `release` | no | yes, `import` while the operator enables it | Moving a live Telegram session between holders ([below](#moving-a-session-import-start-release)) |
+
+A server that hands over no files declares no `media`: every file it tells of
+arrives as `media_placeholder` ([Media](#media)).
 
 `members.roles` is the same on both: a WhatsApp group's super-admin is its
 `creator`.
@@ -161,13 +186,14 @@ sent nothing. `capability` comes with `501`.
 | 400 | `bad_request`, `contract_unsupported` | The request cannot be read |
 | 401 | `unauthorized` | Bearer missing or wrong |
 | 403 | `import_disabled` | The operator has not enabled import |
-| 404 | `unknown_session`, `unknown_pairing`, `unknown_chat`, `unknown_peer`, `no_picture`, `gone` | No such thing; `gone` is a medium whose item was read |
+| 404 | `unknown_session` (with `ended`, when the platform ended it: [A session that ended](#a-session-that-ended)), `unknown_pairing`, `unknown_chat`, `unknown_peer`, `no_picture`, `gone` | No such thing; `gone` is a medium whose item was read; `not_found`, a path that is no route of the bridge's |
+| 405 | `method_not_allowed` | The path is a route's, and takes the methods `Allow` lists |
 | 409 | `push_session` | A pull read of a session that pushes |
 | 409 | `ambiguous_session` | A contract 1 route named an address that two owners hold |
 | 409 | `in_flight` | The same idempotency key, or a history request on the same chat, is running |
-| 409 | `outside_filter` | A send or a history request into a chat the rule refuses; watching the chat makes it succeed |
+| 409 | `outside_filter` | A send or a history request into a chat the rule refuses; watching the chat lets it through. A forward out of a chat on `ignore` ([Watch it first](#watch-it-first)). The platform may refuse a send still: in a channel the account only follows, admins alone write |
 | 409 | `revision_conflict`, `session_exists`, `not_awaiting`, `no_anchor` | See their sections |
-| 413 | `too_large` | A medium over the `max_bytes` asked for |
+| 413 | `too_large` | A medium over the `max_bytes` asked for; a request whose body is over 4 MB |
 | 422 | `invalid` | The bridge will not do this, and never will (an empty text, an unknown kind, a window past `max_hours`) |
 | 422 | `code_invalid`, `password_invalid` | A pairing step's input was wrong; the pairing waits for another |
 | 422 | `refused` | The platform refused it for good (`PEER_FLOOD`, a WhatsApp error ack); nothing was sent |
@@ -178,27 +204,33 @@ sent nothing. `capability` comes with `501`.
 | 503 | `keys_unavailable` | The session's keys do not open ([Sealing](#sealing)) |
 | 503 | `filter_unavailable` | The session's rule is kept but cannot be read, so a send or a history request cannot be judged; nothing was done ([How a rule judges](#how-a-rule-judges)) |
 | 503 | `standby` | Another process holds the store ([One process per store](#one-process-per-store)) |
+| 503 | `unavailable` | Something else is out of reach: the bridge's store, room for a file. On a dispatch, nothing was sent |
+| 504 | `unconfirmed` | A send, or a change to a room, left for the platform, which neither did it nor refused it as far as the bridge knows: its answer was lost, or says that the platform failed. It may have happened ([Idempotency](#idempotency)) |
 
 A refusal with no code of its own carries its status's: `forbidden` (403),
 `not_found` (404), `refused` (406), `conflict` (409), `internal` (500),
-`upstream` (502), `unavailable` (503), else `error`. A platform's refusal of a
+`upstream` (502), else `error`. A platform's refusal of a
 room write passes its status through ([Rooms](#rooms)).
 
 ## Sessions
 
-A session is one owner's pairing of one number. Two owners may pair the same
-number: each gets its own session, with its own linked device on WhatsApp or
+A session is one owner's pairing of one account. Two owners may pair the same
+account: each gets its own session, with its own linked device on WhatsApp or
 its own authorization on Telegram, its own stream, filter and window. Neither
 sees the other's traffic or acknowledgements.
 
 ### Naming a session
 
-`{session}` in a path is `<address>@<owner>`, the owner percent-encoded:
-`5491155550100@acme`. A consumer builds it from what it already holds. The
-bridge answers it as `session` on pairing and on every batch and word.
+`{session}` in a path is the session's name. A bridge's is `<address>@<owner>`,
+the owner percent-encoded: `5491155550100@acme`. It is answered as `session` when
+the session is opened, by pairing or by import, and carried by every batch and word.
+
+A server may answer `session` with a name of its own that holds no number, so that
+none is in a path. A consumer uses the name it was answered in every path, and builds
+`<address>@<owner>` only where it was answered none.
 
 Contract 1's routes name a session by `{address}` alone. They keep working while
-one owner holds the number, and answer `409 ambiguous_session` once two do.
+one owner holds the account, and answer `409 ambiguous_session` once two do.
 
 ### Pairing
 
@@ -221,10 +253,11 @@ one owner holds the number, and answer `409 ambiguous_session` once two do.
 | `owner` | Required. Contract 1's name for it, `organization_id`, is taken when `owner` is absent. |
 | `agent_id` | Optional, carried on every word: the member a personal session belongs to. |
 | `phone_number` | Pair by phone. Absent: pair by QR. |
-| `delivery` | `push` (default where the bridge has it) or `pull`. A push session names `webhook_url`, or the bridge's default receiver takes it. |
+| `delivery` | `push` (default where the bridge has it) or `pull`: who starts the conversation ([Delivery](#delivery)). |
+| `webhook_url` | Required with `push`: the `http` or `https` address the session's stream is posted to, exactly as written. Absent with `push`, or present with `pull`: `400`. |
 | `history_since`, `no_history` | What history the pairing asks for, where `history.at_pairing`: from a time (RFC 3339), or none. Neither: the bridge's default. Telegram ignores both; history there is read on demand. |
 | `window_hours` | The session's delivery window ([below](#the-delivery-window)). |
-| `filter` | The first rule ([The filter](#the-filter)). It applies from the pairing's first event, its history included. Absent: everything passes. |
+| `filter` | The first rule ([The filter](#the-filter)). It applies from the pairing's first event, its history included. Absent: everything passes, but the channels `filter.followed_channels` speaks of. |
 
 → `200`:
 
@@ -237,13 +270,20 @@ one owner holds the number, and answer `409 ambiguous_session` once two do.
 | `status` | With | Next |
 |---|---|---|
 | `pending` | `qr_code` (rotates about every 20 s), or `pairing_code` to type on the phone (WhatsApp by phone) | Poll |
-| `needs_code` | `code: {type, next_type, length, timeout}`: `type` is `app`, `sms`, `call`, `flash_call`, `missed_call`, `fragment` or `email` | Send the code |
+| `needs_code` | `code: {type, next_type, length, timeout}`: `type` is `app`, `sms`, `call`, `flash_call`, `missed_call` or `fragment` | Send the code |
 | `needs_password` | `password_hint` | Send the password |
-| `paired` | `address`, `session`, `replaced` (true when it replaced the owner's earlier session) | Pull, or wait for the push |
+| `paired` | `address`, `phone`, `session`, `replaced` (true when it replaced the owner's earlier session) | Pull, or wait for the first post |
 | `error` | `reason`, `error` (text) | Start again |
 
 `GET /sessions/pending/{pairing}` answers the current state. A pairing that has
 not finished in 10 minutes is `error`, `reason: "timeout"`.
+
+Where the platform sends a code (`pairing.steps` has `code`), a number has one pairing
+open at a time, since a number that is sent many codes is soon sent none. A `POST
+/sessions` made again by its owner, after a timeout for one, asks for no other code: it
+answers the pairing that is open, which from there on is the one this call describes
+(its delivery, window, filter and `agent_id`). A code is sent again by the `resend` step.
+Another owner's `POST` for the number meanwhile is `error`, `reason: "flood"`.
 
 ### Pairing steps
 
@@ -273,16 +313,17 @@ logged.
 | `timeout` | both | 10 minutes passed, or the platform closed the pairing |
 | `phone_invalid` | both | The number is not one the platform knows |
 | `code_expired` | Telegram | Resend, or start again |
+| `email_code_unsupported` | Telegram | Telegram sent the code to the account's login email, which the bridge does not take |
 | `email_setup_required` | Telegram | Telegram asks this account to set a login email first; the bridge does not do that |
 | `payment_required` | Telegram | Telegram would only send the code by paid SMS |
 | `code_type_unsupported` | Telegram | A delivery a server cannot receive (Firebase SMS) |
-| `flood` | Telegram | `retry_after` says when a code can be asked again |
+| `flood` | Telegram | `retry_after` says when a code can be asked again. Until then every pairing of the number answers the same, and the platform is not asked |
 | `banned` | both | |
-| `rejected` | both | Anything else the platform refused, its words in `error`; also a pairing the bridge could not save, which it unlinks |
+| `rejected` | both | Anything else the platform refused, its words in `error`; also a pairing the bridge could not finish, or could not save, its store or its sealer out of reach, which it unlinks: a session the account had goes on |
 
-### Pairing a number again
+### Pairing an account again
 
-A pairing by the owner that already holds the number replaces that session once
+A pairing by the owner that already holds the account replaces that session once
 the new pairing completes:
 
 - The old device is logged out (WhatsApp), or the old authorization is
@@ -293,10 +334,9 @@ the new pairing completes:
   pairing that names a `filter` replaces the rule; one that names none keeps it.
   History the old pairing took in and had yet to post is posted by the new one;
   messages it failed to write, which never come back, are an `intake` gap.
-- The consumer hears `connected` with the new device. When the new pairing's
-  delivery or receiver differ from the old one's, the old receiver hears
-  `logged_out` (`cause: "replaced"`) first, after an `intake` gap for history
-  the old pairing had yet to post and one for messages it failed to write.
+- The new pairing says how the stream is delivered from there on, what the old
+  one left in it included: pulled, or posted to the new `webhook_url`.
+- The consumer hears `connected` with the new device, in the same stream.
 
 A pairing by another owner never touches the first owner's session.
 
@@ -309,6 +349,7 @@ A pairing by another owner never touches the first owner's session.
   "session": "5491155550100@acme",
   "owner": "acme",
   "address": "5491155550100",
+  "phone": "5491155550100",
   "agent_id": "",
   "delivery": "pull",
   "state": "connected",
@@ -321,63 +362,101 @@ A pairing by another owner never touches the first owner's session.
 ```
 
 `state` is `connected`, `connecting`, `disconnected`, `locked` (its keys do not
-open), `stopped` (imported, not started) or `restricted`. `connected` and
-`logged_in` are contract 1's fields.
+open), `stopped` (imported, not started) or `restricted`. `address` is the account's
+own chat too, as items address it. `phone` is the account's phone number, digits
+without the `+`, on both platforms: a consumer reads the number there, and not in
+`address` or in the session's name. `connected` and `logged_in` are contract 1's
+fields.
 
 - `GET /sessions?owner=acme`: `{sessions: [...]}`, every session of the owner;
-  without `owner`, every session.
+  without `owner`, every session. `ended`, beside them, lists those the platform
+  ended whose keys the bridge keeps ([below](#a-session-that-ended)).
 - `PATCH /sessions/{session}` with `{"window_hours": 72}`: answers the session.
 - `DELETE /sessions/{session}`: logs the account out and forgets the session.
-  What the bridge keeps for the account goes; what it owes the consumer stays (a
-  push session's undelivered batches, a pull session's stream, which is read
-  until it owes nothing and then answers `404`). With `?logout=false` the
+  What the bridge keeps for the account goes; what it owes the consumer stays, and
+  is pulled or posted until nothing is owed. Then the session is `404`. Media stay
+  with their items; where `media.fetch` is `lazy` they end with the session, nobody
+  being left to fetch them, and answer `404 gone`. With `?logout=false` the
   session is released instead ([below](#moving-a-session-import-start-release)).
+
+### A session that ended
+
+A platform ends a session when the person unlinks it, or bans the account, and it
+can say so by mistake. The consumer hears the word (`logged_out`, `banned`); from
+then on the session is unknown to every route, and its stream is read until it owes
+nothing. A bridge whose platform leaves it the choice keeps the session's keys, and
+where it was, dialling with neither: nothing the platform says deletes them. A
+`404 unknown_session` for one carries `ended`, and `GET /sessions` lists them:
+
+```json
+{"sessions": [], "ended": [
+  {"session": "777000111@acme", "owner": "acme", "address": "777000111", "agent_id": "",
+   "event": "logged_out", "cause": "revoked", "reason": "AUTH_KEY_UNREGISTERED", "at": "2026-12-14T10:40:31Z"}]}
+```
+
+Its owner settles it:
+
+- `POST /sessions/{session}/start` tries it again on the keys it had, from where it
+  was, its rule with it. It connects, or the platform ends it again.
+- `DELETE /sessions/{session}` forgets it, keys and all, and logs it out in case the
+  platform knows it after all.
+- Pairing the account again starts over, as for one the bridge never held.
+
+open-bsp-gotd keeps them. open-bsp-whatsmeow cannot: its library drops a device's
+keys as WhatsApp unlinks it.
+
+A session found at start with no keys in the store is over too, and says
+`logged_out` with `cause: "unlinked"`. One whose keys are there and do not open is
+not: it is `locked` until they do.
 
 ### The delivery window
 
-A session's `window_hours` is how long an item stays owed: unread in a pull
-session's stream, or undelivered in a push session's outbox. Past it, the item
-is dropped and a `gap` word says so ([Gaps](#gaps)).
+A session's `window_hours` is how long an item stays owed while nobody
+acknowledges it, pulled or posted. Past it, the item is dropped and a `gap` word
+says so ([Gaps](#gaps)). It is also how long what a chat says waits for the chat to
+be judged, where it has to wait ([How a rule judges](#how-a-rule-judges)): past it,
+that is dropped with a `gap` too, whether or not the session is connected. Judged in
+time, it becomes an item, with a window of its own.
 
 The default is the bridge's (`default_hours`, 12 unless its operator sets
-another). A session may ask up to `max_hours`; more answers `422 invalid`. A
-longer window costs the bridge's disk: a pull session's unread media are kept
-with their items.
+another). A session may ask up to `max_hours` (168, a week, unless its operator
+sets another); more answers `422 invalid`. A longer window costs the bridge's disk:
+media nobody has acknowledged are kept with their items.
 
 ## Delivery
 
-### Push
+A session's stream is the same whoever starts the conversation. A consumer that
+accepts no connections asks for it (`pull`). One that does is sent it (`push`).
+Either way it gets the same answer, with the same items in the same order,
+acknowledges them, and fetches their files from the bridge.
 
-Where `delivery` has `push`, a session's batches are posted to its receiver
-(`POST <receiver>/whatsapp-web-webhook` on open-bsp-whatsmeow, the OpenBSP
-shape), its media before them, and its words to
-`<receiver>/whatsapp-web-management/sessions/events`. A batch is written to an
-outbox first, and posted oldest first per session; one waiting out a retry lets
-younger ones by. An outage (no answer, `408`, `429`, `502`, `503`, `504`) is
-retried until the window ends, a `500` for 5 minutes; any other answer is the
-receiver's final one. `gap` and `history_done` ride the outbox in their place
-among the batches; the other words are posted once, as they happen. Everything
-else in this document holds for push the same as for pull, `chat_seen` and
-`gap` included.
+**Order is strict within a session.** Items come in the order the bridge wrote
+them, history and words included. One that is not acknowledged holds back all that
+is behind it in its session, and nothing of any other session.
+
+**That is the order things reached the bridge, and an item may act on a message
+that has not come yet:** an edit, a reaction or a status for a message that history
+brings later, for one that WhatsApp's encryption delayed, or for one the consumer
+has just sent and has no answer for yet. The message may also never come, when it
+is older than all the session holds. A consumer keeps such an item by the message's
+id, or drops it: once acknowledged, it does not come again.
 
 ### Pull
-
-A consumer that accepts no connections pairs with `delivery: "pull"` and reads
-the session's stream.
 
 `POST /sessions/{session}/pull`
 
 ```json
-{"after": "1841", "wait": 25, "limit": 50}
+{"after": "1841", "wait": 25, "limit": 20}
 ```
 
 → `200`:
 
 ```json
 {
+  "session": "5491155550100@acme",
   "items": [
     {"cursor": "1842", "type": "batch", "body": {"session": "5491155550100@acme", "organization_address": "5491155550100", "messages": [ … ]}},
-    {"cursor": "1843", "type": "event", "body": {"event": "gap", "session": "5491155550100@acme", "owner": "acme", "organization_id": "acme", "address": "5491155550100", "extra": { … }}}
+    {"cursor": "1843", "type": "event", "body": {"id": "5f0c2b7e91a4d368", "timestamp": "2026-12-14T10:40:33Z", "event": "gap", "session": "5491155550100@acme", "owner": "acme", "organization_id": "acme", "address": "5491155550100", "extra": { … }}}
   ],
   "cursor": "1843",
   "filter_revision": "9f2c41d0"
@@ -388,40 +467,242 @@ the session's stream.
   acknowledged and leaves the bridge, its media too. Absent or `""`, nothing
   is, and the read starts at the oldest item still owed. A cursor is opaque:
   send back what was answered. One above the highest the session was ever
-  answered (the bridge's store was put back to an earlier day) acknowledges
-  nothing either: the read starts at the oldest item owed, and a consumer goes
-  on from the cursors of what it is answered.
+  answered (the session was moved here, or the bridge's store was put back to an
+  earlier day) acknowledges nothing either: the read starts at the oldest item owed,
+  and a consumer goes on from the cursors of what it is answered.
 - Items come oldest first, at most `limit` (default 20, at most 100). An item's
   `cursor` acknowledges through it; the answer's `cursor` is the last item's, or
   `after` when none came, and is the next `after`.
 - With nothing owed the read waits up to `wait` seconds (default and most 30; `0`
   answers at once), and answers as soon as an item lands.
-- `filter_revision` is the session's rule's revision as stored now, `null` with
-  no rule ([Writing the rule](#writing-the-rule)).
+- `session` is the session's name, and `filter_revision` its rule's revision as
+  stored now, `null` with no rule ([Writing the rule](#writing-the-rule)).
 - Words ride among the batches, so `logged_out` comes after the last batch
   before it. A session the bridge no longer holds is read until it owes
-  nothing, then answers `404 unknown_session`. A push session answers
-  `409 push_session`, once what an earlier pull pairing of it left is read.
+  nothing, then answers `404 unknown_session`. One that pushes answers
+  `409 push_session`.
 
 Nothing in the reading assumes the bridge behind it: a consumer resolves `uri`
 against the URL it pulled from (an absolute one stands as it is) and holds
 cursors as opaque strings, so another server can answer the same reads from its
 own store.
 
+### Push
+
+The bridge posts to the session's `webhook_url` what a pull that names no `limit`
+would answer, as soon as something is owed:
+
+```http
+POST <webhook_url>
+Authorization: Bearer <token>
+Bridge-Contract: 2.1
+Content-Type: application/json
+```
+
+```json
+{"session": "5491155550100@acme", "items": [ … ], "cursor": "1843", "filter_revision": "9f2c41d0"}
+```
+
+`<token>` is the one that calls to the bridge carry.
+
+- **A `2xx` acknowledges all of it,** as a pull does by sending back its `cursor`:
+  the items leave the bridge, their media too. The body of the answer is not read.
+- **Anything else, or no answer, means later.** Nothing is acknowledged, and the
+  bridge posts again from the oldest item owed, after 1 second at first and a
+  minute at most. An item whose window ends first is dropped, and a `gap` says so
+  ([Gaps](#gaps)). No status refuses an item for good: a consumer that cannot read
+  one takes it all the same, as one that pulls must. A redirect is not followed; it
+  means later too.
+- **One post at a time per session,** so nothing overtakes. Each session has its
+  own, and one that is not answered holds up no other.
+- **Files are fetched before answering.** A `uri` is relative to the session's pull
+  address, though it is not pulled: `media/<id>` is
+  `GET /sessions/{session}/media/<id>` on the bridge ([Media](#media)). The `2xx`
+  lets the bytes go.
+- **A post is given 15 minutes to be answered,** time to fetch the files of all its
+  items. A consumer with none to fetch writes the items down, answers, and does its
+  work after.
+- **The same items may come twice,** when the bridge heard no answer to a post that
+  was taken, or gave up on one still being read. They have the same cursors, ids and
+  `uri`s, and newer items may follow them. A consumer that keeps each file as it
+  fetches it does not fetch it again, so the next post goes faster.
+- **A post can be large.** A batch of history holds up to 200 messages, and one after
+  an outage all that WhatsApp kept meanwhile, so a consumer, and any proxy before it,
+  takes bodies of 16 MB.
+
 ### Items
 
-A batch's body is what a push session would post; a word's is the session
-event. Both are the same on either platform. Their content parts are OpenBSP's,
+An item's `body` is a batch or a word, the same on either platform. Their content
+parts are OpenBSP's,
 which `CONTRACT.md` lists row by row: `text`, `file`, `media_placeholder`, and
-data parts (`reaction`'s emoji in `text`, `location`, `contacts`, `poll`,
-`poll_vote`, `unsupported`, …). What the bridge cannot read is sent as
+data parts (`reaction`, `location`, `contacts`, `poll`, `poll_vote`,
+`poll_tally`, `interactive`, `unsupported`, …). What the bridge cannot read is sent as
 `unsupported` (content) or `unknown` (a room line), never dropped unnamed.
+
+A batch's lists have no order among them. A consumer reads its `messages` first: the
+statuses, edits and revokes beside them may be of those.
+
+| Part | |
+|---|---|
+| `file` | `voice`, `round` and `animation` on its `file` tell a voice note, a round video and a GIF from a sound and a video, where the platform does |
+| `reaction` | `data: {action, name, unicode}`, `re_message_id` what is reacted to. `added` is a person's reaction, `removed` one they have no more. A reaction swapped for another is one `added` where a person holds one (WhatsApp), and the `removed`, then the `added`, where they may hold several (Telegram) |
+| `poll` | `data: {question, options, selectable_count}`, 0 for as many as one likes. `public: true` says it names its voters, `quiz` that one option is right, `closed` that it takes no more votes |
+| `poll_vote` | One voter's choice, its sender the voter: `data: {question, selected, results}`. It replaces that voter's earlier one, and `selected: []` is the vote withdrawn. `results` is `[{option, votes, voters}]`, the poll as it stands, `voters` those the platform names |
+| `poll_tally` | What a poll says when its count moved and the platform does not say whose vote it was (Telegram's anonymous polls): `data: {question, results, closed}`, and no sender. It is a count and nobody's vote |
+
+**A status** (`statuses`) says a message was sent, delivered, read or played. In a
+direct chat each is a time (`{"read": "…"}`); in a group, the time of each reader by
+address (`{"read": {"5491166660200": "…"}}`), or the time alone where the platform
+does not say whose it was. `by`, on both platforms, is who read or played it: the
+account itself, on another of its devices, or the other side of a direct chat. A
+consumer reads it there, and never in the message's id.
+
+With `up_to: true` it speaks for every earlier message of its kind in its chat as
+well, on a platform that says how far a chat is read rather than which message
+(Telegram): a read by the other side reaches the account's messages up to the one it
+names, a read by the account the other side's. A consumer that does not know `up_to`
+marks that one message, and leaves unread what was read before it.
+
+**A room line** (`rooms`) is a change to the chat, and the chat's name when a group
+is first heard of: a line with its `name` and no change comes before its first
+message since the bridge started. A change the contract has no field for is
+`unknown: ["<the platform's name for it>"]`; where the platform says more, `service`
+holds it, `{type, …}` in the platform's own words, and `message` the message it
+speaks of. `view` is the account's own view of the chat, which nobody else in it has: a
+mute, a pin in its list of chats, a mark of unread, a label. It says what moved, both
+ways (`{"muted": false}`). What it leaves out, and a line with no `view`, mean that the
+server has nothing to say about it: a consumer keeps what it knew.
+
+A message is sent whole. What it answers, quotes, forwards or offers rides as
+fields of its content:
+
+| Field | |
+|---|---|
+| `re_message_id` | The message it answers, or acts on; in a dispatch with `forwarded`, the message it forwards ([Dispatch](#dispatch)) |
+| `quote: {text, entities, offset}` | The part of that message it quotes, where the platform has quotes (Telegram) |
+| `forwarded`, `forwarded_from: {address, name, date}` | It was forwarded; where from, when the platform says (Telegram) |
+| `via_bot` | The bot it came through (Telegram) |
+| `mentions: [{address, name, username}]` | The people its text names: `address` when the bridge knows whose the `username` is. Answering the account's message is no mention of it |
+| `interactive` | The choices a bot put under a message that is not a text ([A bot's buttons](#a-bots-buttons)) |
+| `rich` | The message is a document ([Documents](#documents)) |
+
+Any part may carry `artifacts`, parts made from it by whoever serves the stream and
+never written by its sender, so a consumer shows them apart from the message:
+
+```json
+{"type": "data", "kind": "media_placeholder", "text": "from this morning",
+ "file": {"mime_type": "audio/ogg", "size": 20480},
+ "artifacts": [{"type": "text", "kind": "transcription", "text": "We are on for five o'clock."}]}
+```
+
+`transcription` is what a recording says, and `description` what a picture or a
+document shows. A consumer ignores a kind it does not know. Neither bridge sends any.
+
+#### A bot's buttons
+
+A bot's message that offers choices is a data part, `kind: "interactive"`: the
+part's `text` is what the bot wrote, its `data` the choices.
+
+```json
+{"type": "data", "kind": "interactive", "text": "Pick a day",
+ "data": {"form": "inline_keyboard",
+          "options": [{"id": "day:1", "title": "Monday"}, {"id": "day:2", "title": "Tuesday"}],
+          "links": [{"title": "Terms", "url": "https://example.org/terms"}]}}
+```
+
+- `form` is the platform's own shape: `buttons`, `list`, `native_flow` or
+  `template` on WhatsApp, `inline_keyboard` or `reply_keyboard` on Telegram.
+- `options` are what a reply can press; `links` leave the chat (a URL, a phone
+  number) or need the platform's own app, which `action` then names, and cannot
+  be pressed. `row` is the button's row on the keyboard, on a platform that
+  lays them out (Telegram).
+- Buttons under a file, a location or a poll come on that part's `interactive`,
+  in the same shape.
+- **A press** is a text dispatch whose `re_message_id` names the message and
+  whose `text` names one of its options, by title or by id. Naming none answers
+  `422 invalid`, listing them. A press the platform keeps no message of answers
+  with the bot's own reply beside it, `answer: {text, alert, url}`, when the bot
+  gives one (Telegram's inline buttons).
+
+#### Formatting
+
+Where `formatting` is `entities`, a text, a file's caption and an edit carry
+their text plain, and its formatting beside it:
+
+```json
+{"type": "text", "kind": "text", "text": "Meet Ana at the usual place",
+ "entities": [{"type": "bold", "offset": 0, "length": 4},
+              {"type": "mention", "offset": 5, "length": 3, "address": "777000222"},
+              {"type": "link", "offset": 12, "length": 15, "url": "https://example.org/map"}]}
+```
+
+- `offset` and `length` count UTF-16 code units, as Telegram does: a consumer in
+  JavaScript slices the text with them as they are.
+- `type` is one of `bold`, `italic`, `underline`, `strike`, `spoiler`, `code`,
+  `pre` (with `language` when it says one), `link` (with `url`), `quote`, and
+  `mention`: a person, with `address` when the platform names them, else the
+  `@handle` the text spells. A platform's other kinds come under its own names
+  (`CONTRACT.md`); a consumer keeps or ignores a type it does not know.
+- The text is never rewritten into marks of any markup: the same message reads
+  the same with or without its entities.
+- A dispatch carries `entities` the same way. One that carries none is read as
+  Markdown (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``), as on WhatsApp, and
+  `entities: []` says the text is plain. `[text](url)` is a link on Telegram; WhatsApp
+  has none under a text, and sends it as it is written. A bridge whose `formatting` is
+  not `entities` ignores them.
+
+Where `formatting` is `inline` (WhatsApp), the marks are in the text itself, and no
+`entities` come. They are Markdown's, the same a dispatch takes, and not the
+platform's own: `**bold**`, `_italic_`, `~~strike~~`, `` `code` ``. So one body says the
+same on both, and a text read back may be sent as it came.
+
+#### Documents
+
+A platform may let a message be a document: headings, lists, tables, pictures and
+buttons in one (Telegram's rich messages, which bots send). It is said twice, so
+that a consumer reads it whether or not it knows this section:
+
+- **As any message.** `text` is all of it laid out, a line for each of its lines,
+  its formatting as `entities`; its first medium is the message's own `file`, the
+  text its caption; its buttons are the message's choices.
+- **As a document**, in `rich`: its blocks in order, each with the stretch of
+  `text` that is its own, in UTF-16 units as an entity's is, and what no text says.
+
+```json
+{"type": "file", "kind": "image", "text": "March\nSales went up\nCity | Sold\nRosario | 40",
+ "entities": [{"type": "bold", "offset": 0, "length": 5}],
+ "file": {"uri": "media/3f9c0a2e71d4b856", "mime_type": "image/jpeg", "size": 48211},
+ "rich": {"blocks": [
+   {"type": "heading1", "offset": 0, "length": 5},
+   {"type": "photo", "offset": 6, "length": 13, "kind": "image",
+    "file": {"uri": "media/3f9c0a2e71d4b856", "mime_type": "image/jpeg", "size": 48211}},
+   {"type": "table", "offset": 20, "length": 24, "blocks": [
+     {"type": "row", "offset": 20, "length": 11, "blocks": [
+       {"type": "cell", "offset": 20, "length": 4, "header": true},
+       {"type": "cell", "offset": 27, "length": 4, "header": true}]},
+     {"type": "row", "offset": 32, "length": 12, "blocks": [
+       {"type": "cell", "offset": 32, "length": 7},
+       {"type": "cell", "offset": 42, "length": 2}]}]}]}}
+```
+
+| On a block | |
+|---|---|
+| `type` | The platform's word for it (`paragraph`, `heading2`, `list`, `item`, `table`, `row`, `cell`, `photo`, `map`, `buttonRow`, …) |
+| `kind`, `file` | A medium's kind and its bytes, fetched as any message's, each block its own; no `uri` when the platform has it no more |
+| `location`, `url`, `language` | A map's point; where an embed or a linked picture leads; a code block's language |
+| `checked` | An item with a box, ticked or not |
+| `header`, `colspan`, `rowspan` | A cell of a table's heading, and one that takes more than its place |
+| `blocks` | What it holds |
+| `unread: true` | The bridge does not read this kind: its name stands in the text, in brackets, and nothing of what it held |
+
+`truncated: true` on the document says the platform sent a part of it and did not
+hand over the rest. An edit carries the whole document again.
 
 Contract 2 adds to every batch and word:
 
 | Field | On | |
 |---|---|---|
-| `session` | every batch and word | `<address>@<owner>` |
+| `session` | every batch and word | The session's name ([Naming a session](#naming-a-session)) |
 | `owner` | every word | `organization_id` carries the same, for contract 1 |
 | `chat_seen` | batches | A refused chat's announcement ([Seen chats](#seen-chats)) |
 | `request` | history batches | The history request they answer ([History](#history)) |
@@ -434,17 +715,29 @@ The facts each line carries, so a consumer can judge a line without a read:
 | `conversation_members` | the same | from the group's info | from the chat; a channel's count when Telegram gives it |
 | `conversation_admin` | the same | yes | yes |
 | `conversation_broadcast` | the same | a channel | a channel |
-| `conversation_community` | the same | the community a group belongs to | none |
+| `conversation_community` (`community` on a room line) | the same | the name of the community a group belongs to | the same |
+| `conversation_username` (`username` on a room line) | the same | none | a group's or a channel's public handle, by which anybody opens it |
 | `sender_username` | messages | none | yes |
+| `sender_phone` | messages | none: `sender_address` is it | when Telegram shows it to the account, digits |
+| `sender_bot` | messages | none | the sender is a bot |
 | `sender_picture: {id, visibility}` | messages | none | `visibility: {personal, min, contact, mutual}` |
+
+The account itself is named by its address wherever an item names people
+(`sender_address`, `by`, `joined`, a mention), whatever other id the platform gives
+it, so `sender_address` equal to `organization_address` is the account's own.
 
 Some fields are one account's view, not the chat's: `sender_saved`, `muted`,
 `archived`, room `view` lines, and message ids on a platform that numbers
 messages per account (Telegram's direct chats and basic groups). A consumer that
 merges several accounts' items keeps these per account.
 
-An item never carries a platform secret: no access hashes, file references,
-thumbnails or contacts' phone numbers that the chat did not show.
+An edit carries the message as it now stands: its `text`, `entities` and
+`mentions`, `file` when the medium changed, `interactive` when it offers
+choices, and `rich` when it is a document. A message read from history, already
+edited, says when in `edited_at`, where the platform does.
+
+An item never carries a platform secret: no access hashes, file references or
+thumbnails, and no phone number the platform does not show the account.
 
 ### Gaps
 
@@ -452,20 +745,21 @@ When items are lost, the stream says so with a `gap` word, at the place the
 loss is found:
 
 ```json
-{"event": "gap", "session": "5491155550100@acme", "owner": "acme", "organization_id": "acme", "address": "5491155550100",
+{"id": "5f0c2b7e91a4d368", "timestamp": "2026-12-14T10:40:33Z",
+ "event": "gap", "session": "5491155550100@acme", "owner": "acme", "organization_id": "acme", "address": "5491155550100",
  "extra": {"cause": "window", "from": "2026-12-14T09:12:00Z", "to": "2026-12-14T10:40:31Z", "count": 312,
            "chats": ["120363000000000001@g.us", "5491166660200"]}}
 ```
 
 | `cause` | Platform | What was lost |
 |---|---|---|
-| `window` | both | Items unread (or undelivered) past the session's window |
+| `window` | both | Items nobody acknowledged within the session's window, or what waited as long for its chat to be judged ([How a rule judges](#how-a-rule-judges)) |
 | `intake` | both | Traffic the bridge received and could not write, after its retries |
 | `too_long` | Telegram | The server's catch-up after an outage was cut short |
 
-- `from` and `to` bound the loss: when the lost items were queued (`window`),
-  or when the lost traffic happened (`intake`). `count` is how many items
-  (`window`) or lines (`intake`) were lost, absent when the bridge cannot tell.
+- `from` and `to` bound the loss: when the lost items were queued, or began to wait
+  (`window`), or when the lost traffic happened (`intake`). `count` is how many
+  items (`window`) or lines (`intake`) were lost, absent when the bridge cannot tell.
   `chats` names the chats it was in, when the bridge knows; absent means any
   chat. At most 100 chats, with `chats_truncated: true` past that.
 - A gap is appended when the loss is found, so it may follow items newer than
@@ -479,7 +773,7 @@ loss is found:
 
 A session's filter decides what the bridge takes in: what it stores, downloads,
 reads and delivers. The consumer writes it and remains the authority; a
-consumer such as Sonar keeps judging every item itself as well. The filter
+consumer such as a CRM keeps judging every item itself as well. The filter
 exists so that the bridge neither keeps nor fetches what the consumer would
 throw away.
 
@@ -503,8 +797,8 @@ throw away.
 |---|---|
 | `revision` | Required, the writer's own string, at most 128 bytes. The bridge stores it and echoes it verbatim. |
 | `mode` | Required: `none` (only what is watched) or `all` (everything not refused). |
-| `watch`, `ignore` | Chat references. |
-| `watch_only` | Under mode `all`, what passes only when watched: `broadcast`, a channel; `min_members`, a group of at least that many members (`0` or absent: no limit). |
+| `watch`, `ignore` | Chat references, spelled as items and `GET /chats` spell them, or `self`, the account's own chat, on both platforms. A rule is matched by address and asks the platform nothing, so what could never match is `422 invalid`, here and at pairing: what is no reference at all and, where a chat has no other name than its id (Telegram), an `@handle` or a number written `+<E.164>`. |
+| `watch_only` | Under mode `all`, what passes only when watched: `broadcast`, a channel (on WhatsApp, one the account runs: the only ones that arrive); `min_members`, a group of at least that many members (`0` or absent: no limit). |
 | `if_revision` | Optional: write only if the stored revision is this one, else `409 revision_conflict`. |
 
 `GET /sessions/{session}/filter` answers the stored rule, or
@@ -520,12 +814,24 @@ In order, the first that applies decides:
 2. A chat on `ignore` is refused, even when it is also on `watch`.
 3. A chat on `watch` is admitted.
 4. Mode `none`: refused.
-5. Mode `all`: admitted, unless `watch_only` refuses it. A group whose member
+5. A channel the account follows and does not run, where
+   `filter.followed_channels` is `watched`: refused, with no rule too. While the bridge
+   cannot learn whether the account runs it, its items wait, as a group's do below.
+6. Mode `all`: admitted, unless `watch_only` refuses it. A group whose member
    count the bridge does not know is read once to learn it, and admitted if
-   that read fails. Membership lines (`joined`, `left`) skip this step: they
-   are judged by mode and lists alone.
+   the platform refuses that read; while it asks to wait, or is out of reach,
+   the group's items wait too, in their order, and the other chats' go on. A message
+   edited or deleted while it waits arrives first, and its edit or its revoke after
+   it. Items wait for the session's window at most, and what is dropped then is
+   named by a `gap` of cause `window`. WhatsApp's do not wait: they pass while the
+   count is not known. Membership
+   lines (`joined`, `left`) skip this step: they are judged by mode and lists alone.
 
-No rule: everything passes. A rule that exists but cannot be read stops the
+The account's own chat (Telegram's Saved Messages, WhatsApp's chat with itself) is
+judged as any other: under mode `none` it passes only when watched, as `self` or by
+its address.
+
+No rule: everything passes, but what step 5 refuses. A rule that exists but cannot be read stops the
 session's intake until it can be, as a failed write does
 ([Intake and delivery guarantees](#intake-and-delivery-guarantees)): nothing is
 judged without it. Messages wait for it, uncounted; what the platform takes as
@@ -576,7 +882,7 @@ stream stay.
 - **`revision` is opaque to the bridge**: a hash of the rule's canonical form
   works, and needs no counter. "Stale" means "different". A writer that may race
   another uses `if_revision`.
-- **Several owners, one number**: each session has its own rule.
+- **Several owners, one account**: each session has its own rule.
 
 ## Seen chats
 
@@ -610,8 +916,11 @@ When it is sent:
 
 It never carries a message, a sender or a count of messages. The bridge fills
 it from what it already holds (the event, its caches, a WhatsApp pairing's chat
-list) and never reads the platform for it. With no rule nothing is refused, and
-`chat_seen` never comes.
+list) and never reads the platform for it. With no rule nothing is refused but
+the channels the account only follows, where a rule can watch them
+(`filter.followed_channels`): each is announced as any refused chat is, to a
+consumer with no rule too, which could not know of it otherwise. On WhatsApp, with
+no rule, `chat_seen` never comes.
 
 The bridge keeps its record of each chat it has seen until the session ends:
 the kind, name, members and last activity, and, on WhatsApp, an anchor (the
@@ -641,13 +950,16 @@ Conventions:
 - **Pages.** A list answers `next_cursor`, `null` at the end; send it back as
   `cursor`. `limit` defaults to 100, at most 200.
 - **Rate limits.** A platform's flood limit, or the bridge's own limiter,
-  answers `429` with `Retry-After`. The bridge waits out anything of 5 seconds
-  or less on a read itself. It keeps one flood record per account and call
+  answers `429` with `Retry-After`, on every read, the first page of a chat list
+  included. The bridge waits out anything of 5 seconds or less on a read itself. It keeps one flood record per account and call
   family, and while one lasts, every caller gets `429` at once, so a burst never
   reaches the platform.
 - **Unknown things.** An unknown chat is `404 unknown_chat`; a person the bridge
   cannot address is `404 unknown_peer` (on Telegram, one it has never met, so it
   holds no access hash). Neither is `unknown_session`.
+- **A session with no link** answers `503 not_connected` to what needs the
+  platform. One whose keys do not open answers `503 keys_unavailable` to every
+  read, those the bridge could answer from what it keeps too.
 - **Reads keep nothing.** A read answers what the consumer asked for, filter or
   not, and stores nothing in the stream but the profile a person's read posts
   on the contacts feed ([People](#people)). Only a history *request* is intake,
@@ -685,7 +997,7 @@ picture's bytes, with `Picture-Id`, or `404 {code: "no_picture"}`.
 `GET /sessions/{session}/chats`:
 
 ```json
-{"chats": [{"address": "-4123456789", "kind": "group", "name": "Suppliers", "members": 14,
+{"chats": [{"address": "-4123456789", "kind": "group", "name": "Suppliers", "username": "suppliers", "members": 14,
             "admin": false, "muted": false, "archived": false, "last_activity": "2026-12-17T10:02:11Z"}],
  "next_cursor": null}
 ```
@@ -697,8 +1009,8 @@ out). The list is ordered by address, which no traffic moves, so a chat
 active between two pages' reads is neither skipped nor answered twice.
 
 `GET /sessions/{session}/chats/{chat}` answers one chat's facts: `address`,
-`kind`, `name`, `members`, `admin`, `broadcast` or `community` where
-the platform has them.
+`kind`, `name`, `members`, `admin`, and `username`, `broadcast` or `community`
+where the platform has them.
 
 ### Members
 
@@ -745,7 +1057,8 @@ The messages arrive on the stream as batches with `history: true` and
 `request`, then a `history_done` word:
 
 ```json
-{"event": "history_done", "session": "…", "owner": "acme", "organization_id": "acme", "address": "…",
+{"event": "history_done", "id": "9e4c1f20a7b35d68", "timestamp": "2026-12-23T18:07:12Z",
+ "session": "…", "owner": "acme", "organization_id": "acme", "address": "…",
  "extra": {"request": "a1b2c3d4e5f60718", "chat": "120363000000000001@g.us", "messages": 143, "reason": "since"}}
 ```
 
@@ -757,6 +1070,9 @@ The messages arrive on the stream as batches with `history: true` and
 | `since` | From the server, complete, in pages the bridge paces itself. |
 | `before_message` | Through the account's phone, best effort. The bridge asks for the messages before the chat's anchor (the newest message it has seen there), then before the oldest that came, until `since` or `count`. The phone must be online; one that does not answer in 2 minutes ends the request with `no_answer`. The anchor message itself is not among them: asked after the chat's next message, it is. |
 
+A bridge that serves pages may serve requests too (Telegram's does), so a
+consumer can take history from both bridges one way.
+
 One request per chat runs at a time; another answers `409 in_flight`. A chat
 the bridge has never seen answers `409 no_anchor` where the request needs one.
 History messages overlap live ones; a consumer deduplicates them by external
@@ -764,9 +1080,10 @@ id.
 
 ### Contacts
 
-`GET /sessions/{session}/contacts?q=ana`: `{contacts: [{address, name}]}`, the
-address book's entries that match `q` (required; at most 25): names folded for
-case and accents, every word found, digits matched against the address.
+`GET /sessions/{session}/contacts?q=ana`: `{contacts: [{address, name, username}]}`,
+the address book's entries that match `q` (required; at most 25): names folded for
+case and accents, every word found, digits matched against the address. Where people
+have handles (Telegram), `q` matches those too, and `q=@ana` those alone.
 
 ### Rooms
 
@@ -774,29 +1091,52 @@ Writes on chats, where the platform allows:
 
 | Route | Body | |
 |---|---|---|
-| `POST /sessions/{session}/chats` | `{name, members}` | Make a group; answers it, with `not_added` for each seat not filled |
+| `POST /sessions/{session}/chats` | `{name, members}` | Make a group; answers it, with `not_added` ([Seats](#seats)) |
 | `POST /sessions/{session}/chats/join` | `{link}` or `{handle}` | Join (`chats.join`); answers the chat |
 | `PATCH /sessions/{session}/chats/{chat}` | `{name}` | Rename |
 | `DELETE /sessions/{session}/chats/{chat}` | | Leave |
 | `POST /sessions/{session}/chats/{chat}/members` | `{members}` | Add |
 | `DELETE /sessions/{session}/chats/{chat}/members` | `{members}` | Remove |
 
+#### Seats
+
+Whoever cannot be seated costs nobody else their seat. `not_added` and
+`not_removed` are lists of `{address, message}`, `address` as it was asked for.
+
+- **Making a group** always answers `not_added`, `[]` when everybody is in. Where
+  the platform makes no group of one (Telegram), one with nobody the bridge can
+  address is not made: `422`, with `not_added`.
+- **Adding** answers `200` when everybody was, and `422 refused` with `not_added`
+  when somebody was not: the rest were, and only the ones named are asked for again.
+- **Removing** does the same with `not_removed`; but somebody who is not in the chat
+  is said first, `422 invalid`, and nobody is removed.
+- A call cut short halfway (a flood, a dropped line) names whoever was left in the
+  same list, beside its own code.
+
+A chat whose admins let people in one by one answers a join with `202
+{"asked": true}`: the request is made, and the chat's own room line says when
+the account is in.
+
 The platform's refusals pass through: `403` when the account is no admin, `404`
-for a chat it is not in, `422` naming each seat it would not fill. What the
-consumer sees of a change afterwards is the chat's own room line.
+for a chat it is not in. What the
+consumer sees of a change afterwards is the chat's own room line. A change whose
+answer was lost is `504 unconfirmed`: read the chat before making it again. A group
+that was being made has no address to read: look for its `created` line, or for its
+name in `GET /chats`, before making another. So it is with one the platform made and
+did not name.
 
 ### What the bridge reads by itself
 
 Both bridges read these with no call from the consumer, for admitted chats
-only, except the list of the account's groups, which the filter judges every
-group's size by:
+only, except the list of the account's groups (its chats, on Telegram), which the
+filter judges every group's size by:
 
 | Read | When | WhatsApp | Telegram |
 |---|---|---|---|
 | A person's profile, onto the contacts feed | First meeting (their message, or the account's own to them); when the platform says their picture or about changed | yes, 20 people every 10 s | yes, spaced per account |
 | The account's own profile, as the `profile` word | On its first connect in a process, daily, on change | yes | yes |
 | A group's facts, stamped on its lines | First line in a process; after a change | yes | yes; a channel's count at most daily |
-| Every group the account is in, with its member count, so the filter knows group sizes from the start | On connect, at most daily | yes | none needed: every update carries its basic group with the member count, and `watch_only.broadcast` needs none for a channel |
+| Every group the account is in, with its member count, so the filter knows group sizes from the start | On connect, at most daily | yes | with the chat list, whose marks (muted, archived, pinned) and peers it needs too |
 | Channel roles | A channel's first post | yes | yes |
 | Names of peers an update cites by id alone | On the update | none | yes |
 | A reaction's full list of reactors | When the platform sends counts only | none | yes |
@@ -828,8 +1168,39 @@ Idempotency-Key: 7f3a9c2e-6b1d-4e8a-9c0f-2d5b8e1a4c60
 - A chat written another way than the platform files it (a respelled number, a
   first message to `@handle`) is answered with `conversation_address`, the chat
   the platform filed it under; what comes back from that person comes from it.
+- **`left_out`** lists what of the content the platform would not take, the rest
+  sent without it: `re_message_id` (the message it answers is gone), `quote` (its
+  words are not the message's), `forwarded` (words of one's own cannot be marked as
+  forwarded there), `text`, `file` or `data` (the message named was forwarded in their
+  place). Absent, all of it went.
+- **To forward a message on either platform,** send its content with `forwarded: true`
+  and `re_message_id` set to the forwarded message's own `external_id`, in place of any
+  its content came with: that one names the message it answered, and Telegram would
+  forward that instead. To send on the message `tgd.777000111.777000222.41`, which
+  answered `….40`:
+
+  ```json
+  {"type": "text", "text": "See you at nine", "forwarded": true,
+   "re_message_id": "tgd.777000111.777000222.41"}
+  ```
+
+  WhatsApp sends the content, marked as forwarded. Telegram marks only what it forwards
+  itself, so the message `re_message_id` names is forwarded, from whatever chat it is
+  in but one on `ignore` ([Watch it first](#watch-it-first)), and the content is put
+  aside, named in `left_out`. There a forward needs no content; and one that names no
+  message goes out as its content, `left_out: ["forwarded"]`.
 - `POST /dispatch` (contract 1) takes the same body, finding the session by
   `record.organization_address`.
+
+What a platform takes in one message, past which the dispatch is a `422` and nothing
+is cut:
+
+| | WhatsApp | Telegram |
+|---|---|---|
+| A text | no limit the bridge knows | 4096 characters |
+| A caption under a file | the same | 1024 characters |
+| Contact cards | several in one | one: two in a dispatch are `422 invalid` |
+| A file | an image 5 MB, a sound or a video 16 MB, a sticker 500 kB, a document 100 MB | 100 MB of any kind; an image over 10 MB goes as a file |
 
 ### Watch it first
 
@@ -837,10 +1208,17 @@ A `message` or `status` dispatch into a chat the session's rule refuses answers
 `409 outside_filter`, and nothing is sent: the consumer watches the chat (writes
 a rule that admits it), then sends. Starting a new direct chat is the same two
 steps. A `contact` dispatch writes the address book, not a chat, and passes.
-With no rule, nothing is refused.
+With no rule, nothing is refused but what is refused there with none (a channel the
+account only follows).
 
 The rule judges the chat as written, or as the platform resolves it (a
-respelled number, an `@handle`); either admitted is enough.
+respelled number, an `@handle`); either admitted is enough, unless the chat it
+resolves to is on `ignore`.
+
+Ignoring a chat keeps its words in: where the platform does the forwarding (Telegram), a
+message of a chat on `ignore` is not forwarded into another, and the dispatch answers
+the same `409 outside_filter`, with nothing sent. One of a chat that is only not watched
+is forwarded.
 
 ### Idempotency
 
@@ -852,52 +1230,69 @@ respelled number, an `@handle`); either admitted is enough.
 | is still running | `409 in_flight`, `Retry-After: 1` |
 | was answered `2xx` | The same answer, with `Idempotent-Replayed: true`; nothing is sent |
 | was answered `422` | The same answer, with `Idempotent-Replayed: true`: the same send fails the same way |
+| was answered `504 unconfirmed` | Sends again under the same id, which settles it (below). A press on a bot's button has no id: the same answer, and nothing is pressed again |
 | was answered anything else (`409 outside_filter`, `429`, `503`, …) | Sends again: nothing went out the first time |
 | comes with another body | `422 key_reused` |
 
 Another `media_url` is not another body: a link signed anew for each try names
-the same file.
+the same file. Nor is another `engaged_until`.
 
 The platform's own send id is derived from the key: Telegram's `random_id`,
-WhatsApp's message id. A resend after a crash between the send and its answer
-carries the same id: Telegram discards a repeated `random_id`, and on both the
-answer and the echo carry one external id.
+WhatsApp's message id. A resend after a crash between the send and its answer, or
+after an answer that was lost, carries the same id, so the platform keeps one
+message, and the answer and the echo carry one external id. Telegram does not say
+which message had the id: the bridge finds it in the chat, and one it does not
+find is `504 unconfirmed` again, never `sent`.
+
+**`504 unconfirmed`** is a send whose outcome nobody knows. Sent with a key, send it
+again with that key. Sent with none, it may be said twice: the chat, or its echo
+on the stream, tells whether it went out. A consumer of 2.0 takes a `504` for a
+bridge out of reach, which leaves it as unsure.
 
 ### Errors
 
 `400 bad_request` (a body or a key that cannot be read); `404
-unknown_session`; `409 outside_filter`, `in_flight` or, for a session named by
-its number alone, `ambiguous_session`; `422 invalid`, `refused` or
+unknown_session`, or `unknown_peer` for a chat the bridge cannot address (on
+Telegram, one the account never met); `409 outside_filter`, `in_flight` or, for a session named by
+its address alone, `ambiguous_session`; `422 invalid`, `refused` or
 `key_reused`; `429 rate_limited`; `503 not_connected`, `keys_unavailable`,
 `filter_unavailable` or `unavailable` (a medium that could not be fetched or
-uploaded). Every `409`, `422`, `429` and `503` means this call sent nothing.
+uploaded, or that found no room among those being sent); `501 unsupported`
+(`dispatch.sends`) while the platform lets the account read and not write. Every
+one of them means this call sent nothing. `504 unconfirmed` alone means it may
+have ([Idempotency](#idempotency)). What is wrong with a `media_url` is said
+without the link, which may be signed.
 Without `Bridge-Contract: 2`, a rate limit is `503`, as in contract 1.
 
 ## Media
 
 A file part's `uri`, and a profile's `picture`, is `media/<id>`, `<id>` 16
-lowercase hex digits: a URL relative to the one the consumer pulls from, which
-resolves to `GET /sessions/{session}/media/{id}` with the same bearer.
+lowercase hex digits: a URL relative to the session's pull address, whether the
+session pulls or pushes. It resolves to `GET /sessions/{session}/media/{id}`, with
+the same bearer.
 
 - The bytes are there until the item naming them is acknowledged; then
-  `404 gone`. A pull consumer fetches what it wants before it acknowledges.
+  `404 gone`. A consumer fetches what it wants before it acknowledges.
 - `media.fetch: "eager"`: the bridge downloads at intake (admitted chats only)
   and keeps the bytes with the item. A medium over `max_bytes` arrives as
   `media_placeholder`, the reason in `status`.
-- `media.fetch: "lazy"`: the bridge downloads on the `GET`. `?max_bytes=N`
-  answers `413 too_large` with `{size}` before downloading anything larger. An
-  expired platform reference is renewed by the bridge. A flood answers `429`.
+- `media.fetch: "lazy"`: the bridge downloads on the `GET`. An expired platform
+  reference is renewed by the bridge. A flood answers `429`.
+- `?max_bytes=N` answers `413 too_large` with `{size}` for anything larger, on both: no
+  byte of it is sent, nor downloaded where the bridge does not hold it yet.
+- No `media` among the capabilities: the server hands over no files. Each arrives as
+  `media_placeholder` (`type: "data"`), its `file` with `mime_type`, `name` and `size`
+  as far as they are known and no `uri`, its caption in `text`, and what the server
+  knows of its content in `artifacts` ([Items](#items)).
 - History media: a bridge that cannot fetch them (WhatsApp's are often gone from
   its CDN) sends `media_placeholder`.
-- A `GET` may wait for other reads, WhatsApp's bridge holding a file in memory
-  as it answers it: a file up to 4 MB for others as small, a larger one for the
-  larger ones asked before it. A reader that takes nothing of its file for 10
-  seconds, or takes 10 minutes over it, is cut off. So give the `GET` of a large
-  file minutes, and ask again for one that failed before acknowledging its item:
-  the file is there until then, and gone after.
-- A push session's media are posted to its receiver before the batch, as in
-  contract 1. The WhatsApp bridge posts files up to 100 MB; a larger one arrives
-  as `media_placeholder`.
+- A `GET` may wait. Where `media.fetch` is `lazy` it waits for the platform. Where
+  the bridge holds a file in memory as it answers it (WhatsApp) it waits for other
+  reads: a file up to 4 MB for others as small, a larger one for the larger ones
+  asked before it. A reader that takes nothing of its file for 10 seconds is cut
+  off, and on WhatsApp so is one that takes 10 minutes over it. So give the `GET` of
+  a large file minutes, and ask again for one that failed before acknowledging its
+  item: the file is there until then, and gone after.
 
 ## Intake and delivery guarantees
 
@@ -920,7 +1315,7 @@ silence.
 | What holds it until it is written | whatsmeow's decrypted-event buffer: the plaintext waits in the store, for seconds, until the bridge's handler reports it written. A failed write leaves it there, and the platform's redelivery replays it: the session reconnects once the store takes writes again, so it comes then. | The update state (pts, qts, seq, a channel's pts), stored only after the handler. The handler retries its write until it lands, and never fails. |
 | Acknowledged on receipt | Receipts, a group's notifications, calls, app state, the blocklist: retried, then an `intake` gap | Nothing |
 | Held in memory only | Nothing: a reconnect's offline queue is held in the store | Nothing |
-| Plaintext at rest | Seconds, in the buffer, on the bridge's disk | None outside the stream |
+| Plaintext at rest | Seconds, in the buffer, on the bridge's disk | None outside the stream, but for what waits until its chat can be judged ([How a rule judges](#how-a-rule-judges)), for the session's window at most |
 
 One event that can never be written (its conversion fails every time) is
 dropped after five tries, with an `intake` gap naming its chat, so it never
@@ -931,8 +1326,8 @@ names only when, in any chat.
 A consumer deduplicates:
 
 - **Messages, edits, revokes, statuses** by external id. A crash between a
-  consumer's read and its next `after` delivers them again; so does a history
-  read that overlaps live traffic.
+  consumer's read and its next `after` delivers them again, as does a post whose
+  answer was lost, and a history read that overlaps live traffic.
 - **Room lines, `chat_seen`, words**: they state a fact, so applying one twice
   changes nothing.
 - **Its own sends**: the echo arrives on the stream under the external id the
@@ -940,11 +1335,11 @@ A consumer deduplicates:
 
 ## Driving a session
 
-What a consumer such as Sonar runs per session, and the call each loop makes:
+What a consumer such as a CRM runs per session, and the call each loop makes:
 
 | Loop | When | Call |
 |---|---|---|
-| Stream | Long poll, `wait` about 25 s | `POST …/pull` |
+| Stream | Long poll, `wait` about 25 s. With `push`, none: the bridge posts | `POST …/pull` |
 | Rule | When its scope changes or the echoed `filter_revision` differs; at its start; on `connected`; on a group's upgrade; before a history request | `PUT …/filter` |
 | Candidates | Each `chat_seen` entry; the full list on the user's command | none (the feed); `GET …/chats` |
 | Members | Periodically, per group | `GET …/chats/{chat}/members` |
@@ -970,8 +1365,9 @@ operator chooses it:
 | `SEALER_KEY_FILE` | `file`: a file holding a 32-byte key |
 
 - **What is sealed.** WhatsApp: the device's noise key, identity key, signed
-  pre-key and its secret. Telegram: the auth key. Each is bound to its session,
-  `<owner>/<address>`.
+  pre-key and its secret. Telegram: the session gotd keeps as a whole, which
+  holds the auth key of each data center the account has reached. Each is
+  bound to its session, `<owner>/<address>`.
 - **What is not.** Signal sessions, pre-keys, app-state keys, update state and
   the stream's content. These rely on the disk's own encryption.
 - **Configured on an existing store**, the bridge seals the keys it finds on
@@ -984,7 +1380,7 @@ operator chooses it:
   logout) answer `503 keys_unavailable`, and the bridge tries again every 5
   minutes. Its stream, rule and window are read and written as ever. It is
   never logged out, its keys never replaced: connecting without them would
-  cost the session. Only its owner pairing the number again ends it, as any
+  cost the session. Only its owner pairing the account again ends it, as any
   pairing again does, and the bridge then forgets its device, which cannot be
   logged out without its keys.
 
@@ -996,7 +1392,11 @@ before it opens any session, and holds it for its life: a Postgres advisory
 lock, or a lock file beside SQLite. A second process waits, answering
 `503 standby` to everything until it holds the lock. A deploy therefore stops
 the old process before the new one serves; the consumer sees `disconnected`,
-a few seconds of `503`, then `connected`.
+a few seconds of `503`, then `connected`. On Postgres a process that ended without
+letting the store go (it was killed, or its connection dropped) is given 10 seconds
+more, since it may be running still: it takes at most 6 to notice, and stops. One that
+was frozen for longer than that (its machine paused, its container stopped) stops the
+moment it wakes, without asking.
 
 open-bsp-whatsmeow tolerates the overlap: the old process hears WhatsApp's
 `StreamReplaced`, and `replaced` is said only if it outlives a two-minute grace.
@@ -1015,7 +1415,7 @@ moves between holders without pairing again.
 ```json
 {
   "owner": "acme",
-  "address": "5491155550100",
+  "address": "777000111",
   "agent_id": "",
   "delivery": "pull",
   "window_hours": 72,
@@ -1026,15 +1426,28 @@ moves between holders without pairing again.
 }
 ```
 
-→ `201 {"session": "5491155550100@acme", "state": "stopped"}`
+→ `201 {"session": "777000111@acme", "state": "stopped"}`
 
-- `auth_key_sealed` is encrypted to the bridge's own sealer, bound to
-  `<owner>/<address>`, so the key never crosses the network in the clear. A
-  bridge with no sealer takes `auth_key` instead.
-- An imported session starts `stopped`. The consumer stops its own copy first,
-  then calls `POST /sessions/{session}/start`; `connected` follows, and the
-  platform's catch-up runs from `state`.
-- A session that exists answers `409 session_exists`.
+- `auth` is one of two: `auth_key_sealed`, the account's key on its data center
+  `dc`; or `session_sealed`, its last holder's gotd session as a whole. Either is
+  encrypted to the bridge's own sealer, bound to `<owner>/<address>`, so the key
+  never crosses the network in the clear. A bridge with no sealer takes `auth_key`
+  or `session` instead, and each bridge refuses the other's (`422 invalid`).
+- `state` is where the last holder was in the platform's updates. Without it the
+  session starts from the moment it is started, and what was said between the two
+  is not delivered.
+- `address` is the account's, as its pairing would answer it; `window_hours`,
+  `filter` and `agent_id` are a pairing's.
+- An imported session starts `stopped`, and stays so across the bridge's own
+  restarts. The consumer stops its own copy first, then calls `POST
+  /sessions/{session}/start`, which answers the session; `connected` follows, and
+  the platform's catch-up runs from `state`. A session already started is answered
+  as it is.
+- A session that exists answers `409 session_exists`, and so does a key another
+  session of the bridge has, whoever its owner: two clients on one key cost the
+  account its authorization. Keys that are not this
+  bridge's, or not this session's, are `422 invalid`; a sealer out of reach, `503
+  keys_unavailable`.
 
 `DELETE /sessions/{session}?logout=false` releases the session: the bridge
 closes its client, waits until it is closed, and forgets the session without
@@ -1044,14 +1457,15 @@ not declared, it answers `501`.
 
 ## Lifecycle words
 
-Each word is a stream item of `type: "event"`, in its place among the batches;
-for push it is posted to the receiver ([Push](#push)).
+Each word is a stream item of `type: "event"`, in its place among the batches.
+Besides whose it is, it carries `id`, its own and the same however often it is
+delivered, and `timestamp`, when it was said.
 
 | Word | `extra` | WhatsApp | Telegram |
 |---|---|---|---|
 | `connected` | `device` on a pairing, none on a reconnect | yes (`device_jid` too, contract 1) | yes |
-| `disconnected` | `cause` when it is not a dropped link: `keys_unavailable` | The socket dropped; whatsmeow redials | The connection dropped; gotd redials |
-| `logged_out` | `cause`; `reason`, the platform's own code | `unlinked` (from the phone), `replaced` (the owner paired the number again, delivered elsewhere) | `revoked` (`AUTH_KEY_UNREGISTERED`, `SESSION_REVOKED`), `expired` (`SESSION_EXPIRED`), `duplicated` (`AUTH_KEY_DUPLICATED`), `deleted` (`USER_DEACTIVATED`) |
+| `disconnected` | `cause` when it is not a dropped link: `keys_unavailable` | The socket dropped, and whatsmeow redials; or the bridge stopped | The connection dropped, and gotd redials; or the bridge stopped |
+| `logged_out` | `cause`; `reason`, the platform's own code, if it said one | `unlinked` (from the phone, or its device is gone from the store), `replaced` (to contract 1's receiver alone: the owner paired the account again, delivered elsewhere) | `revoked` (`AUTH_KEY_UNREGISTERED`, `SESSION_REVOKED`), `expired` (`SESSION_EXPIRED`), `duplicated` (`AUTH_KEY_DUPLICATED`), `deleted` (`USER_DEACTIVATED`), `unlinked` (its keys are gone from the store) |
 | `temporary_ban` | `code`, `expire` (seconds) | yes | none |
 | `banned` | | none | `USER_DEACTIVATED_BAN` |
 | `restricted` | | none | `FROZEN_METHOD_INVALID`: reads work, sends do not |
@@ -1078,6 +1492,12 @@ contract 2 when it chooses:
   ([Naming a session](#naming-a-session)).
 - **Without `Bridge-Contract: 2`** their errors are plain text, and a rate limit
   is `503`; `/groups` passes WhatsApp's own refusal through, as v0.3.0 did.
+- **Its push stays.** A number paired without `Bridge-Contract: 2` is delivered as
+  v0.4.1 does. There `webhook_url`, or the bridge's own `OPENBSP_URL`, is a base: a
+  batch is posted to `/whatsapp-web-webhook` under it, a medium before its batch to
+  `/whatsapp-web-webhook/media`, and a word to
+  `/whatsapp-web-management/sessions/events`. Pairing the number again with
+  `Bridge-Contract: 2` moves it to the stream.
 - **Its fields stay:** `organization_id` beside `owner`, `session_id` beside
   `pairing`, `device_jid` on `connected`, `connected` and `logged_in` on a
   session.
@@ -1087,29 +1507,77 @@ contract 2 when it chooses:
 
 A bridge born on contract 2 serves only contract 2.
 
-## Provisional choices
+## Since 2.0
 
-Choices this draft makes that no decision settled, each with why.
+What contract 2.1 adds to 2.0. Each is a field, a word's reason, an answer or a
+capability key beside what 2.0 has, so a consumer of 2.0 goes on working and this is
+a minor version. It does not go on understanding everything, though. Four of these
+say something a 2.0 consumer misses, and is wrong about without:
 
-1. **The filter's revision** is an opaque string the writer chooses, echoed
-   verbatim, with an optional `if_revision` for a writer that may race another:
-   a monotonic integer would need the consumer to store a counter.
-2. **A path names a session as `<address>@<owner>`**, which the consumer builds
-   from what it holds: an id the bridge mints would need storing, and would
-   change at each pairing again.
-3. **A Telegram code sent by email** to the account's existing login email is an
-   ordinary `needs_code`, `type: "email"`; only setting up a login email fails
-   (`email_setup_required`): the person types the code either way.
-4. **Telegram serves `history.request` too**, as `since`, besides its page
-   reads: a consumer can use one history path on both bridges, for one pacing
-   loop in the bridge.
-5. **`chat_seen` comes daily only while the chat has traffic**; a silent chat is
-   not announced again: its `last_activity` has not moved.
-6. **The window's ceiling is 168 hours by default**, set by the operator: at 72
-   hours for a consumer such as Sonar, the media kept are the cost to watch.
-7. **`watch_only.broadcast` on WhatsApp applies to channels the account runs**,
-   the only ones that arrive (followed channels are dropped as no
-   conversation): one rule means the same on both bridges.
-8. **open-bsp-gotd pulls only** in its first release. Push, for OpenBSP,
-   follows in a later release, and its `delivery` capability says so when it
-   does.
+- **`up_to`**: it marks one message read, and leaves unread every one before it.
+- **`address`**: it takes a Telegram session's address for the account's phone number,
+  which `phone` says.
+- **`file` on an edit**: it keeps the old picture under the new words.
+- **`202 {"asked": true}`**: it takes a join that was asked for as one that was made.
+
+All four come only from a platform that has them, so a consumer meets them on
+Telegram and not on WhatsApp. It should know them before it reads a Telegram
+session.
+
+**Served by both.** open-bsp-whatsmeow v0.4 serves 2.0, and v0.5.0 is its first
+that serves these:
+
+| | |
+|---|---|
+| `formatting` ([Formatting](#formatting)) | The capability key alone: `inline` |
+| `feeds` ([GET /capabilities](#get-capabilities)) | The capability key alone: all eight |
+| `phone` on a session and in the `paired` answer ([A session](#a-session)) | |
+| `session` beside the items of a pull ([Pull](#pull)) | At 2.0 in each item alone |
+| `self` in a rule's `watch` and `ignore` ([The rule](#the-rule)) | |
+| `interactive` under a file, and `action` on a button that needs the platform's app ([A bot's buttons](#a-bots-buttons)) | |
+| `conversation_name` on an edit | 2.0 promised it |
+| Push ([Push](#push)) | The session's stream, posted. At 2.0 it is delivered contract 1's way ([Contract 1](#contract-1)); a number paired so stays so until it is paired again |
+| `webhook_url` is required with `push`, and is an `http` or `https` address ([Pairing](#pairing)) | At 2.0 a base, any absolute URL, with the bridge's own when absent |
+| `id` and `timestamp` on every word ([Lifecycle words](#lifecycle-words)) | |
+| What is said of a message while WhatsApp empties its queue comes after it ([Delivery](#delivery)) | At 2.0 an edit, a revoke or a status could come first |
+| A cursor the session was never answered ([Pull](#pull)) | It acknowledges nothing. At 2.0 it deletes all that is below it. In v0.4.1 |
+| Who waits for a file and who is cut off, and what becomes of one over 100 MB or that stops moving ([Media](#media)) | In v0.4.1 |
+| `logged_out` of a session whose device or keys are gone from the store ([A session that ended](#a-session-that-ended)) | In v0.4.1 |
+| `504 unconfirmed`, with no `sent` ([Idempotency](#idempotency)), on a room change too ([Rooms](#rooms)) | At 2.0 a send whose answer was lost is a `503` with `sent: false`, though it may have gone out, and a room change a `503` that invites a second group |
+| Another `media_url` or `engaged_until` under a key is the same send ([Idempotency](#idempotency)) | `media_url` in v0.4.1 |
+| `left_out` on a dispatch's answer ([Dispatch](#dispatch)) | |
+| `413 too_large` on a body over 4 MB, and `404 not_found` and `405 method_not_allowed` as JSON on what is no route ([Errors](#errors)) | |
+| `by` on a status ([Items](#items)) | At 2.0 only the message's id tells who read it |
+| `voice`, `round` and `animation` on a file ([Items](#items)) | WhatsApp says all three |
+| `+<E.164>` for a person, in a dispatch and among a group's members ([Principles](#principles)) | At 2.0 in paths alone; `422` elsewhere |
+| `address` as it was asked for, in `not_added` and `not_removed` ([Seats](#seats)) | At 2.0 the number as WhatsApp files it |
+| `422 invalid` for a rule that names what nothing can match ([The rule](#the-rule)) | What is neither a number, a JID nor `self` |
+| A send into a chat written another way than the platform files it, on `ignore` there, is refused ([Watch it first](#watch-it-first)) | At 2.0 the first spelling admitted is enough |
+| `max_bytes` on a media `GET` ([Media](#media)) | At 2.0 on a bridge that downloads on demand |
+
+**Served by neither**, for a server that needs them: `artifacts` on a part
+([Items](#items)), what one that hands over no files sends ([Media](#media)), and a
+session name of the server's own ([Naming a session](#naming-a-session)). A consumer
+that builds the name, as 2.0 has it, gets `404 unknown_session` from such a server.
+
+**Served by Telegram alone**, whose platform has them; open-bsp-whatsmeow sends none
+and answers none:
+
+| | |
+|---|---|
+| `entities` on a text, a caption, an edit and a dispatch ([Formatting](#formatting)) | WhatsApp's are in the text |
+| `up_to` on a status ([Items](#items)) | WhatsApp says each message |
+| `quote`, `forwarded_from`, `via_bot`, and `file` on an edit ([Items](#items)) | |
+| A dispatch that forwards the message itself, and is refused out of a chat on `ignore` ([Dispatch](#dispatch), [Watch it first](#watch-it-first)) | WhatsApp sends the content it is given, marked as forwarded |
+| `rich` ([Documents](#documents)) | |
+| `row` on a button, the forms `inline_keyboard` and `reply_keyboard`, a press's `answer` ([A bot's buttons](#a-bots-buttons)) | |
+| `poll_tally`, and `public` and `closed` on a poll ([Items](#items)) | WhatsApp's votes each name their voter |
+| `service` on a room line ([Items](#items)) | |
+| `username` on a chat, a room line, a mention and a contact, `conversation_username`, `sender_phone`, `sender_bot`, `edited_at` | |
+| `filter.followed_channels`, and `chat_seen` with no rule ([How a rule judges](#how-a-rule-judges)) | |
+| A group whose size cannot be read yet waits, where the rule asks for it, for the session's window at most ([How a rule judges](#how-a-rule-judges)) | On WhatsApp it passes meanwhile, whatever its size, as at 2.0 |
+| `email_code_unsupported`, a pairing's reason ([When pairing fails](#when-pairing-fails)) | |
+| `202 {"asked": true}` on a join ([Rooms](#rooms)); a dispatch's `404 unknown_peer`, and `501` while the account is restricted ([its errors](#errors-1)) | |
+| `session_sealed` and `session` in an import's `auth`, and what its refusals and `start` answer ([Moving a session](#moving-a-session-import-start-release)) | |
+| `ended`, and `start` and `DELETE` on a session the platform ended ([A session that ended](#a-session-that-ended)) | WhatsApp's keys are gone with the device |
+| gotd's session sealed as a whole ([Sealing](#sealing)) | |

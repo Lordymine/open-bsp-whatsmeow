@@ -18,8 +18,8 @@ import (
 const (
 	contractHeader = "Bridge-Contract"
 	// What every response says: the highest contract the bridge serves.
-	contractServed = "2.0"
-	bridgeVersion  = "0.4.1"
+	contractServed = "2.1"
+	bridgeVersion  = "0.5.0"
 )
 
 // contractsServed are the majors a request may name.
@@ -224,11 +224,14 @@ func (s *Server) capabilities() map[string]any {
 		"history":  map[string]any{"at_pairing": true, "read": nil, "request": "before_message"},
 		"members": map[string]any{"roles": []string{"creator", "admin", "member"},
 			"joined_at": false, "invited_by": false, "paged": false},
-		"people":   map[string]any{"kinds": []string{"phone", "lid"}, "about": true, "picture_visibility": false},
-		"media":    map[string]any{"fetch": "eager", "until": "ack", "max_bytes": STREAM_MEDIA_MAX},
-		"dispatch": map[string]any{"sends": true, "idempotency": true},
-		"revokes":  map[string]any{"chatless": false},
-		"sessions": map[string]any{"import": false, "release": false},
+		"people":     map[string]any{"kinds": []string{"phone", "lid"}, "about": true, "picture_visibility": false},
+		"media":      map[string]any{"fetch": "eager", "until": "ack", "max_bytes": STREAM_MEDIA_MAX},
+		"formatting": "inline",
+		"dispatch":   map[string]any{"sends": true, "idempotency": true},
+		"revokes":    map[string]any{"chatless": false},
+		"sessions":   map[string]any{"import": false, "release": false},
+		"feeds": []string{"messages", "statuses", "contacts", "rooms", "edits", "revokes", "typing",
+			"chat_seen"},
 		"words": []string{"connected", "disconnected", "logged_out", "temporary_ban", "replaced",
 			"client_outdated", "profile", "gap", "history_done"},
 	}

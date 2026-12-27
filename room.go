@@ -53,7 +53,7 @@ var (
 type budget struct{ small, large *lane }
 
 // hold waits until a file of size bytes fits beside the others of its lane. A file for
-// a receiver of its own (a push session's) counts against that receiver too, by its
+// a receiver it is posted to (contract 1's) counts against that receiver too, by its
 // address.
 func (b *budget) hold(ctx context.Context, size int64, receiver string) (*room, error) {
 	lane := b.large
