@@ -35,6 +35,11 @@ base address:
 A word posted so has no `id` and no `timestamp`, which a stream's have. Everything
 below holds the same either way.
 
+A batch says at most 500 things (a message, a name, one reader's receipt for one
+message) in 1 MB; what would pass that comes in several, the messages before what
+acts on them. It may say several of one message or of one person, to be merged in
+full.
+
 Every batch carries `session`, the session it is of as `<address>@<owner>`,
 and every word `session` and `owner` beside `organization_id` and `address`:
 two owners may pair one number, each a session of its own (API.md). OpenBSP
@@ -227,7 +232,7 @@ What the bridge takes from these events and does not send:
 | `AppStateSyncError` | fetches the collection whole, at most once an hour; the snapshot posts no line |
 | `LabelEdit` | keeps the label's name for later `labels` |
 | `NewsletterJoin`, `NewsletterLeave` | keeps which channels the account runs |
-| `OfflineSyncPreview`, `OfflineSyncCompleted` | holds all that the offline queue brings, messages and what acts on them, and sends it as one batch |
+| `OfflineSyncPreview`, `OfflineSyncCompleted` | holds all that the offline queue brings, messages and what acts on them, and sends it together: one batch, or as many as it takes |
 
 ## whatsmeow events the bridge does not take
 
