@@ -341,6 +341,9 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 	if _, err := db.ExecContext(ctx, `alter table bridge_outbox add column kind text not null default 'batch'`); err == nil {
 		log.Infof("Added bridge_outbox.kind")
 	}
+	if _, err := db.ExecContext(ctx, `alter table bridge_held add column rest text not null default '{}'`); err == nil {
+		log.Infof("Added bridge_held.rest")
+	}
 
 	if err := keySessionRows(ctx, db, log); err != nil {
 		return nil, fmt.Errorf("key rows by session: %w", err)

@@ -301,7 +301,7 @@ func (m *Manager) postProfiles(ctx context.Context, session *Session, people []q
 		}
 	}
 	if len(batch.Contacts) > 0 {
-		if err := m.outbox.Deliver(session, batch); err != nil {
+		if err := m.deliver(session, batch); err != nil {
 			m.log.Errorf("Post %d profile(s) for %s failed: %v", len(batch.Contacts), session.Address, err)
 		}
 	}

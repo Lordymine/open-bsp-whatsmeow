@@ -1142,7 +1142,7 @@ func (m *Manager) handleSecretEncrypted(
 		return m.postUnreadChange(session, evt, key, "edit")
 	}
 	batch := WebhookBatch{OrganizationAddress: session.Address, Edits: []WebhookEdit{*edit}}
-	if err := m.outbox.Deliver(session, batch); err != nil {
+	if err := m.deliver(session, batch); err != nil {
 		return fmt.Errorf("post edit for %s: %w", original, err)
 	}
 	m.log.Infof("Queued edit of %s (%d mentions)", original, len(edit.Mentions))
@@ -1236,7 +1236,7 @@ func (m *Manager) handleProtocolMessage(session *Session, evt *events.Message, p
 		return nil
 	}
 
-	if err := m.outbox.Deliver(session, batch); err != nil {
+	if err := m.deliver(session, batch); err != nil {
 		return fmt.Errorf("post edit/revoke for %s: %w", original, err)
 	}
 	return nil
@@ -1450,7 +1450,7 @@ func (m *Manager) postMessage(session *Session, evt *events.Message, content *Me
 	// the rooms feed too, for a consumer that names conversations from it.
 	if name := message.ConversationName; chat.Server == types.GroupServer && name != "" &&
 		session.markGroupSent(chat.String()) {
-		if err := m.outbox.Deliver(session, WebhookBatch{
+		if err := m.deliver(session, WebhookBatch{
 			OrganizationAddress: session.Address,
 			Rooms:               []WebhookRoom{{Address: chat.String(), Name: name}},
 		}); err != nil {
@@ -1478,19 +1478,7 @@ func (m *Manager) postMessage(session *Session, evt *events.Message, content *Me
 	batch.Messages = append(batch.Messages, message)
 	meetAuthor(m, session, evt.Info)
 
-	// An offline queue is ONE arrival, however many messages it holds: everything said
-	// while the host slept lands at once, and posted one by one it reads to the consumer
-	// as a conversation happening now — a wake per message, each turn answering the
-	// backlog as it grows. Held until the sync completes, it is a single batch: one
-	// commit, one wake, one window with all of it.
-	if held, err := m.holdOffline(session, batch); held {
-		if err != nil {
-			return fmt.Errorf("hold message %s: %w", message.ExternalID, err)
-		}
-		return nil
-	}
-
-	if err := m.outbox.Deliver(session, batch); err != nil {
+	if err := m.deliver(session, batch); err != nil {
 		return fmt.Errorf("post message %s: %w", message.ExternalID, err)
 	}
 	return nil
@@ -1513,7 +1501,7 @@ func (m *Manager) handleChatPresence(session *Session, evt *events.ChatPresence)
 		return err
 	}
 	batch := WebhookBatch{OrganizationAddress: session.Address, Typing: []WebhookTyping{typing}}
-	if err := m.outbox.Deliver(session, batch); err != nil {
+	if err := m.deliver(session, batch); err != nil {
 		return fmt.Errorf("post typing for %s: %w", evt.Chat, err)
 	}
 	return nil
@@ -1627,7 +1615,7 @@ func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) error {
 		batch.Statuses = append(batch.Statuses, status)
 	}
 
-	if err := m.outbox.Deliver(session, batch); err != nil {
+	if err := m.deliver(session, batch); err != nil {
 		return fmt.Errorf("post receipts for %s: %w", evt.Chat, err)
 	}
 	return nil

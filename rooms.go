@@ -497,7 +497,7 @@ func (m *Manager) postRoom(session *Session, room WebhookRoom) error {
 		room.Muted, room.Archived = chatMarks(session, addressJID(room.Address), time.Now())
 	}
 	batch := WebhookBatch{OrganizationAddress: session.Address, Rooms: []WebhookRoom{room}}
-	if err := m.outbox.Deliver(session, batch); err != nil {
+	if err := m.deliver(session, batch); err != nil {
 		return fmt.Errorf("post room line for %s: %w", room.Address, err)
 	}
 	return nil

@@ -436,26 +436,57 @@ func (m *Manager) writeWord(session *Session, word SessionEvent) error {
 	return m.outbox.QueueWord(session, word)
 }
 
-// holdOffline keeps a queued batch's messages back while WhatsApp drains the
-// queue it kept for the session, answering whether it took them. They are
-// written to bridge_held as they arrive, so a restart mid-drain loses none (the
-// next one releases them). Only messages are held: a receipt or an edit from the
-// queue names a row the same batch carries, and both are merges — order between
-// them is the consumer's to settle, not ours.
+// deliver is how a batch said live leaves: for the session's consumer
+// (Outbox.Deliver) or, while WhatsApp drains the queue it kept for the session, into
+// the hold with the rest of what is said meanwhile. The queue is ONE arrival, however
+// much it holds: everything said while the host slept lands at once, and posted line
+// by line it reads to the consumer as a conversation happening now — a wake per
+// message, each turn answering the backlog as it grows — and an edit, a revoke or a
+// receipt comes before the message it acts on. History is no part of it: it is
+// delivered as it is imported.
+func (m *Manager) deliver(session *Session, batch WebhookBatch) error {
+	if held, err := m.holdOffline(session, batch); held {
+		return err
+	}
+	return m.outbox.Deliver(session, batch)
+}
+
+// holdOffline keeps a batch back while WhatsApp drains the queue it kept for the
+// session, answering whether it took it. It is written to bridge_held as it arrives,
+// so a restart mid-drain loses none (the next one releases them): its messages as a
+// bridge up to v0.4.1 kept them, which held nothing else, and the rest of it beside.
 func (m *Manager) holdOffline(session *Session, batch WebhookBatch) (bool, error) {
 	session.offlineMu.Lock()
 	defer session.offlineMu.Unlock()
 	if !session.draining {
 		return false, nil
 	}
-	payload, err := json.Marshal(batch.Messages)
+	messages, err := json.Marshal(batch.Messages)
+	if err != nil {
+		return true, err
+	}
+	batch.Messages = nil
+	rest, err := json.Marshal(batch)
 	if err != nil {
 		return true, err
 	}
 	_, err = m.store.DB.Exec(`
-		insert into bridge_held (address, payload, queued_at) values ($1, $2, $3)`,
-		session.key().String(), string(payload), time.Now().UnixMilli())
+		insert into bridge_held (address, payload, rest, queued_at) values ($1, $2, $3, $4)`,
+		session.key().String(), string(messages), string(rest), time.Now().UnixMilli())
 	return true, err
+}
+
+// add puts what another batch of the session says after what this one does, feed by
+// feed. A consumer reads a batch's messages before what acts on them.
+func (b *WebhookBatch) add(next WebhookBatch) {
+	b.Messages = append(b.Messages, next.Messages...)
+	b.Statuses = append(b.Statuses, next.Statuses...)
+	b.Contacts = append(b.Contacts, next.Contacts...)
+	b.Rooms = append(b.Rooms, next.Rooms...)
+	b.Edits = append(b.Edits, next.Edits...)
+	b.Revokes = append(b.Revokes, next.Revokes...)
+	b.Typing = append(b.Typing, next.Typing...)
+	b.ChatSeen = append(b.ChatSeen, next.ChatSeen...)
 }
 
 // flushOffline ends the hold and posts everything held for the session as one
@@ -467,37 +498,39 @@ func (m *Manager) flushOffline(session *Session) error {
 	defer session.offlineMu.Unlock()
 	key := session.key().String()
 
-	rows, err := m.store.DB.Query(`select id, payload from bridge_held where address = $1 order by id`, key)
+	rows, err := m.store.DB.Query(`select id, payload, rest from bridge_held where address = $1 order by id`, key)
 	if err != nil {
 		return m.releaseLater(session, err)
 	}
 	var (
-		held []WebhookMessage
-		last int64
+		whole = WebhookBatch{OrganizationAddress: session.Address}
+		held  int
+		last  int64
 	)
 	for rows.Next() {
 		var (
-			payload  string
-			messages []WebhookMessage
+			messages, rest string
+			batch          WebhookBatch
 		)
-		if err := rows.Scan(&last, &payload); err != nil {
+		if err := rows.Scan(&last, &messages, &rest); err != nil {
 			rows.Close()
 			return m.releaseLater(session, err)
 		}
-		if err := json.Unmarshal([]byte(payload), &messages); err != nil {
+		if err := errors.Join(json.Unmarshal([]byte(rest), &batch), json.Unmarshal([]byte(messages), &batch.Messages)); err != nil {
 			m.log.Errorf("A held row of %s does not read, dropping it: %v", key, err)
 			continue
 		}
-		held = append(held, messages...)
+		whole.add(batch)
+		held++
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return m.releaseLater(session, err)
 	}
 
-	if len(held) > 0 {
-		m.log.Infof("Queue drained for %s — posting %d message(s) as one", key, len(held))
-		if err := m.outbox.Deliver(session, WebhookBatch{OrganizationAddress: session.Address, Messages: held}); err != nil {
+	if held > 0 {
+		m.log.Infof("Queue drained for %s — posting %d message(s), and what was said of them, as one", key, len(whole.Messages))
+		if err := m.outbox.Deliver(session, whole); err != nil {
 			return m.releaseLater(session, err)
 		}
 	}

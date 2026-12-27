@@ -67,8 +67,8 @@ type Session struct {
 
 	// The offline queue being drained, if one is: WhatsApp announces how much it missed
 	// (OfflineSyncPreview), sends it, and says when it is done (OfflineSyncCompleted).
-	// Messages arriving between those two are one arrival, held in bridge_held and
-	// posted together (intake.go).
+	// What is said between those two is one arrival, held in bridge_held and posted
+	// together (Manager.deliver).
 	offlineMu sync.Mutex
 	draining  bool
 

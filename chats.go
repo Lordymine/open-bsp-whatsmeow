@@ -243,7 +243,7 @@ func (m *Manager) sawChat(session *Session, s sighting, verdict filterVerdict) e
 	if !rec.lastActivity.IsZero() {
 		entry.LastActivity = rec.lastActivity.UTC().Format(time.RFC3339)
 	}
-	if err := m.outbox.Deliver(session, WebhookBatch{OrganizationAddress: session.Address, ChatSeen: []ChatSeen{entry}}); err != nil {
+	if err := m.deliver(session, WebhookBatch{OrganizationAddress: session.Address, ChatSeen: []ChatSeen{entry}}); err != nil {
 		return fmt.Errorf("announce %s: %w", address, err)
 	}
 	rec.announcedAt, rec.announcedName = now, rec.name

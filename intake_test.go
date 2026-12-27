@@ -203,6 +203,76 @@ func TestARestartMidDrainStillDeliversTheHeldMessages(t *testing.T) {
 	}
 }
 
+// What is said while WhatsApp drains its queue comes out together, the messages before
+// what acts on them: an edit, a revoke or a receipt never goes ahead of its message.
+// What names people and groups comes too. Catches the hold taking messages alone, which
+// sent the rest at once and lost the names.
+func TestWhatActsOnAQueuedMessageComesAfterIt(t *testing.T) {
+	m, session, mapping := intakeHarness(t)
+	session.noteGroup(&types.GroupInfo{JID: largeJID, GroupName: types.GroupName{Name: "Proveedores"}, ParticipantCount: 60})
+	key := func(id string) *waCommon.MessageKey { return &waCommon.MessageKey{ID: proto.String(id)} }
+	inGroup := textFrom("G1", "al grupo")
+	inGroup.Info.Chat, inGroup.Info.IsGroup = largeJID, true
+	named := textFrom("M1", "hola")
+	named.Info.PushName = "Ana"
+
+	session.beginDrain()
+	handled(t, m, session, named,
+		messageFrom(anaJID, "E1", &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(), Key: key("M1"), EditedMessage: &waE2E.Message{Conversation: proto.String("chau")}}}),
+		messageFrom(anaJID, "R1", &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_REVOKE.Enum(), Key: key("M1")}}),
+		&events.Receipt{MessageSource: types.MessageSource{Chat: anaJID, Sender: anaJID},
+			MessageIDs: []types.MessageID{"OURS"}, Timestamp: roomAt, Type: types.ReceiptTypeRead},
+		inGroup,
+	)
+	if early := readStream(t, m.stream, session.key().String(), "", 0); len(early) != 0 {
+		t.Fatalf("said before the queue was drained: %s", early[0].Body)
+	}
+
+	next, again := restarted(t, m, mapping)
+	if err := next.flushOffline(again); err != nil {
+		t.Fatal(err)
+	}
+	items := readStream(t, next.stream, again.key().String(), "", 0)
+	var got WebhookBatch
+	if len(items) != 1 || json.Unmarshal(items[0].Body, &got) != nil {
+		t.Fatalf("the queue came out as %+v, want one batch", items)
+	}
+	if len(got.Messages) != 2 || len(got.Edits) != 1 || len(got.Revokes) != 1 || len(got.Statuses) != 1 ||
+		len(got.Contacts) != 1 || len(got.Rooms) != 1 {
+		t.Errorf("the queue came out as %s", items[0].Body)
+	}
+}
+
+// A queue v0.4.1 held as it stopped, its messages alone, is released by the bridge
+// that takes its store; and a row of this one's gives v0.4.1 its messages.
+func TestAQueueV041HeldIsReleased(t *testing.T) {
+	m, session, mapping := intakeHarness(t)
+	if _, err := m.store.DB.Exec(`insert into bridge_held (address, payload, queued_at) values ($1, $2, 1)`,
+		session.key().String(), `[{"external_id": "kept"}]`); err != nil {
+		t.Fatal(err)
+	}
+	session.beginDrain()
+	handled(t, m, session, textFrom("M1", "hola"))
+	var payload string
+	if err := m.store.DB.QueryRow(`select payload from bridge_held order by id desc limit 1`).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	var messages []WebhookMessage
+	if err := json.Unmarshal([]byte(payload), &messages); err != nil || len(messages) != 1 {
+		t.Errorf("v0.4.1 would read %s (%v), want the one message", payload, err)
+	}
+
+	next, again := restarted(t, m, mapping)
+	if err := next.flushOffline(again); err != nil {
+		t.Fatal(err)
+	}
+	if ids := streamIDs(t, next.stream, again.key().String()); len(ids) != 2 || ids[0] != "kept" {
+		t.Errorf("released %v, want what v0.4.1 kept, then M1", ids)
+	}
+}
+
 // historySyncEvent is the message the account's own phone sends a history sync
 // in, the sync carried inline, holding messages of Ana's chat at the given times.
 func historySyncEvent(t *testing.T, id string, at ...time.Time) *events.Message {
