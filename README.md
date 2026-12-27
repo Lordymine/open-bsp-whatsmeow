@@ -182,6 +182,8 @@ way it is posted to are v0.4.1's.
 - **A picture, a video, a document or a place with a bot's buttons under it comes as
   itself**, the choices on its content's `interactive`. Before, the buttons came alone
   and the picture was lost.
+- **A pairing that answered `error` stays failed**: a code scanned after it links no
+  device. It could turn out `paired` a moment later.
 - New fields, which a consumer that does not know them passes over: `by` on a
   status, `conversation_name` on an edit, `voice`, `round` and `animation` on a file,
   `phone` on a session and a pairing, `left_out` on a send's answer.
