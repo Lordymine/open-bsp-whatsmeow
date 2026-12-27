@@ -454,6 +454,9 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, session *Session, 
 		if user, _, _ := strings.Cut(req.Record.ConversationAddress, "@"); chat.User != user {
 			answer["conversation_address"] = chat.User
 		}
+		if left := leftOut(session, req.Record.Content); len(left) > 0 {
+			answer["left_out"] = left
+		}
 		writeJSON(w, answer)
 
 	case "status":
@@ -601,6 +604,22 @@ func messageContext(session *Session, content MessageContent) *waE2E.ContextInfo
 		Participant:   proto.String(sender.String()),
 		QuotedMessage: &waE2E.Message{Conversation: proto.String("")},
 	}
+}
+
+// leftOut names what of a message's content went unsent, by its field: the message it
+// answers, when re_message_id names none of WhatsApp's; else the part it quotes of it,
+// since WhatsApp quotes a message whole. A forward answers nothing.
+func leftOut(session *Session, content MessageContent) []string {
+	if content.ReMessageID == "" || content.Forwarded {
+		return nil
+	}
+	if _, _, ok := referencedKey(session, content); !ok {
+		return []string{"re_message_id"}
+	}
+	if len(content.Quote) > 0 {
+		return []string{"quote"}
+	}
+	return nil
 }
 
 func optString(value string) *string {

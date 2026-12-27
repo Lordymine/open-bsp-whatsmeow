@@ -352,7 +352,10 @@ type MessageContent struct {
 	Data        json.RawMessage `json:"data,omitempty"`
 	ReMessageID string          `json:"re_message_id,omitempty"`
 	Forwarded   bool            `json:"forwarded,omitempty"`
-	Mentions    []Mention       `json:"mentions,omitempty"`
+	// The part of the message a dispatch answers that it quotes, which WhatsApp has no
+	// way to carry (leftOut). No item of WhatsApp's has one.
+	Quote    map[string]any `json:"quote,omitempty"`
+	Mentions []Mention      `json:"mentions,omitempty"`
 	// The choices a bot put under a file or a place (interactive.go).
 	Interactive *InteractiveData `json:"interactive,omitempty"`
 }

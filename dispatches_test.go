@@ -55,6 +55,38 @@ func sentBy(ids *[]types.MessageID, mu *sync.Mutex) func(types.JID, *waE2E.Messa
 	}
 }
 
+// A send says what of its content did not go: a message it answers that is none of
+// WhatsApp's, or the part it quotes of one that is. Catches a reply that goes out as a
+// message of its own under a plain "sent".
+func TestASendSaysWhatOfItIsLeftOut(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		ids []types.MessageID
+	)
+	wire := &fakeWire{}
+	wire.send = sentBy(&ids, &mu)
+	_, session, server, _ := readServer(t, wire)
+	reply := `"re_message_id": "wmw.5491100000000.120363000000000001@g.us.5491166660200.3EB0F00"`
+	for _, tc := range []struct{ content, left string }{
+		{`"text": "yes"`, ``},
+		{`"text": "yes", ` + reply, ``},
+		{`"text": "yes", ` + reply + `, "quote": null`, ``},
+		{`"text": "yes", ` + reply + `, "quote": {"text": "half", "offset": 4}`, `["quote"]`},
+		{`"text": "yes", "re_message_id": "tgd.777000111.-4001.9"`, `["re_message_id"]`},
+		{`"text": "yes", "re_message_id": "tgd.777000111.-4001.9", "forwarded": true`, ``},
+	} {
+		resp, data := dispatchCall(t, server, "/sessions/"+session.key().String()+"/dispatch", "2", "",
+			`{"type": "message", "record": {"conversation_address": "120363000000000001@g.us", "content": {"type": "text", `+tc.content+`}}}`)
+		var said struct {
+			Status  string          `json:"status"`
+			LeftOut json.RawMessage `json:"left_out"`
+		}
+		if err := json.Unmarshal(data, &said); err != nil || resp.StatusCode != http.StatusOK || said.Status != "sent" || string(said.LeftOut) != tc.left {
+			t.Errorf("%s: %d %s, want left_out %q", tc.content, resp.StatusCode, data, tc.left)
+		}
+	}
+}
+
 // A consumer that sends again with the key of a send that went out gets the
 // first answer back and nothing is sent twice; one that sends again while the
 // first is still going is told to wait; another body under a used key is
