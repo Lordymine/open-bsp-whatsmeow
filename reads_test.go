@@ -154,12 +154,12 @@ func TestAPeopleReadPastTheBudgetIsRefusedWithTheSecondsToTheNextSlot(t *testing
 	}
 	clock.advance(3 * time.Second)
 
-	resp, data := contractCall(t, server, http.MethodGet, "/sessions/"+session.key().String()+"/people/+5491166660200", "", "")
+	resp, data := contractCall(t, server, http.MethodGet, "/sessions/"+session.key().String()+"/people/+5491100000200", "", "")
 	if code, after := refusalOf(t, data); resp.StatusCode != http.StatusTooManyRequests || code != "rate_limited" ||
 		after != 7 || resp.Header.Get("Retry-After") != "7" {
 		t.Errorf("contract 2's read: %d Retry-After %q %s", resp.StatusCode, resp.Header.Get("Retry-After"), data)
 	}
-	resp, data = contractCall(t, server, http.MethodGet, "/profiles/"+session.Address+"/5491166660200", "2", "")
+	resp, data = contractCall(t, server, http.MethodGet, "/profiles/"+session.Address+"/5491100000200", "2", "")
 	if code, after := refusalOf(t, data); resp.StatusCode != http.StatusTooManyRequests || code != "rate_limited" || after != 7 {
 		t.Errorf("contract 1's read, asking for 2: %d %s", resp.StatusCode, data)
 	}
@@ -170,7 +170,7 @@ func TestAPeopleReadPastTheBudgetIsRefusedWithTheSecondsToTheNextSlot(t *testing
 	// the slot frees
 	clock.advance(7 * time.Second)
 	wire.onWhatsApp = func([]string) ([]types.IsOnWhatsAppResponse, error) { return nil, nil }
-	resp, data = contractCall(t, server, http.MethodGet, "/sessions/"+session.key().String()+"/people/+5491166660200", "", "")
+	resp, data = contractCall(t, server, http.MethodGet, "/sessions/"+session.key().String()+"/people/+5491100000200", "", "")
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("a read once a slot is free: %d %s", resp.StatusCode, data)
 	}
@@ -190,7 +190,7 @@ func TestAFloodRefusesEveryReadOfItsFamilyAtOnce(t *testing.T) {
 		return []types.IsOnWhatsAppResponse{}, nil
 	}}
 	_, session, server, clock := readServer(t, wire)
-	path := "/sessions/" + session.key().String() + "/people/5491166660200"
+	path := "/sessions/" + session.key().String() + "/people/5491100000200"
 
 	resp, data := contractCall(t, server, http.MethodGet, path, "", "")
 	if code, after := refusalOf(t, data); resp.StatusCode != http.StatusTooManyRequests || code != "rate_limited" || after != 10 {
@@ -233,13 +233,13 @@ func TestAFloodTheBackgroundReaderMeetsRefusesTheConsumersReads(t *testing.T) {
 		return nil, whatsmeow.ErrIQRateOverLimit
 	}
 	session.profiles.running = true // the test reads, not a ticker
-	m.meet(session, types.NewJID("5491166660200", types.DefaultUserServer), types.JID{})
+	m.meet(session, types.NewJID("5491100000200", types.DefaultUserServer), types.JID{})
 	// two floods in a row: the second rung, 10 s, is past what a read sits out
 	m.readWaiting(session)
 	clock.advance(FLOOD_FIRST)
 	m.readWaiting(session)
 
-	resp, data := contractCall(t, server, http.MethodGet, "/sessions/"+session.key().String()+"/people/5491177770300", "", "")
+	resp, data := contractCall(t, server, http.MethodGet, "/sessions/"+session.key().String()+"/people/5491100000300", "", "")
 	if code, after := refusalOf(t, data); resp.StatusCode != http.StatusTooManyRequests || code != "rate_limited" ||
 		after != 10 || wire.asked("IsOnWhatsApp") != 0 {
 		t.Errorf("a consumer's read during the reader's flood: %d %s, WhatsApp asked %d time(s)",
@@ -250,7 +250,7 @@ func TestAFloodTheBackgroundReaderMeetsRefusesTheConsumersReads(t *testing.T) {
 		t.Errorf("the reader read %d time(s) during its own flood", reads)
 	}
 	session.profiles.mu.Lock()
-	waiting, tries := len(session.profiles.waiting), session.profiles.tries["5491166660200"]
+	waiting, tries := len(session.profiles.waiting), session.profiles.tries["5491100000200"]
 	session.profiles.mu.Unlock()
 	if waiting != 1 || tries != 0 {
 		t.Errorf("after a flood, %d person(s) wait with %d failed tries, want 1 with none", waiting, tries)
@@ -263,7 +263,7 @@ func TestAFloodTheBackgroundReaderMeetsRefusesTheConsumersReads(t *testing.T) {
 // account's own profile is answered and posted nowhere: a consumer reads it on
 // hearing the profile word, and a word for that read would wake it again.
 func TestAPersonIsAnsweredUnderTheNumberWhatsAppFilesThemUnder(t *testing.T) {
-	written, filed := "5588999341568", "558899341568"
+	written, filed := "5588900001568", "558800001568"
 	wire := &fakeWire{onWhatsApp: func(phones []string) ([]types.IsOnWhatsAppResponse, error) {
 		if phones[0] != "+"+written {
 			return []types.IsOnWhatsAppResponse{{Query: phones[0], IsIn: false}}, nil
@@ -295,9 +295,9 @@ func TestAPersonIsAnsweredUnderTheNumberWhatsAppFilesThemUnder(t *testing.T) {
 		t.Errorf("the contacts feed after the read: %d item(s) %+v", len(items), batch)
 	}
 
-	resp, data = contractCall(t, server, http.MethodGet, base+"5491199990000", "", "")
+	resp, data = contractCall(t, server, http.MethodGet, base+"5491100000900", "", "")
 	if err := json.Unmarshal(data, &person); err != nil || resp.StatusCode != http.StatusOK || person.OnPlatform ||
-		person.Address != "5491199990000" || person.Profile != nil {
+		person.Address != "5491100000900" || person.Profile != nil {
 		t.Errorf("a number with no account: %d %s", resp.StatusCode, data)
 	}
 	if len(asked) != 1 {
@@ -330,7 +330,7 @@ func TestMembersCarryRolesAndNoJoinDate(t *testing.T) {
 		seat := func(number string) types.GroupParticipant {
 			return types.GroupParticipant{JID: types.NewJID(number, types.DefaultUserServer)}
 		}
-		creator, admin, member := seat("5491166660200"), seat("5491177770300"), seat("5491188880400")
+		creator, admin, member := seat("5491100000200"), seat("5491100000300"), seat("5491100000400")
 		creator.IsSuperAdmin, creator.IsAdmin, admin.IsAdmin = true, true, true
 		return &types.GroupInfo{JID: jid, GroupName: types.GroupName{Name: "Suppliers"},
 			Participants: []types.GroupParticipant{creator, admin, member}, ParticipantCount: count}, nil
@@ -396,7 +396,7 @@ func TestAPictureIsItsBytesOrNoPicture(t *testing.T) {
 		_, _ = w.Write([]byte("jpeg " + r.URL.Path))
 	}))
 	defer cdn.Close()
-	hidden := types.NewJID("5491177770300", types.DefaultUserServer)
+	hidden := types.NewJID("5491100000300", types.DefaultUserServer)
 	wire := &fakeWire{
 		onWhatsApp: func(phones []string) ([]types.IsOnWhatsAppResponse, error) {
 			jid := types.NewJID(phones[0][1:], types.DefaultUserServer)
@@ -416,12 +416,12 @@ func TestAPictureIsItsBytesOrNoPicture(t *testing.T) {
 	_, session, server, _ := readServer(t, wire)
 	base := "/sessions/" + session.key().String() + "/people/"
 
-	resp, data := contractCall(t, server, http.MethodGet, base+"5491166660200/picture", "", "")
+	resp, data := contractCall(t, server, http.MethodGet, base+"5491100000200/picture", "", "")
 	if resp.StatusCode != http.StatusOK || string(data) != "jpeg /small" || resp.Header.Get("Picture-Id") != "1734411283" ||
 		resp.Header.Get("Content-Type") != "image/jpeg" {
 		t.Errorf("a picture: %d %q, Picture-Id %q", resp.StatusCode, data, resp.Header.Get("Picture-Id"))
 	}
-	if _, data := contractCall(t, server, http.MethodGet, base+"5491166660200/picture?size=large", "", ""); string(data) != "jpeg /large" {
+	if _, data := contractCall(t, server, http.MethodGet, base+"5491100000200/picture?size=large", "", ""); string(data) != "jpeg /large" {
 		t.Errorf("the large picture: %q", data)
 	}
 	resp, data = contractCall(t, server, http.MethodGet, base+hidden.User+"/picture", "", "")

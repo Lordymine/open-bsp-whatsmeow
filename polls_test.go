@@ -100,7 +100,7 @@ func TestVoteReadsBackToThePollItAnswers(t *testing.T) {
 		}
 		return whatsmeow.NewClient(d, waLog.Noop)
 	}
-	us := types.NewJID("5491133585694", types.DefaultUserServer)
+	us := types.NewJID("5491100005694", types.DefaultUserServer)
 	ourClient := device(us.User)
 	session := &Session{Client: ourClient, Address: us.User}
 	m := &Manager{store: st, log: waLog.Noop}
@@ -146,7 +146,7 @@ func TestVoteReadsBackToThePollItAnswers(t *testing.T) {
 	}}
 
 	t.Run("dm: the peer votes on our poll", func(t *testing.T) {
-		peer := types.NewJID("5492616514662", types.DefaultUserServer)
+		peer := types.NewJID("5491100004662", types.DefaultUserServer)
 		peerClient := device(peer.User)
 		ourPoll := &events.Message{
 			Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: peer, Sender: us, IsFromMe: true}, ID: "DMPOLL"},
@@ -173,7 +173,7 @@ func TestVoteReadsBackToThePollItAnswers(t *testing.T) {
 
 	t.Run("group: we vote on someone else's poll", func(t *testing.T) {
 		group := types.NewJID("120363025580475259", types.GroupServer)
-		author := types.NewJID("5491199999999", types.DefaultUserServer)
+		author := types.NewJID("5491100009999", types.DefaultUserServer)
 		info := types.MessageInfo{MessageSource: types.MessageSource{Chat: group, Sender: author, IsGroup: true}, ID: "GPOLL"}
 		theirPoll := &events.Message{Info: info, Message: pollMessage}
 
@@ -243,7 +243,7 @@ func TestSeedVotesNamesEachVoter(t *testing.T) {
 	}
 	defer st.DB.Close()
 	m := &Manager{store: st, log: waLog.Noop}
-	session := &Session{Address: "5491133585694"}
+	session := &Session{Address: "5491100005694"}
 	poll := &PollData{Question: "?", Options: []string{"sí", "no"}}
 	update := func(fromMe bool, participant string, picks ...string) *waWeb.PollUpdate {
 		return &waWeb.PollUpdate{
@@ -256,14 +256,14 @@ func TestSeedVotesNamesEachVoter(t *testing.T) {
 	group := types.MessageSource{Chat: types.NewJID("120363025580475259", types.GroupServer), IsGroup: true}
 	m.seedVotes(session, group, "gpoll", poll, []*waWeb.PollUpdate{
 		update(true, "", "sí"),
-		update(false, "5492616514662@s.whatsapp.net", "no"),
+		update(false, "5491100004662@s.whatsapp.net", "no"),
 	})
 	got, _ := st.PollResults(ctx, "gpoll", poll.Options)
-	if !reflect.DeepEqual(got[0].Voters, []string{session.Address}) || !reflect.DeepEqual(got[1].Voters, []string{"5492616514662"}) {
+	if !reflect.DeepEqual(got[0].Voters, []string{session.Address}) || !reflect.DeepEqual(got[1].Voters, []string{"5491100004662"}) {
 		t.Fatalf("group results = %+v", got)
 	}
 
-	peer := types.NewJID("5491199999999", types.DefaultUserServer)
+	peer := types.NewJID("5491100009999", types.DefaultUserServer)
 	m.seedVotes(session, types.MessageSource{Chat: peer, Sender: peer}, "dpoll", poll, []*waWeb.PollUpdate{
 		update(false, "", "sí"),
 	})

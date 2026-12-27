@@ -16,7 +16,7 @@ import (
 // 422 (permanent, stamps the send failed) rather than send something else instead.
 func TestMutationsRefuseWithoutAReferent(t *testing.T) {
 	session := &Session{Address: "5491100000000"}
-	chat := types.NewJID("5491199999999", types.DefaultUserServer)
+	chat := types.NewJID("5491100009999", types.DefaultUserServer)
 
 	cases := []struct {
 		name    string
@@ -50,10 +50,10 @@ func TestMutationsRefuseWithoutAReferent(t *testing.T) {
 // message, and an empty edit would read as a blank line rather than a correction.
 func TestEditRefusesEmptyText(t *testing.T) {
 	session := &Session{Address: "5491100000000"}
-	chat := types.NewJID("5491199999999", types.DefaultUserServer)
+	chat := types.NewJID("5491100009999", types.DefaultUserServer)
 	content := MessageContent{
 		Type: "data", Kind: "edit", Text: "   ",
-		ReMessageID: externalID("5491100000000", "5491199999999", "5491199999999", "ABC123"),
+		ReMessageID: externalID("5491100000000", "5491100009999", "5491100009999", "ABC123"),
 	}
 	if _, status, err := buildEdit(session, chat, content); err == nil ||
 		status != http.StatusUnprocessableEntity {
@@ -92,7 +92,7 @@ func TestPickNamePrefersTheAddressBook(t *testing.T) {
 // number when a name was there to use. A group has no entry to write.
 func TestBuildContactSettlesTheName(t *testing.T) {
 	session := &Session{Address: "5491100000000"}
-	person := types.NewJID("5491199999999", types.DefaultUserServer)
+	person := types.NewJID("5491100009999", types.DefaultUserServer)
 	group := types.NewJID("120363429869958481", types.GroupServer)
 
 	req := func(name string, remove bool) dispatchRequest {
@@ -135,13 +135,13 @@ func TestBuildContactSettlesTheName(t *testing.T) {
 // a reply-to, a reaction and a receipt all pointed at a chat that did not exist there.
 func TestChatSegmentIsCanonicalInBothNamespaces(t *testing.T) {
 	session := &Session{Address: "5491100000000"}
-	phone := types.NewJID("5491199999999", types.DefaultUserServer)
+	phone := types.NewJID("5491100009999", types.DefaultUserServer)
 	lid := types.NewJID("168723612700722", types.HiddenUserServer)
 
 	byPhone := chatSegment(session, types.MessageSource{Chat: phone})
 	byLID := chatSegment(session, types.MessageSource{Chat: lid, SenderAlt: phone})
-	if byPhone != "5491199999999" || byLID != byPhone {
-		t.Fatalf("chat segment: phone %q, lid %q — want both %q", byPhone, byLID, "5491199999999")
+	if byPhone != "5491100009999" || byLID != byPhone {
+		t.Fatalf("chat segment: phone %q, lid %q — want both %q", byPhone, byLID, "5491100009999")
 	}
 	// a group is already its own namespace: the JID user, untouched
 	group := types.NewJID("120363429869958481", types.GroupServer)
@@ -156,9 +156,9 @@ func TestChatSegmentIsCanonicalInBothNamespaces(t *testing.T) {
 // consumer resolves it to "elsewhere", and the model reads a correction without ever
 // seeing what was corrected — with the original sitting two rows above it.
 func TestKeySenderReadsFromMeInTheCarriersFrame(t *testing.T) {
-	session := &Session{Address: "5491133585694"}
+	session := &Session{Address: "5491100005694"}
 	group := types.MessageSource{Chat: types.NewJID("120363025580475259", types.GroupServer), IsGroup: true}
-	peer := "5492616514662"
+	peer := "5491100004662"
 
 	// their edit, of their own message: the key's "mine" is theirs
 	if got := keySender(session, group, peer, true, ""); got != peer {
@@ -169,7 +169,7 @@ func TestKeySenderReadsFromMeInTheCarriersFrame(t *testing.T) {
 		t.Errorf("our own edit = %q, want %q", got, session.Address)
 	}
 	// a key that names its participant says so outright, whoever carries it
-	other := "5491199999999"
+	other := "5491100009999"
 	if got := keySender(session, group, peer, false, other+"@s.whatsapp.net"); got != other {
 		t.Errorf("keyed participant = %q, want %q", got, other)
 	}
@@ -182,8 +182,8 @@ func TestKeySenderReadsFromMeInTheCarriersFrame(t *testing.T) {
 // by LID, the peer is named the way chatSegment names it, through the alternate JID —
 // read off the bare chat it was the LID digits, an id no row carries.
 func TestKeySenderInADMNamesTheOtherParty(t *testing.T) {
-	session := &Session{Address: "5491133585694"}
-	peer := types.NewJID("5492616514662", types.DefaultUserServer)
+	session := &Session{Address: "5491100005694"}
+	peer := types.NewJID("5491100004662", types.DefaultUserServer)
 
 	theirs := types.MessageSource{Chat: peer, Sender: peer}
 	if got := keySender(session, theirs, peer.User, false, ""); got != session.Address {
@@ -199,8 +199,8 @@ func TestKeySenderInADMNamesTheOtherParty(t *testing.T) {
 
 // Who wrote an event, as an id segment — the value the frame above is read against.
 func TestAuthorSegmentIsTheWriterNotTheAccount(t *testing.T) {
-	session := &Session{Address: "5491133585694"}
-	sender := types.NewJID("5492616514662", types.DefaultUserServer)
+	session := &Session{Address: "5491100005694"}
+	sender := types.NewJID("5491100004662", types.DefaultUserServer)
 
 	ours := types.MessageInfo{MessageSource: types.MessageSource{IsFromMe: true, Sender: sender}}
 	if got := authorSegment(session, ours); got != session.Address {

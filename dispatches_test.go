@@ -66,7 +66,7 @@ func TestASendSaysWhatOfItIsLeftOut(t *testing.T) {
 	wire := &fakeWire{}
 	wire.send = sentBy(&ids, &mu)
 	_, session, server, _ := readServer(t, wire)
-	reply := `"re_message_id": "wmw.5491100000000.120363000000000001@g.us.5491166660200.3EB0F00"`
+	reply := `"re_message_id": "wmw.5491100000000.120363000000000001@g.us.5491100000200.3EB0F00"`
 	for _, tc := range []struct{ content, left string }{
 		{`"text": "yes"`, ``},
 		{`"text": "yes", ` + reply, ``},
@@ -157,7 +157,7 @@ func TestTwoDispatchesWithOneKeySendOnce(t *testing.T) {
 	}
 
 	// the path names the session; a record naming another number is refused
-	resp, data = dispatchCall(t, server, path, "", "", `{"type": "message", "record": {"organization_address": "5491199999999",
+	resp, data = dispatchCall(t, server, path, "", "", `{"type": "message", "record": {"organization_address": "5491100009999",
 		"conversation_address": "120363000000000001@g.us", "content": {"type": "text", "text": "hola"}}}`)
 	if code, _ := refusalOf(t, data); resp.StatusCode != http.StatusUnprocessableEntity || code != "invalid" {
 		t.Errorf("a record of another number: %d %s", resp.StatusCode, data)

@@ -65,7 +65,7 @@ func TestTheJudgeFollowsTheRuleInOrder(t *testing.T) {
 		group   = "120363000000000001@g.us"
 		channel = "120363000000000009@newsletter"
 		list    = "1765965000@broadcast"
-		person  = "5491166660200"
+		person  = "5491100000200"
 		lid     = "102030405060708@lid"
 	)
 	all50 := `{"revision": "a", "mode": "all", "watch_only": {"broadcast": true, "min_members": 50}}`
@@ -150,16 +150,16 @@ func TestTheJudgeFollowsTheRuleInOrder(t *testing.T) {
 func TestADirectChatIsJudgedUnderItsNumberAndItsLID(t *testing.T) {
 	ctx := context.Background()
 	st := openStore(t, filepath.Join(t.TempDir(), "bridge.db"))
-	device := linkedDevice(t, st, "5491155550100", 1)
+	device := linkedDevice(t, st, "5491100000100", 1)
 	mapped := types.NewJID("102030405060708", types.HiddenUserServer)
-	phone := types.NewJID("5491166660200", types.DefaultUserServer)
+	phone := types.NewJID("5491100000200", types.DefaultUserServer)
 	if err := device.LIDs.PutLIDMapping(ctx, mapped, phone); err != nil {
 		t.Fatalf("PutLIDMapping: %v", err)
 	}
-	session := &Session{Client: newClient(device, waLog.Noop), OrganizationID: "acme", Address: "5491155550100"}
+	session := &Session{Client: newClient(device, waLog.Noop), OrganizationID: "acme", Address: "5491100000100"}
 	m := &Manager{store: st, log: waLog.Noop}
-	unmapped := types.NewJID("120460981321756", types.HiddenUserServer)
-	stranger := types.NewJID("5491177770300", types.DefaultUserServer)
+	unmapped := types.NewJID("100000000000077", types.HiddenUserServer)
+	stranger := types.NewJID("5491100000300", types.DefaultUserServer)
 
 	for _, tc := range []struct {
 		name      string
@@ -167,15 +167,15 @@ func TestADirectChatIsJudgedUnderItsNumberAndItsLID(t *testing.T) {
 		chat, alt types.JID
 		want      filterVerdict
 	}{
-		{"a LID-addressed DM matches a watch by number", `{"revision": "a", "mode": "none", "watch": ["5491166660200"]}`,
+		{"a LID-addressed DM matches a watch by number", `{"revision": "a", "mode": "none", "watch": ["5491100000200"]}`,
 			mapped, types.JID{}, admitWatched},
 		{"a DM by number matches a watch by LID", `{"revision": "a", "mode": "none", "watch": ["102030405060708@lid"]}`,
 			phone, types.JID{}, admitWatched},
-		{"an ignored person writing from their LID is refused", `{"revision": "a", "mode": "all", "ignore": ["5491166660200"]}`,
+		{"an ignored person writing from their LID is refused", `{"revision": "a", "mode": "all", "ignore": ["5491100000200"]}`,
 			mapped, types.JID{}, refuseIgnored},
-		{"the number the event carries beside a LID the map lacks matches", `{"revision": "a", "mode": "none", "watch": ["5491177770300"]}`,
+		{"the number the event carries beside a LID the map lacks matches", `{"revision": "a", "mode": "none", "watch": ["5491100000300"]}`,
 			unmapped, stranger, admitWatched},
-		{"a device's JID is its person's", `{"revision": "a", "mode": "none", "watch": ["5491166660200"]}`,
+		{"a device's JID is its person's", `{"revision": "a", "mode": "none", "watch": ["5491100000200"]}`,
 			types.JID{User: "102030405060708", Device: 7, Server: types.HiddenUserServer}, types.JID{}, admitWatched},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -241,7 +241,7 @@ func TestARuleWrittenIsKeptAndEchoed(t *testing.T) {
 		t.Fatalf("no rule yet: %d %s", resp.StatusCode, data)
 	}
 
-	rule := `{"revision": "9f2c41d0", "mode": "all", "watch": ["120363000000000001@g.us"], "ignore": ["5491166660200"],
+	rule := `{"revision": "9f2c41d0", "mode": "all", "watch": ["120363000000000001@g.us"], "ignore": ["5491100000200"],
 		"watch_only": {"broadcast": true, "min_members": 50}}`
 	resp, data := contractCall(t, server, http.MethodPut, path+"/filter", "", rule)
 	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(data)) != `{"revision":"9f2c41d0"}` {
@@ -318,8 +318,8 @@ func TestARuleTheJudgeCannotReadIsRefused(t *testing.T) {
 		{"a negative min_members", `{"revision": "a", "mode": "all", "watch_only": {"min_members": -1}}`, http.StatusUnprocessableEntity, "invalid"},
 		{"a chat by a name", `{"revision": "a", "mode": "none", "watch": ["Ana"]}`, http.StatusUnprocessableEntity, "invalid"},
 		{"a chat by an @handle", `{"revision": "a", "mode": "all", "ignore": ["@ana"]}`, http.StatusUnprocessableEntity, "invalid"},
-		{"a chat of no server of WhatsApp's", `{"revision": "a", "mode": "none", "watch": ["5491166660200@example.com"]}`, http.StatusUnprocessableEntity, "invalid"},
-		{"a number with separators", `{"revision": "a", "mode": "none", "watch": ["+54 9 11 6666-0200"]}`, http.StatusUnprocessableEntity, "invalid"},
+		{"a chat of no server of WhatsApp's", `{"revision": "a", "mode": "none", "watch": ["5491100000200@example.com"]}`, http.StatusUnprocessableEntity, "invalid"},
+		{"a number with separators", `{"revision": "a", "mode": "none", "watch": ["+54 9 11 0000-0200"]}`, http.StatusUnprocessableEntity, "invalid"},
 		{"no JSON", `mode=all`, http.StatusBadRequest, "bad_request"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -346,7 +346,7 @@ func TestARuleTheJudgeCannotReadIsRefused(t *testing.T) {
 // not read refuses the pairing.
 func TestThePairingsRuleIsTheSessionsOnceItPairs(t *testing.T) {
 	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
-	number := "5491155550100"
+	number := "5491100000100"
 
 	for _, rule := range []string{`{"revision": "r1", "mode": "kinda"}`, `{"revision": "r1", "mode": "none", "watch": ["@ana"]}`} {
 		resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2",
@@ -357,7 +357,7 @@ func TestThePairingsRuleIsTheSessionsOnceItPairs(t *testing.T) {
 	}
 
 	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2",
-		`{"owner": "acme", "delivery": "pull", "filter": {"revision": "r1", "mode": "none", "watch": ["5491166660200"]}}`)
+		`{"owner": "acme", "delivery": "pull", "filter": {"revision": "r1", "mode": "none", "watch": ["5491100000200"]}}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("pairing: %d %s", resp.StatusCode, data)
 	}
@@ -370,7 +370,7 @@ func TestThePairingsRuleIsTheSessionsOnceItPairs(t *testing.T) {
 		t.Errorf("paired, the session's rule is %q, want r1", got)
 	}
 	session := m.Get(sessionKey{owner: "acme", address: number})
-	if got, err := m.judgeChat(session, types.NewJID("5491177770300", types.DefaultUserServer), types.JID{}, lineTraffic); err != nil || got != refuseMode {
+	if got, err := m.judgeChat(session, types.NewJID("5491100000300", types.DefaultUserServer), types.JID{}, lineTraffic); err != nil || got != refuseMode {
 		t.Errorf("an unwatched person under the pairing's rule: %s %v", got, err)
 	}
 }
@@ -379,7 +379,7 @@ func TestThePairingsRuleIsTheSessionsOnceItPairs(t *testing.T) {
 // nobody else's: a pairing by QR writes it before it knows which number will pair.
 func TestSelfInARuleIsTheAccountsOwnChat(t *testing.T) {
 	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
-	number := "5491155550100"
+	number := "5491100000100"
 	pair := func(rule string) *Session {
 		t.Helper()
 		resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2", `{"owner": "acme", "delivery": "pull", "filter": `+rule+`}`)
@@ -480,7 +480,7 @@ func TestARuleOutlivesAPairingAgainAndNotALogout(t *testing.T) {
 func TestARuleReadWhileItIsWrittenIsNotLeftStale(t *testing.T) {
 	ctx := context.Background()
 	st := openStore(t, filepath.Join(t.TempDir(), "bridge.db"))
-	key := "5491155550100@acme"
+	key := "5491100000100@acme"
 	if err := st.SaveFilter(ctx, key, ruleOf(t, `{"revision": "old", "mode": "none"}`), nil); err != nil {
 		t.Fatalf("SaveFilter: %v", err)
 	}
@@ -804,7 +804,7 @@ func TestASendIntoARefusedChatIs409AndNothingGoesOut(t *testing.T) {
 		!strings.HasSuffix(string(data), "watch it first\n") {
 		t.Errorf("a typing by contract 1: %d %q", resp.StatusCode, data)
 	}
-	contact := `{"type": "contact", "record": {"conversation_address": "5491166660200"}, "contact": {"name": "Ana"}}`
+	contact := `{"type": "contact", "record": {"conversation_address": "5491100000200"}, "contact": {"name": "Ana"}}`
 	if resp, data := dispatchCall(t, server, path, "2", "", contact); resp.StatusCode == http.StatusConflict {
 		t.Errorf("a contact write was refused by the rule: %s", data)
 	}
@@ -841,7 +841,7 @@ func TestASendIsJudgedByTheChatItIsFiledAs(t *testing.T) {
 	m, session, server, _ := readServer(t, wire)
 	session.Client = newClient(linkedDevice(t, m.store, session.Address, 1), waLog.Noop)
 	key := session.key().String()
-	written, filed := types.NewJID("5588999990000", types.DefaultUserServer), types.NewJID("558899990000", types.DefaultUserServer)
+	written, filed := types.NewJID("5588900000000", types.DefaultUserServer), types.NewJID("558800000000", types.DefaultUserServer)
 	wire.onWhatsApp = func(phones []string) ([]types.IsOnWhatsAppResponse, error) {
 		return []types.IsOnWhatsAppResponse{{Query: phones[0], JID: filed, IsIn: true}}, nil
 	}

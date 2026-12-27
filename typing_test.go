@@ -9,9 +9,9 @@ import (
 )
 
 func TestTypingNamesTheChatAndTheWriter(t *testing.T) {
-	session := &Session{Address: "5491133585694"}
+	session := &Session{Address: "5491100005694"}
 	at := time.Date(2026, 11, 16, 19, 37, 0, 0, time.UTC)
-	peer := types.NewJID("5492614191189", types.DefaultUserServer)
+	peer := types.NewJID("5491100001189", types.DefaultUserServer)
 
 	direct, ok := typingOf(session, &events.ChatPresence{
 		MessageSource: types.MessageSource{Chat: peer, Sender: peer},
@@ -19,8 +19,8 @@ func TestTypingNamesTheChatAndTheWriter(t *testing.T) {
 		Media:         types.ChatPresenceMediaAudio,
 	}, at)
 	want := WebhookTyping{
-		ConversationAddress: "5492614191189",
-		SenderAddress:       "5492614191189",
+		ConversationAddress: "5491100001189",
+		SenderAddress:       "5491100001189",
 		State:               "composing",
 		Media:               "audio",
 		Timestamp:           "2026-11-16T19:37:00Z",
@@ -30,7 +30,7 @@ func TestTypingNamesTheChatAndTheWriter(t *testing.T) {
 	}
 
 	group := types.NewJID("120363423981194331", types.GroupServer)
-	member := types.NewJID("5492616825604", types.DefaultUserServer)
+	member := types.NewJID("5491100005604", types.DefaultUserServer)
 	paused, ok := typingOf(session, &events.ChatPresence{
 		MessageSource: types.MessageSource{Chat: group, Sender: member, IsGroup: true},
 		State:         types.ChatPresencePaused,

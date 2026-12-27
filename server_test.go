@@ -98,8 +98,8 @@ func TestResolveMediaURL(t *testing.T) {
 // LID, or the answer's JID when that is a phone number. An answer that names
 // no phone number leaves the number as asked.
 func TestNamedChatIsTheNumberWhatsAppFilesTheUserUnder(t *testing.T) {
-	asked := types.NewJID("5588999341568", types.DefaultUserServer)
-	filed := types.NewJID("558899341568", types.DefaultUserServer)
+	asked := types.NewJID("5588900001568", types.DefaultUserServer)
+	filed := types.NewJID("558800001568", types.DefaultUserServer)
 	lid := types.NewJID("123456789012345", types.HiddenUserServer)
 
 	for _, c := range []struct {

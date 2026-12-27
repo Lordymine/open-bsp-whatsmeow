@@ -14,7 +14,7 @@ import (
 // text so it can wear the mark, and a pin wears it the same way.
 func TestAForwardIsMarkedAndQuotesNothing(t *testing.T) {
 	session := &Session{Address: "5491100000000"}
-	chat := types.NewJID("5491144117777", types.DefaultUserServer)
+	chat := types.NewJID("5491100004117", types.DefaultUserServer)
 	build := func(content MessageContent) *waE2E.Message {
 		t.Helper()
 		var req dispatchRequest
@@ -39,7 +39,7 @@ func TestAForwardIsMarkedAndQuotesNothing(t *testing.T) {
 	}
 	marked("text", text.GetExtendedTextMessage().GetContextInfo())
 
-	re := "wmw.5491100000000.5491144117777.5491144117777.B1"
+	re := "wmw.5491100000000.5491100004117.5491100004117.B1"
 	quoted := build(MessageContent{Type: "text", Kind: "text", Text: "hola", ReMessageID: re, Forwarded: true})
 	marked("text naming a message", quoted.GetExtendedTextMessage().GetContextInfo())
 

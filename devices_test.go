@@ -24,7 +24,7 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
-const sealedNumber = "5491155550100"
+const sealedNumber = "5491100000100"
 
 // TEST_POSTGRES_URL names a Postgres server the store-backed sealing tests run on
 // as well as SQLite, a database of their own made on it for each store and
@@ -136,10 +136,10 @@ func pairedAs(device *store.Device, n uint16) {
 func withSignalRows(t *testing.T, device *store.Device) {
 	t.Helper()
 	ctx := context.Background()
-	if err := device.Identities.PutIdentity(ctx, "5491199990000.0:1", [32]byte{7}); err != nil {
+	if err := device.Identities.PutIdentity(ctx, "5491100000900.0:1", [32]byte{7}); err != nil {
 		t.Fatalf("PutIdentity: %v", err)
 	}
-	if err := device.Sessions.PutSession(ctx, "5491199990000.0:1", []byte("a signal session")); err != nil {
+	if err := device.Sessions.PutSession(ctx, "5491100000900.0:1", []byte("a signal session")); err != nil {
 		t.Fatalf("PutSession: %v", err)
 	}
 	if _, err := device.PreKeys.GenOnePreKey(ctx); err != nil {
@@ -265,7 +265,7 @@ func testLockedAndKeptIntact(t *testing.T, newStore func() string) {
 			server := httptest.NewServer(NewServer(&Config{BridgeToken: "t"}, m, waLog.Noop).routes())
 			defer server.Close()
 			send := `{"type": "message", "record": {"organization_address": "` + sealedNumber + `",
-				"conversation_address": "5491199990000", "content": {"type": "text", "text": "hola"}}}`
+				"conversation_address": "5491100000900", "content": {"type": "text", "text": "hola"}}}`
 			if resp, data := contractCall(t, server, http.MethodPost, "/dispatch", "2", send); resp.StatusCode != http.StatusServiceUnavailable ||
 				!bytes.Contains(data, []byte(`"code":"keys_unavailable"`)) {
 				t.Errorf("a send: %d %s", resp.StatusCode, data)
@@ -279,8 +279,8 @@ func testLockedAndKeptIntact(t *testing.T, newStore func() string) {
 			// every other call of the session's, contract 2's own routes among them
 			for _, call := range []struct{ method, path, body string }{
 				{http.MethodPost, "/sessions/" + key.String() + "/dispatch", send},
-				{http.MethodGet, "/sessions/" + key.String() + "/people/5491199990000", ""},
-				{http.MethodGet, "/sessions/" + key.String() + "/people/5491199990000/picture", ""},
+				{http.MethodGet, "/sessions/" + key.String() + "/people/5491100000900", ""},
+				{http.MethodGet, "/sessions/" + key.String() + "/people/5491100000900/picture", ""},
 				{http.MethodGet, "/sessions/" + key.String() + "/chats/120363000000000001@g.us/members", ""},
 				{http.MethodGet, "/sessions/" + key.String() + "/contacts", ""},
 			} {
@@ -427,9 +427,9 @@ func TestAStartDialsEachSessionAfterItsOwnJitter(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bridge.db")
 	clearStore(t, path)
 	st := openStore(t, path)
-	other := linkedDevice(t, st, "5491166660200", 1)
+	other := linkedDevice(t, st, "5491100000200", 1)
 	if err := st.SaveMapping(context.Background(), SessionMapping{DeviceJID: other.ID.String(),
-		OrganizationID: "org", Address: "5491166660200", Delivery: deliveryPull}); err != nil {
+		OrganizationID: "org", Address: "5491100000200", Delivery: deliveryPull}); err != nil {
 		t.Fatal(err)
 	}
 	m := NewManager(st, NewOpenBSP(&Config{BridgeToken: "t"}), waLog.Noop)

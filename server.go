@@ -1839,8 +1839,8 @@ func phoneNumber(raw string) (number string, ok bool) {
 	return number, number != "" && digitsOf(number) == number
 }
 
-// digitsOf keeps only the digits of a query, so `+54 9 261 610-4507` and the
-// address `5492616104507` are the same needle. A query with no digits yields
+// digitsOf keeps only the digits of a query, so `+54 9 11 0000-4507` and the
+// address `5491100004507` are the same needle. A query with no digits yields
 // "", which never matches an address.
 func digitsOf(query string) string {
 	var out strings.Builder

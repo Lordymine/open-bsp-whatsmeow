@@ -13,8 +13,8 @@ func TestParseVcardTelShapes(t *testing.T) {
 		name  string
 		vcard string
 	}{
-		{"parameters", "BEGIN:VCARD\r\nVERSION:3.0\r\nN:;Gato Ficardi;;;\r\nFN:Gato Ficardi\r\nTEL;type=CELL;type=VOICE;waid=5492611234567:+54 9 261 123-4567\r\nEND:VCARD\r\n"},
-		{"grouped", "BEGIN:VCARD\nVERSION:3.0\nN:Ficardi;Gato;;;\nFN:Gato Ficardi\nitem1.TEL;type=CELL;waid=5492611234567:+54 9 261 123-4567\nitem1.X-ABLabel:Celular\nEND:VCARD\n"},
+		{"parameters", "BEGIN:VCARD\r\nVERSION:3.0\r\nN:;Gato Ficardi;;;\r\nFN:Gato Ficardi\r\nTEL;type=CELL;type=VOICE;waid=5491100004567:+54 9 11 0000-4567\r\nEND:VCARD\r\n"},
+		{"grouped", "BEGIN:VCARD\nVERSION:3.0\nN:Ficardi;Gato;;;\nFN:Gato Ficardi\nitem1.TEL;type=CELL;waid=5491100004567:+54 9 11 0000-4567\nitem1.X-ABLabel:Celular\nEND:VCARD\n"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -26,7 +26,7 @@ func TestParseVcardTelShapes(t *testing.T) {
 				t.Fatalf("phones = %+v", contact.Phones)
 			}
 			phone := contact.Phones[0]
-			if phone.Phone != "+54 9 261 123-4567" || phone.WaID != "5492611234567" || phone.Type != "CELL" {
+			if phone.Phone != "+54 9 11 0000-4567" || phone.WaID != "5491100004567" || phone.Type != "CELL" {
 				t.Fatalf("phone = %+v", phone)
 			}
 		})
@@ -40,8 +40,8 @@ func TestBuildVcardFormattedName(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{
 		"name": {"formatted_name": "Pérez, Juan; \"El Gordo\""},
 		"phones": [
-			{"phone": "+54 9 261 725-3489", "wa_id": "5492617253489"},
-			{"phone": "0261 4123456\r\nX-INJECTED:1", "wa_id": "54;9\n"}
+			{"phone": "+54 9 11 0000-3489", "wa_id": "5491100003489"},
+			{"phone": "011 0000-3456\r\nX-INJECTED:1", "wa_id": "54;9\n"}
 		]
 	}`), &contact); err != nil {
 		t.Fatal(err)
@@ -53,8 +53,8 @@ func TestBuildVcardFormattedName(t *testing.T) {
 	want := "BEGIN:VCARD\nVERSION:3.0\n" +
 		`N:;Pérez\, Juan\; "El Gordo";;;` + "\n" +
 		`FN:Pérez\, Juan\; "El Gordo"` + "\n" +
-		"TEL;type=CELL;waid=5492617253489:+54 9 261 725-3489\n" +
-		"TEL;type=CELL;waid=549:0261 4123456X-INJECTED:1\n" +
+		"TEL;type=CELL;waid=5491100003489:+54 9 11 0000-3489\n" +
+		"TEL;type=CELL;waid=549:011 0000-3456X-INJECTED:1\n" +
 		"END:VCARD"
 	if vcard != want {
 		t.Fatalf("vcard =\n%s\nwant\n%s", vcard, want)

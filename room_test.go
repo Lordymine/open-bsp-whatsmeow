@@ -241,7 +241,7 @@ func TestEveryFileHasItsRoom(t *testing.T) {
 				t.Error("no picture")
 			}
 		}},
-		"a picture read through the bridge": {readBudget.small, read("/people/5491166660200/picture")},
+		"a picture read through the bridge": {readBudget.small, read("/people/5491100000200/picture")},
 		"a file read off the stream":        {readBudget.small, read("/" + uri)},
 		"a history sync": {historyLane, func(t *testing.T) {
 			row := &pendingHistory{}

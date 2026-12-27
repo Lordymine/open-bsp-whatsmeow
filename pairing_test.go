@@ -682,8 +682,8 @@ func TestASessionsEndTakesNothingOfThePairingThatFollowsIt(t *testing.T) {
 			}
 		}
 
-		paired := sealedPairing(t, m, "org", 2, ruleOf(t, `{"revision": "named", "mode": "none", "watch": ["5491166660200"]}`))
-		id, watched := *paired.Client.Store.ID, types.NewJID("5491166660200", types.DefaultUserServer)
+		paired := sealedPairing(t, m, "org", 2, ruleOf(t, `{"revision": "named", "mode": "none", "watch": ["5491100000200"]}`))
+		id, watched := *paired.Client.Store.ID, types.NewJID("5491100000200", types.DefaultUserServer)
 		go func() {
 			defer close(stands)
 			m.handleEvent(paired, &events.PairSuccess{ID: id})

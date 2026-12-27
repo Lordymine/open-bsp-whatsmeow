@@ -75,7 +75,7 @@ func TestSQLiteStoreRoundTrip(t *testing.T) {
 	}
 
 	// The `on conflict do update` half of the upsert.
-	m.Address = "5491199999999"
+	m.Address = "5491100009999"
 	if err := st.SaveMapping(ctx, m); err != nil {
 		t.Fatalf("SaveMapping (update): %v", err)
 	}
@@ -106,7 +106,7 @@ func TestForgetAccountDropsItsRowsAndNoOneElses(t *testing.T) {
 	}
 	defer st.DB.Close()
 
-	gone, kept, shared := "5491100000000", "54911000000001", "5491133333333"
+	gone, kept, shared := "5491100000000", "54911000000001", "5491100003333"
 	now := time.Now()
 	for _, key := range []sessionKey{
 		{owner: "org", address: gone}, {owner: "org", address: kept},
@@ -118,7 +118,7 @@ func TestForgetAccountDropsItsRowsAndNoOneElses(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("SaveMapping: %v", err)
 		}
-		if err := st.SaveProfileRead(ctx, key.String(), "5491122222222", now, "1", "internal://media/x"); err != nil {
+		if err := st.SaveProfileRead(ctx, key.String(), "5491100002222", now, "1", "internal://media/x"); err != nil {
 			t.Fatalf("SaveProfileRead: %v", err)
 		}
 		if _, err := st.DB.ExecContext(ctx, `
@@ -129,14 +129,14 @@ func TestForgetAccountDropsItsRowsAndNoOneElses(t *testing.T) {
 		if key.owner == "other" {
 			continue // the number's own rows are the number's, kept once
 		}
-		poll := externalID(address, "5491122222222", address, "POLL")
+		poll := externalID(address, "5491100002222", address, "POLL")
 		if err := st.SavePoll(ctx, poll, PollData{Question: "¿Sí?", Options: []string{"Sí", "No"}}); err != nil {
 			t.Fatalf("SavePoll: %v", err)
 		}
-		if err := st.SaveVote(ctx, poll, "5491122222222", []string{"Sí"}, now); err != nil {
+		if err := st.SaveVote(ctx, poll, "5491100002222", []string{"Sí"}, now); err != nil {
 			t.Fatalf("SaveVote: %v", err)
 		}
-		interactive := externalID(address, "5491122222222", address, "MENU")
+		interactive := externalID(address, "5491100002222", address, "MENU")
 		if err := st.SaveInteractive(ctx, interactive, json.RawMessage(`{"body":"Elegí"}`)); err != nil {
 			t.Fatalf("SaveInteractive: %v", err)
 		}
@@ -207,7 +207,7 @@ func TestContactNameReadsTheStore(t *testing.T) {
 	if err := st.Container.PutDevice(ctx, device); err != nil {
 		t.Fatalf("PutDevice: %v", err)
 	}
-	peer := types.NewJID("15613518605", types.DefaultUserServer)
+	peer := types.NewJID("15615550105", types.DefaultUserServer)
 	if err := device.Contacts.PutContactName(ctx, peer, "Gianvito Sobisch", ""); err != nil {
 		t.Fatalf("PutContactName: %v", err)
 	}
@@ -291,16 +291,16 @@ func TestContactsLookupAnswersTheBook(t *testing.T) {
 	if err := st.Container.PutDevice(ctx, device); err != nil {
 		t.Fatalf("PutDevice: %v", err)
 	}
-	saved := types.NewJID("5492616104507", types.DefaultUserServer)
+	saved := types.NewJID("5491100004507", types.DefaultUserServer)
 	if err := device.Contacts.PutContactName(ctx, saved, "Verónica Sesto", ""); err != nil {
 		t.Fatalf("PutContactName: %v", err)
 	}
-	other := types.NewJID("5491155512345", types.DefaultUserServer)
+	other := types.NewJID("5491100012345", types.DefaultUserServer)
 	if err := device.Contacts.PutContactName(ctx, other, "Verónica Paz", ""); err != nil {
 		t.Fatalf("PutContactName: %v", err)
 	}
 	// known to the wire, never saved: the endpoint must not answer with them
-	stranger := types.NewJID("15613518605", types.DefaultUserServer)
+	stranger := types.NewJID("15615550105", types.DefaultUserServer)
 	if _, _, err := device.Contacts.PutPushName(ctx, stranger, "Verónica the stranger"); err != nil {
 		t.Fatalf("PutPushName: %v", err)
 	}
@@ -363,7 +363,7 @@ func TestContactsLookupAnswersTheBook(t *testing.T) {
 	}
 
 	// a number as written by hand finds whoever wears it
-	if _, found := ask("+54 9 261 610-4507"); len(found) != 1 || found[0].Address != saved.User {
+	if _, found := ask("+54 9 11 0000-4507"); len(found) != 1 || found[0].Address != saved.User {
 		t.Errorf("lookup by number = %+v, want the one entry", found)
 	}
 	if _, found := ask("nobody at all"); len(found) != 0 {
@@ -383,9 +383,9 @@ func TestContactsLookupAnswersTheBook(t *testing.T) {
 	// a number in any spelling but digits, a session nobody holds, and a
 	// session that is not connected (this client never dialled)
 	for path, want := range map[string]int{
-		"/profiles/" + own.User + "/" + url.PathEscape("+5492617078202"): http.StatusUnprocessableEntity,
-		"/profiles/5490000000000/5492617078202":                          http.StatusNotFound,
-		"/profiles/" + own.User + "/5492617078202":                       http.StatusServiceUnavailable,
+		"/profiles/" + own.User + "/" + url.PathEscape("+5491100008202"): http.StatusUnprocessableEntity,
+		"/profiles/5490000000000/5491100008202":                          http.StatusNotFound,
+		"/profiles/" + own.User + "/5491100008202":                       http.StatusServiceUnavailable,
 	} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		req.Header.Set("Authorization", "Bearer ")

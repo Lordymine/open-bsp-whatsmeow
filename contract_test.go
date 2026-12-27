@@ -40,11 +40,11 @@ func TestARefusalIsPlainTextUntilContract2IsAsked(t *testing.T) {
 	m, _ := pullHarness(t)
 	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
 	defer server.Close()
-	dispatch := `{"type": "message", "record": {"organization_address": "5491177777777",
-		"conversation_address": "5491166666666", "content": {"type": "text", "text": "hola"}}}`
+	dispatch := `{"type": "message", "record": {"organization_address": "5491100007777",
+		"conversation_address": "5491100006666", "content": {"type": "text", "text": "hola"}}}`
 
 	resp, data := contractCall(t, server, http.MethodPost, "/dispatch", "", dispatch)
-	if resp.StatusCode != http.StatusNotFound || string(data) != "unknown session 5491177777777\n" ||
+	if resp.StatusCode != http.StatusNotFound || string(data) != "unknown session 5491100007777\n" ||
 		resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" {
 		t.Errorf("contract 1: %d %q %q", resp.StatusCode, resp.Header.Get("Content-Type"), data)
 	}
@@ -62,7 +62,7 @@ func TestARefusalIsPlainTextUntilContract2IsAsked(t *testing.T) {
 	}
 
 	// contract 1 asked by name is contract 1
-	if resp, data := contractCall(t, server, http.MethodPost, "/dispatch", "1", dispatch); string(data) != "unknown session 5491177777777\n" {
+	if resp, data := contractCall(t, server, http.MethodPost, "/dispatch", "1", dispatch); string(data) != "unknown session 5491100007777\n" {
 		t.Errorf("contract 1 by name: %d %q", resp.StatusCode, data)
 	}
 }
@@ -101,7 +101,7 @@ func TestARequestForAContractNotServedIsRefused(t *testing.T) {
 // a consumer of both platforms reads it there, since on Telegram the address is none.
 func TestThePhoneNumberHasItsOwnField(t *testing.T) {
 	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
-	number := "5491155550100"
+	number := "5491100000100"
 	_, data := contractCall(t, server, http.MethodPost, "/sessions", "2", `{"owner": "acme", "delivery": "pull"}`)
 	if strings.Contains(string(data), `"phone"`) {
 		t.Errorf("a pairing nobody scanned names a phone: %s", data)
@@ -275,7 +275,7 @@ func TestASessionsRoutesLeaveThePairingsAlone(t *testing.T) {
 // session losing it, and Telegram's routes answering WhatsApp's consumers 404.
 func TestWhatWhatsAppDoesNotDeclareAnswers501AndChangesNothing(t *testing.T) {
 	m, _ := pullHarness(t)
-	session := heldSession(t, m, "acme", "5491155550100", 1)
+	session := heldSession(t, m, "acme", "5491100000100", 1)
 	key := session.key().String()
 	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
 	defer server.Close()

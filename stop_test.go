@@ -114,7 +114,7 @@ func TestAStopDoesNotHangOnAReceiver(t *testing.T) {
 	defer slow.Close()
 	defer m.outbox.Close()
 	defer close(hang)
-	session := &Session{Address: "5491122222222", OrganizationID: "org", Delivery: deliveryPush, WebhookURL: slow.URL, receiver: m.openbsp.at(slow.URL)}
+	session := &Session{Address: "5491100002222", OrganizationID: "org", Delivery: deliveryPush, WebhookURL: slow.URL, receiver: m.openbsp.at(slow.URL)}
 	if err := m.outbox.Deliver(session, batchOf("a")); err != nil {
 		t.Fatal(err)
 	}

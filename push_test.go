@@ -235,7 +235,7 @@ func TestAPostUnansweredHoldsItsOwnSessionAlone(t *testing.T) {
 	m, stuck := pushHarness(t)
 	release := make(chan struct{})
 	hangs := newPostedTo(t, func(int, http.ResponseWriter, *http.Request) { <-release })
-	other := &Session{Address: "5491122222222", OrganizationID: "org", Delivery: deliveryPull, receiver: m.stream}
+	other := &Session{Address: "5491100002222", OrganizationID: "org", Delivery: deliveryPull, receiver: m.stream}
 	m.sessions[other.key()] = other
 	answers := newPostedTo(t, nil)
 	m.pushTo(stuck.key().String(), hangs.server.URL)
@@ -529,7 +529,7 @@ func testWhereAStreamIsPosted(t *testing.T, newStore func() string) {
 	t.Cleanup(func() { DELIVERY_BACKOFF = backoff })
 	m, server := compatServer(t, openStore(t, newStore()), &Config{})
 	t.Cleanup(m.stopPushes)
-	key := sessionKey{owner: "acme", address: "5491155550100"}
+	key := sessionKey{owner: "acme", address: "5491100000100"}
 	pair := func(body string) *Session {
 		t.Helper()
 		resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2", body)
@@ -618,8 +618,8 @@ func TestAPushUnderContract2NamesAnAddress(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("contract 1's push to the bridge's own base: %d %s", resp.StatusCode, data)
 	}
-	pairNow(t, m, data, "5491155550100")
-	if session := m.Get(sessionKey{owner: "acme", address: "5491155550100"}); session == nil ||
+	pairNow(t, m, data, "5491100000100")
+	if session := m.Get(sessionKey{owner: "acme", address: "5491100000100"}); session == nil ||
 		session.receiver == Receiver(m.stream) || session.Delivery != deliveryPush {
 		t.Errorf("contract 1's pairing made %+v, want the push it had", session)
 	}

@@ -373,12 +373,12 @@ func TestAFailedPairingSaysWhy(t *testing.T) {
 	m.dial = func(_ context.Context, pending *PendingSession, phone string) (*PairingState, error) {
 		return failedPhone(pending, whatsmeow.ErrPhoneNumberIsNotInternational)
 	}
-	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2", `{"owner": "acme", "delivery": "pull", "phone_number": "01155550100"}`)
+	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2", `{"owner": "acme", "delivery": "pull", "phone_number": "01100000100"}`)
 	var state PairingState
 	if _ = json.Unmarshal(data, &state); resp.StatusCode != http.StatusOK || state.Status != "error" || state.Reason != pairPhoneInvalid {
 		t.Errorf("a number WhatsApp will not pair by: %d %s", resp.StatusCode, data)
 	}
-	resp, data = contractCall(t, server, http.MethodPost, "/sessions", "", `{"organization_id": "acme", "delivery": "pull", "phone_number": "01155550100"}`)
+	resp, data = contractCall(t, server, http.MethodPost, "/sessions", "", `{"organization_id": "acme", "delivery": "pull", "phone_number": "01100000100"}`)
 	if resp.StatusCode != http.StatusInternalServerError || !strings.HasPrefix(string(data), "pair phone: ") {
 		t.Errorf("the same by contract 1: %d %q, want v0.3.0's 500", resp.StatusCode, data)
 	}
@@ -394,7 +394,7 @@ func TestAFailedPairingSaysWhy(t *testing.T) {
 // pairing again, by which fields happen to be there.
 func TestAPairingsConnectedNamesItsDeviceAndAnUnlinkSaysSo(t *testing.T) {
 	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
-	number := "5491155550100"
+	number := "5491100000100"
 	_, data := contractCall(t, server, http.MethodPost, "/sessions", "2", `{"owner": "acme", "delivery": "pull"}`)
 	pairNow(t, m, data, number)
 	session := m.Get(sessionKey{owner: "acme", address: number})

@@ -130,7 +130,7 @@ func TestAReplyNamingAnOptionPressesIt(t *testing.T) {
 	session := &Session{Address: "5491100000000"}
 	keep := func(id string, data InteractiveData) string {
 		raw, _ := json.Marshal(data)
-		external := "wmw.5491100000000.5491144117777.5491144117777." + id
+		external := "wmw.5491100000000.5491100004117.5491100004117." + id
 		if err := st.SaveInteractive(ctx, external, raw); err != nil {
 			t.Fatal(err)
 		}
@@ -171,7 +171,7 @@ func TestAReplyNamingAnOptionPressesIt(t *testing.T) {
 		t.Fatalf("refusal: %d %v", status, err)
 	}
 
-	for _, re := range []string{links, "wmw.5491100000000.5491144117777.5491144117777.X9", ""} {
+	for _, re := range []string{links, "wmw.5491100000000.5491100004117.5491100004117.X9", ""} {
 		if msg, _, err := press(re, "hola"); msg != nil || err != nil {
 			t.Fatalf("plain text to %q: %v %v", re, msg, err)
 		}

@@ -80,7 +80,7 @@ func TestEachSessionKeepsItsItemsForItsOwnWindow(t *testing.T) {
 	mapWindow(t, m.store, "org", long.Address, 72)
 	mapWindow(t, m.store, "org", short.Address, 1)
 
-	_ = m.outbox.Deliver(long, chatBatch("kept", "5491166660200"))
+	_ = m.outbox.Deliver(long, chatBatch("kept", "5491100000200"))
 	_ = m.outbox.Deliver(short, chatBatch("lost", "120363000000000001@g.us"))
 	backdate(t, m.store, "bridge_stream", long.key().String(), 20*time.Hour)
 	backdate(t, m.store, "bridge_stream", short.key().String(), 2*time.Hour)
@@ -150,8 +150,8 @@ func TestAPushSessionsReceiverHearsTheGap(t *testing.T) {
 	}
 	long := &Session{Address: "5491100000001", OrganizationID: "org", WebhookURL: receiver.URL, receiver: o.openbsp.at(receiver.URL)}
 	short := &Session{Address: "5491100000002", OrganizationID: "org", WebhookURL: receiver.URL, receiver: o.openbsp.at(receiver.URL)}
-	owes(t, o, long, chatBatch("long", "5491166660200"), 20*time.Hour)
-	owes(t, o, short, chatBatch("short", "5491177770300"), 2*time.Hour)
+	owes(t, o, long, chatBatch("long", "5491100000200"), 20*time.Hour)
+	owes(t, o, short, chatBatch("short", "5491100000300"), 2*time.Hour)
 
 	heard := func() (gaps []SessionEvent, longs, shorts int) {
 		mu.Lock()
@@ -185,7 +185,7 @@ func TestAPushSessionsReceiverHearsTheGap(t *testing.T) {
 		t.Fatalf("the receiver heard gaps %+v, want the short session's alone", gaps)
 	}
 	if word := gaps[0]; word.Event != "gap" || word.Session != short.key().String() || word.Extra["cause"] != gapWindow ||
-		word.Extra["count"] != float64(1) || !reflect.DeepEqual(word.Extra["chats"], []any{"5491177770300"}) {
+		word.Extra["count"] != float64(1) || !reflect.DeepEqual(word.Extra["chats"], []any{"5491100000300"}) {
 		t.Errorf("the gap: %+v", word)
 	}
 	if shorts != 1 {
@@ -202,7 +202,7 @@ func TestAPushSessionsReceiverHearsTheGap(t *testing.T) {
 func TestAWindowIsAskedWithinTheBridgesBounds(t *testing.T) {
 	ctx := context.Background()
 	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
-	number := "5491155550100"
+	number := "5491100000100"
 
 	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2",
 		`{"owner": "acme", "delivery": "pull", "window_hours": 169}`)

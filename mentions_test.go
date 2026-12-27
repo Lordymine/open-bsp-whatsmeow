@@ -41,7 +41,7 @@ func TestChatSpeaksLID(t *testing.T) {
 		t.Fatalf("a lid JID speaks LID")
 	}
 	// A direct chat with a phone peer: no network, no LID.
-	if s.chatSpeaksLID(types.NewJID("5491199999999", types.DefaultUserServer)) {
+	if s.chatSpeaksLID(types.NewJID("5491100009999", types.DefaultUserServer)) {
 		t.Fatalf("a phone JID must not speak LID")
 	}
 
@@ -59,17 +59,17 @@ func TestChatSpeaksLID(t *testing.T) {
 func TestMentionsInLeavesCanonicalTokensAlone(t *testing.T) {
 	s := &Session{Address: "5491100000000"}
 	msg := extendedTextWithMentions(
-		"@5492604560911 y @5491177777777 vengan",
-		"5492604560911@s.whatsapp.net",
-		"5491177777777@s.whatsapp.net",
+		"@5491100000911 y @5491100007777 vengan",
+		"5491100000911@s.whatsapp.net",
+		"5491100007777@s.whatsapp.net",
 	)
-	text, mentions := mentionsIn(s, msg, "@5492604560911 y @5491177777777 vengan")
-	if text != "@5492604560911 y @5491177777777 vengan" {
+	text, mentions := mentionsIn(s, msg, "@5491100000911 y @5491100007777 vengan")
+	if text != "@5491100000911 y @5491100007777 vengan" {
 		t.Fatalf("canonical tokens must survive verbatim, got %q", text)
 	}
 	if len(mentions) != 2 ||
-		mentions[0].Address != "5492604560911" ||
-		mentions[1].Address != "5491177777777" {
+		mentions[0].Address != "5491100000911" ||
+		mentions[1].Address != "5491100007777" {
 		t.Fatalf("unexpected mentions: %+v", mentions)
 	}
 }

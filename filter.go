@@ -118,8 +118,8 @@ func (r *filterRule) accept() error {
 const selfChat = "self"
 
 // chatKey is the one spelling a chat reference is matched under, however it was
-// written: a number as bare digits (`+5491166660200` and
-// `5491166660200@s.whatsapp.net` are the same chat), any other chat as its JID
+// written: a number as bare digits (`+5491100000200` and
+// `5491100000200@s.whatsapp.net` are the same chat), any other chat as its JID
 // without a device (`<lid>@lid`, `<id>@g.us`, `<id>@newsletter`, `<id>@broadcast`).
 func chatKey(ref string) string {
 	ref = strings.TrimSpace(ref)

@@ -78,7 +78,7 @@ func openStore(t *testing.T, path string) *Store {
 // stream and its media by number, and sends by organization_address.
 func TestSonarsV030CallsAnswerAsV030Did(t *testing.T) {
 	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
-	number := "5491155550100"
+	number := "5491100000100"
 
 	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "",
 		`{"organization_id": "acme", "delivery": "pull", "no_history": true}`)
@@ -146,7 +146,7 @@ func TestSonarsV030CallsAnswerAsV030Did(t *testing.T) {
 
 	// this client never dialled: a send is refused as v0.3.0 refused it
 	resp, data = contractCall(t, server, http.MethodPost, "/dispatch", "", `{"type": "message", "record": {
-		"organization_address": "`+number+`", "conversation_address": "5491199990000", "content": {"type": "text", "text": "hola"}}}`)
+		"organization_address": "`+number+`", "conversation_address": "5491100000900", "content": {"type": "text", "text": "hola"}}}`)
 	if resp.StatusCode != http.StatusServiceUnavailable || string(data) != "session not connected\n" {
 		t.Errorf("a send by organization_address: %d %q", resp.StatusCode, data)
 	}
@@ -173,7 +173,7 @@ func TestOpenBSPsV030CallsAnswerAsV030Did(t *testing.T) {
 	}))
 	defer receiver.Close()
 	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{OpenBSPURL: receiver.URL})
-	number := "5491166660200"
+	number := "5491100000200"
 
 	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "", `{"organization_id": "org-1"}`)
 	if resp.StatusCode != http.StatusOK {
@@ -209,7 +209,7 @@ func TestOpenBSPsV030CallsAnswerAsV030Did(t *testing.T) {
 	}
 
 	resp, data = contractCall(t, server, http.MethodPost, "/dispatch", "", `{"type": "message", "record": {
-		"organization_address": "5491100000001", "conversation_address": "5491199990000", "content": {"type": "text", "text": "hola"}}}`)
+		"organization_address": "5491100000001", "conversation_address": "5491100000900", "content": {"type": "text", "text": "hola"}}}`)
 	if resp.StatusCode != http.StatusNotFound || string(data) != "unknown session 5491100000001\n" {
 		t.Errorf("a send for a number the bridge does not hold: %d %q", resp.StatusCode, data)
 	}
@@ -220,7 +220,7 @@ func TestOpenBSPsV030CallsAnswerAsV030Did(t *testing.T) {
 // pull and on the session is null, which such a consumer ignores.
 func TestWithNoRuleNothingIsRefused(t *testing.T) {
 	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
-	number := "5491155550100"
+	number := "5491100000100"
 	_, data := contractCall(t, server, http.MethodPost, "/sessions", "",
 		`{"organization_id": "acme", "delivery": "pull", "no_history": true}`)
 	pairNow(t, m, data, number)
@@ -238,7 +238,7 @@ func TestWithNoRuleNothingIsRefused(t *testing.T) {
 		large,
 		types.NewJID("120363000000000009", types.NewsletterServer),
 		types.NewJID("102030405060708", types.HiddenUserServer),
-		types.NewJID("5491166660200", types.DefaultUserServer),
+		types.NewJID("5491100000200", types.DefaultUserServer),
 	} {
 		for _, line := range []itemLine{lineTraffic, lineMembership} {
 			if got, err := m.judgeChat(session, chat, types.JID{}, line); err != nil || !got.admits() {
@@ -273,7 +273,7 @@ func TestARateLimitOnContract1IsStillAPlainText503(t *testing.T) {
 	m.limits.reserve(session.Address, familyPeople, PROFILE_BATCH)
 	clock.advance(3 * time.Second)
 
-	resp, data := contractCall(t, server, http.MethodGet, "/profiles/"+session.Address+"/5491166660200", "", "")
+	resp, data := contractCall(t, server, http.MethodGet, "/profiles/"+session.Address+"/5491100000200", "", "")
 	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" ||
 		string(data) != "rate limited on people, retry in 7s\n" || resp.Header.Get("Retry-After") != "7" {
 		t.Errorf("a read past the budget: %d %q %q", resp.StatusCode, resp.Header.Get("Content-Type"), data)
@@ -281,7 +281,7 @@ func TestARateLimitOnContract1IsStillAPlainText503(t *testing.T) {
 
 	// WhatsApp's own flood, past what the bridge sits out
 	clock.advance(time.Minute)
-	resp, data = contractCall(t, server, http.MethodGet, "/profiles/"+session.Address+"/5491166660200", "", "")
+	resp, data = contractCall(t, server, http.MethodGet, "/profiles/"+session.Address+"/5491100000200", "", "")
 	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" ||
 		!strings.HasPrefix(string(data), "rate limited on people, retry in 10s") {
 		t.Errorf("a read WhatsApp floods: %d %q %q", resp.StatusCode, resp.Header.Get("Content-Type"), data)
@@ -330,7 +330,7 @@ func TestAV030StoreOpensAndItsConsumerReadsOn(t *testing.T) {
 		}
 		m.register(device, mapping)
 	}
-	acme := m.Get(sessionKey{owner: "acme", address: "5491155550100"})
+	acme := m.Get(sessionKey{owner: "acme", address: "5491155550100"}) // the numbers here are the fixture's
 	if acme == nil || m.Get(sessionKey{owner: "openbsp", address: "5491166660200"}) == nil {
 		t.Fatalf("the sessions came back as %v", m.Sessions(""))
 	}
@@ -394,7 +394,7 @@ func TestAStoreRolledBackToV030AndUpgradedAgainOpens(t *testing.T) {
 		if !strings.HasPrefix(path, "postgres") {
 			dsn = "file:" + path
 		}
-		number, peer := "5491155550100", "5491199990000"
+		number, peer := "5491100000100", "5491100000900"
 		rolledBack := func(st *Store) { // what v0.3.0 writes, under the number
 			t.Helper()
 			for _, statement := range []string{
@@ -464,7 +464,7 @@ func TestAStoreRolledBackToV030AndUpgradedAgainOpens(t *testing.T) {
 // the dropped item's place, which a contract 1 reader passes over.
 func TestAV030SessionKeepsTheTwelveHourWindow(t *testing.T) {
 	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
-	number := "5491155550100"
+	number := "5491100000100"
 	_, data := contractCall(t, server, http.MethodPost, "/sessions", "",
 		`{"organization_id": "acme", "delivery": "pull", "no_history": true}`)
 	pairNow(t, m, data, number)
@@ -474,9 +474,9 @@ func TestAV030SessionKeepsTheTwelveHourWindow(t *testing.T) {
 		t.Fatal(err) // the pairing's connected word, read before
 	}
 
-	_ = m.outbox.Deliver(session, chatBatch("old", "5491166660200"))
+	_ = m.outbox.Deliver(session, chatBatch("old", "5491100000200"))
 	backdate(t, m.store, "bridge_stream", key, 13*time.Hour)
-	_ = m.outbox.Deliver(session, chatBatch("recent", "5491166660200"))
+	_ = m.outbox.Deliver(session, chatBatch("recent", "5491100000200"))
 	if _, err := m.store.DB.Exec(`update bridge_stream set queued_at = $1 where address = $2 and queued_at > $3`,
 		time.Now().Add(-11*time.Hour).UnixMilli(), key, time.Now().Add(-time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)

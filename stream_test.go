@@ -97,7 +97,7 @@ func TestAReadAcknowledgesThroughItsCursor(t *testing.T) {
 	for _, id := range []string{"a", "b", "c"} {
 		_ = m.outbox.Deliver(session, batchOf(id))
 	}
-	_ = m.outbox.Deliver(&Session{Address: "5491199999999", OrganizationID: "org", receiver: m.stream}, batchOf("theirs"))
+	_ = m.outbox.Deliver(&Session{Address: "5491100009999", OrganizationID: "org", receiver: m.stream}, batchOf("theirs"))
 
 	first := readStream(t, m.stream, session.key().String(), "", 0)
 	if len(first) != 3 {
@@ -119,7 +119,7 @@ func TestAReadAcknowledgesThroughItsCursor(t *testing.T) {
 	if done := readStream(t, restarted, session.key().String(), first[2].Cursor, 0); len(done) != 0 {
 		t.Fatalf("read through the last: %+v", done)
 	}
-	if theirs := readStream(t, restarted, "5491199999999@org", "", 0); len(theirs) != 1 {
+	if theirs := readStream(t, restarted, "5491100009999@org", "", 0); len(theirs) != 1 {
 		t.Errorf("another session's stream was touched: %+v", theirs)
 	}
 }
@@ -327,7 +327,7 @@ func TestAMediumGoesWithTheItemNamingIt(t *testing.T) {
 		t.Fatalf("Deliver: %v", err)
 	}
 
-	if other, _ := m.stream.Medium(ctx, "5491199999999@org", id); other != nil {
+	if other, _ := m.stream.Medium(ctx, "5491100009999@org", id); other != nil {
 		t.Error("another session's address reads the medium")
 	}
 	items := readStream(t, m.stream, session.key().String(), "", 0)
@@ -484,7 +484,7 @@ func TestPullOverHTTP(t *testing.T) {
 	}
 
 	// A number paired again to push: what its pull session left is read first.
-	pushed := "5491122222222"
+	pushed := "5491100002222"
 	pushedURL := server.URL + "/sessions/" + pushed + "/pull"
 	pushedKey := sessionKey{owner: "org", address: pushed}
 	_ = m.stream.PostSessionEvent(SessionEvent{Event: "disconnected", Session: pushedKey.String(), OrganizationID: "org", Address: pushed})
