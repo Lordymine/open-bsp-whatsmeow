@@ -131,7 +131,7 @@ func TestSeatsOfResolvesAgainstTheRoster(t *testing.T) {
 	if len(seats) != 2 || seats[0] != ana.JID || seats[1] != bea.JID {
 		t.Errorf("seats: got %v", seats)
 	}
-	if len(missing) != 1 || missing[0] != "5491100000009" {
+	if len(missing) != 1 || missing[0].User != "5491100000009" {
 		t.Errorf("missing: got %v", missing)
 	}
 	seats, missing = seatsOf(nil, info, []types.JID{types.NewJID("111", types.HiddenUserServer)})

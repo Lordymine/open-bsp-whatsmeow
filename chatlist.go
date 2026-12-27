@@ -481,7 +481,7 @@ func (s *Server) handleChatCreate(w http.ResponseWriter, r *http.Request) {
 		roomFailed(w, r, "", err)
 		return
 	}
-	refused := seatRefusals(session, info.Participants)
+	refused := seatRefusals(session, info.Participants, req.Members)
 	seated := make([]types.GroupParticipant, 0, len(info.Participants))
 	for _, p := range info.Participants {
 		if p.Error == 0 {
@@ -570,7 +570,7 @@ func (s *Server) handleChatAdd(w http.ResponseWriter, r *http.Request) {
 		roomFailed(w, r, jid.String(), err)
 		return
 	}
-	if refused := seatRefusals(session, seats); len(refused) > 0 {
+	if refused := seatRefusals(session, seats, req.Members); len(refused) > 0 {
 		apiError(w, r, http.StatusUnprocessableEntity, "refused", fmt.Sprintf("%d of %d not added", len(refused), len(members)),
 			map[string]any{"not_added": refused})
 		return
@@ -605,10 +605,10 @@ func (s *Server) handleChatRemove(w http.ResponseWriter, r *http.Request) {
 	seats, missing := seatsOf(session, info, wanted)
 	if len(missing) > 0 {
 		refused := make([]seatRefusal, len(missing))
-		for i, address := range missing {
-			refused[i] = seatRefusal{Address: address, Message: "not in the group"}
+		for i, jid := range missing {
+			refused[i] = seatRefusal{Address: askedFor(session, types.GroupParticipant{JID: jid}, req.Members), Message: "not in the group"}
 		}
-		apiError(w, r, http.StatusUnprocessableEntity, "invalid", strings.Join(missing, ", ")+" not in the group",
+		apiError(w, r, http.StatusUnprocessableEntity, "invalid", fmt.Sprintf("%d of %d not in the group", len(refused), len(wanted)),
 			map[string]any{"not_removed": refused})
 		return
 	}
@@ -621,7 +621,7 @@ func (s *Server) handleChatRemove(w http.ResponseWriter, r *http.Request) {
 		roomFailed(w, r, jid.String(), err)
 		return
 	}
-	if refused := seatRefusals(session, gone); len(refused) > 0 {
+	if refused := seatRefusals(session, gone, req.Members); len(refused) > 0 {
 		apiError(w, r, http.StatusUnprocessableEntity, "refused", fmt.Sprintf("%d of %d not removed", len(refused), len(seats)),
 			map[string]any{"not_removed": refused})
 		return

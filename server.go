@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -1434,8 +1436,18 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 
 // handleMedium answers a medium a stream's item names, pulled or posted, by the uri
 // its file part (or a profile's picture) carries. It is there until that item is
-// acknowledged; after, a 404.
+// acknowledged; after, a 404. One larger than ?max_bytes is refused before any of it
+// is read.
 func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
+	most := int64(math.MaxInt64)
+	if raw := r.URL.Query().Get("max_bytes"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 1 {
+			apiError(w, r, http.StatusBadRequest, "", fmt.Sprintf("max_bytes %q is a number of bytes, 1 or more", raw), nil)
+			return
+		}
+		most = n
+	}
 	key, _, ok := s.streamOf(w, r)
 	if !ok {
 		return
@@ -1443,6 +1455,10 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 	size, err := s.manager.stream.MediumSize(r.Context(), key, r.PathValue("id"))
 	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
+		return
+	}
+	if size > most {
+		apiError(w, r, http.StatusRequestEntityTooLarge, "", fmt.Sprintf("the medium has %d bytes", size), map[string]any{"size": size})
 		return
 	}
 	held, err := readBudget.hold(r.Context(), size, "")

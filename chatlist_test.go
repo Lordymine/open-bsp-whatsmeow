@@ -248,34 +248,38 @@ func TestWhatsAppsRefusalsOfAGroupWritePassThrough(t *testing.T) {
 	group := base + "/" + made.String()
 
 	resp, data := contractCall(t, server, http.MethodPost, base, "",
-		`{"name": "Ops", "members": ["`+anaJID.User+`", "`+bobJID.User+`"]}`)
+		`{"name": "Ops", "members": ["`+anaJID.User+`", "+`+bobJID.User+`"]}`)
 	var created struct {
 		chatFacts
 		NotAdded []seatRefusal `json:"not_added"`
 	}
 	if err := json.Unmarshal(data, &created); err != nil || resp.StatusCode != http.StatusOK || created.Address != made.String() ||
 		created.Members != 2 || created.Admin == nil || !*created.Admin || len(created.NotAdded) != 1 ||
-		created.NotAdded[0].Address != bobJID.User || !strings.HasPrefix(created.NotAdded[0].Message, "403") {
+		created.NotAdded[0].Address != "+"+bobJID.User || !strings.HasPrefix(created.NotAdded[0].Message, "403") {
 		t.Errorf("a group made with a seat not filled: %d %s", resp.StatusCode, data)
 	}
 
-	resp, data = contractCall(t, server, http.MethodPost, group+"/members", "", `{"members": ["`+bobJID.User+`"]}`)
-	var refusal struct {
-		Code     string        `json:"code"`
-		NotAdded []seatRefusal `json:"not_added"`
+	// Each is named as the call named them: a caller finds them by its own spelling.
+	type refusal struct {
+		Code       string        `json:"code"`
+		NotAdded   []seatRefusal `json:"not_added"`
+		NotRemoved []seatRefusal `json:"not_removed"`
 	}
-	if err := json.Unmarshal(data, &refusal); err != nil || resp.StatusCode != http.StatusUnprocessableEntity ||
-		len(refusal.NotAdded) != 1 || refusal.NotAdded[0].Address != bobJID.User {
-		t.Errorf("an add WhatsApp refused a seat of: %d %s", resp.StatusCode, data)
+	for _, bob := range []string{bobJID.User, "+" + bobJID.User, bobJID.String()} {
+		var added, removed refusal
+		resp, data = contractCall(t, server, http.MethodPost, group+"/members", "", `{"members": ["`+bob+`"]}`)
+		if err := json.Unmarshal(data, &added); err != nil || resp.StatusCode != http.StatusUnprocessableEntity ||
+			len(added.NotAdded) != 1 || added.NotAdded[0].Address != bob {
+			t.Errorf("an add WhatsApp refused %s a seat of: %d %s", bob, resp.StatusCode, data)
+		}
+		resp, data = contractCall(t, server, http.MethodDelete, group+"/members", "", `{"members": ["`+bob+`"]}`)
+		if err := json.Unmarshal(data, &removed); err != nil || resp.StatusCode != http.StatusUnprocessableEntity ||
+			removed.Code != "invalid" || len(removed.NotRemoved) != 1 || removed.NotRemoved[0].Address != bob {
+			t.Errorf("a removal of %s, not in the group: %d %s", bob, resp.StatusCode, data)
+		}
 	}
-
-	resp, data = contractCall(t, server, http.MethodDelete, group+"/members", "", `{"members": ["`+bobJID.User+`"]}`)
-	if code, _ := refusalOf(t, data); resp.StatusCode != http.StatusUnprocessableEntity || code != "invalid" ||
-		!strings.Contains(string(data), bobJID.User) {
-		t.Errorf("a removal of somebody not in the group: %d %s", resp.StatusCode, data)
-	}
-	if n := wire.asked("UpdateGroupParticipants"); n != 1 {
-		t.Errorf("WhatsApp was asked to change seats %d time(s), want only the add", n)
+	if n := wire.asked("UpdateGroupParticipants"); n != 3 {
+		t.Errorf("WhatsApp was asked to change seats %d time(s), want only the three adds", n)
 	}
 
 	resp, data = contractCall(t, server, http.MethodPatch, group, "", `{"name": "Ops 2"}`)

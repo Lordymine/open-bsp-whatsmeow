@@ -586,7 +586,7 @@ func groupErrorText(err error) string {
 // in), 409 for somebody already in — so the consumer can say who did not make it.
 func participantFailures(session *Session, seats []types.GroupParticipant) []string {
 	var failed []string
-	for _, refusal := range seatRefusals(session, seats) {
+	for _, refusal := range seatRefusals(session, seats, nil) {
 		failed = append(failed, refusal.Address+": "+refusal.Message)
 	}
 	return failed
@@ -599,9 +599,21 @@ type seatRefusal struct {
 	Message string `json:"message"`
 }
 
+// askedFor is a seat's person as the call named them, among the members it named: the
+// caller finds them by its own spelling. The canonical address when it named nobody of
+// that seat.
+func askedFor(session *Session, seat types.GroupParticipant, members []string) string {
+	for _, member := range members {
+		if jids, err := memberJIDs([]string{member}); err == nil && sits(session, seat, jids[0]) {
+			return member
+		}
+	}
+	return canonicalUser(session, seat.JID, seat.PhoneNumber)
+}
+
 // seatRefusals reads the seats WhatsApp refused off its answer to a create, an
-// add or a removal.
-func seatRefusals(session *Session, seats []types.GroupParticipant) []seatRefusal {
+// add or a removal of members, each named as the call named it.
+func seatRefusals(session *Session, seats []types.GroupParticipant, members []string) []seatRefusal {
 	var refused []seatRefusal
 	for _, p := range seats {
 		if p.Error == 0 {
@@ -614,7 +626,7 @@ func seatRefusals(session *Session, seats []types.GroupParticipant) []seatRefusa
 		case http.StatusConflict:
 			why += " (already in the group)"
 		}
-		refused = append(refused, seatRefusal{Address: canonicalUser(session, p.JID, p.PhoneNumber), Message: why})
+		refused = append(refused, seatRefusal{Address: askedFor(session, p, members), Message: why})
 	}
 	return refused
 }
@@ -989,7 +1001,11 @@ func (s *Server) handleRemoveMembers(w http.ResponseWriter, r *http.Request) {
 	session.noteAddressingMode(info.JID.String(), info.AddressingMode)
 	seats, missing := seatsOf(session, info, wanted)
 	if len(missing) > 0 {
-		apiError(w, r, http.StatusNotFound, "", strings.Join(missing, ", ")+" not in the group", nil)
+		absent := make([]string, len(missing))
+		for i, jid := range missing {
+			absent[i] = askedFor(session, types.GroupParticipant{JID: jid}, req.Members)
+		}
+		apiError(w, r, http.StatusNotFound, "", strings.Join(absent, ", ")+" not in the group", nil)
 		return
 	}
 	if _, err := session.Client.UpdateGroupParticipants(
@@ -1004,22 +1020,26 @@ func (s *Server) handleRemoveMembers(w http.ResponseWriter, r *http.Request) {
 // seatsOf finds each wanted person on the roster and answers the JID the group
 // holds them under, plus whoever is not there. A person is matched by canonical
 // digits, or by either of their JIDs when the caller gave one.
-func seatsOf(session *Session, info *types.GroupInfo, wanted []types.JID) (seats []types.JID, missing []string) {
+func seatsOf(session *Session, info *types.GroupInfo, wanted []types.JID) (seats, missing []types.JID) {
 	for _, want := range wanted {
 		found := false
 		for _, p := range info.Participants {
-			if p.JID.ToNonAD() == want.ToNonAD() || p.PhoneNumber.ToNonAD() == want.ToNonAD() ||
-				p.LID.ToNonAD() == want.ToNonAD() ||
-				(want.Server == types.DefaultUserServer &&
-					canonicalUser(session, p.JID, p.PhoneNumber) == want.User) {
+			if sits(session, p, want) {
 				seats = append(seats, p.JID)
 				found = true
 				break
 			}
 		}
 		if !found {
-			missing = append(missing, want.User)
+			missing = append(missing, want)
 		}
 	}
 	return seats, missing
+}
+
+// sits is whether a group's seat is want's.
+func sits(session *Session, seat types.GroupParticipant, want types.JID) bool {
+	return seat.JID.ToNonAD() == want.ToNonAD() || seat.PhoneNumber.ToNonAD() == want.ToNonAD() ||
+		seat.LID.ToNonAD() == want.ToNonAD() ||
+		(want.Server == types.DefaultUserServer && canonicalUser(session, seat.JID, seat.PhoneNumber) == want.User)
 }

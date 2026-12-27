@@ -499,6 +499,32 @@ func TestPullOverHTTP(t *testing.T) {
 	}
 }
 
+// A reader that says how much it takes is told the size of what is larger, and gets
+// none of it. Catches a reader handed a file it said it has no room for.
+func TestAMediumLargerThanAskedForIsRefusedWithItsSize(t *testing.T) {
+	m, session := pullHarness(t)
+	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
+	defer server.Close()
+	uri, err := session.receiver.UploadMedia(session, "nota.ogg", "audio/ogg", []byte("OggS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for asked, want := range map[string]struct {
+		status int
+		says   string
+	}{
+		"4":    {http.StatusOK, "OggS"},
+		"3":    {http.StatusRequestEntityTooLarge, `"size":4`},
+		"0":    {http.StatusBadRequest, `"bad_request"`},
+		"many": {http.StatusBadRequest, `"bad_request"`},
+	} {
+		resp, data := contractCall(t, server, http.MethodGet, "/sessions/"+session.key().String()+"/"+uri+"?max_bytes="+asked, "2", "")
+		if resp.StatusCode != want.status || !strings.Contains(string(data), want.says) {
+			t.Errorf("a medium of 4 bytes with max_bytes %s answers %d %s", asked, resp.StatusCode, data)
+		}
+	}
+}
+
 // A pairing chooses how its traffic travels: pull names no webhook_url, and needs
 // no OPENBSP_URL to fall back to; push needs one or the other.
 func TestPairingChoosesItsDelivery(t *testing.T) {
