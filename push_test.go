@@ -268,7 +268,7 @@ func TestWhatIsOwedIsPostedAfterARestart(t *testing.T) {
 			<-r.Context().Done()
 		}
 	})
-	if err := savePushOn(context.Background(), m.store.DB, key, consumer.server.URL); err != nil {
+	if err := savePushOn(context.Background(), m.store.DB, key, "x", consumer.server.URL); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.startPushes(context.Background()); err != nil {
@@ -287,6 +287,139 @@ func TestWhatIsOwedIsPostedAfterARestart(t *testing.T) {
 	}
 	consumer.waits(t, []string{"taken"}, []string{"cut"}, []string{"cut"})
 	owesNothing(t, m, key)
+}
+
+// An address is its pairing's: the next start posts there again and says so, and what a
+// session that is gone owes goes there too. A store that went back to v0.4.1 and came
+// again may hold one whose number that bridge paired again, for a consumer that pulls:
+// catches the stream posted to the consumer before it, out of reach of its own.
+func TestAnAddressIsItsPairings(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		for name, test := range map[string]struct {
+			again    []SessionMapping // the session v0.4.1 leaves, nil for the one there was
+			posted   bool
+			delivery string // what the session says, "" for none
+		}{
+			"nothing happened": {nil, true, deliveryPush},
+			"paired to pull":   {[]SessionMapping{{Delivery: deliveryPull}}, false, deliveryPull},
+			"paired to push":   {[]SessionMapping{{Delivery: deliveryPush, WebhookURL: "http://127.0.0.1:1"}}, true, deliveryPush},
+			"logged out":       {[]SessionMapping{}, true, ""},
+		} {
+			t.Run(name, func(t *testing.T) {
+				ctx, path, consumer := context.Background(), newStore(), newPostedTo(t, nil)
+				st := openStore(t, path)
+				key := sessionKey{owner: "acme", address: ownNumber}
+				if err := st.SavePairing(ctx, SessionMapping{DeviceJID: linkedDevice(t, st, ownNumber, 1).ID.String(),
+					OrganizationID: key.owner, Address: key.address, Delivery: deliveryPull, PushTo: consumer.server.URL}, "", nil); err != nil {
+					t.Fatal(err)
+				}
+				owed, _ := json.Marshal(batchOf("owed"))
+				if err := NewStream(st.DB, waLog.Noop).Append(key.String(), itemBatch, owed); err != nil {
+					t.Fatal(err)
+				}
+				if test.again != nil {
+					if _, err := st.DB.Exec(`delete from bridge_sessions`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, mapping := range test.again {
+					mapping.DeviceJID = linkedDevice(t, st, ownNumber, 2).ID.String()
+					mapping.OrganizationID, mapping.Address = key.owner, key.address
+					if err := st.SaveMapping(ctx, mapping); err != nil {
+						t.Fatal(err)
+					}
+				}
+				st.DB.Close()
+
+				m, _ := startedBridge(t, path, nil, 0)
+				t.Cleanup(m.stopPushes)
+				session, delivery := m.Get(key), ""
+				if session != nil {
+					delivery = session.status().Delivery
+				}
+				if delivery != test.delivery {
+					t.Errorf("the session says %q, want %q", delivery, test.delivery)
+				}
+				if test.posted {
+					consumer.waits(t, []string{"owed"})
+					owesNothing(t, m, key.String())
+					return
+				}
+				if m.pushing(key.String()) {
+					t.Error("posted to the consumer of the pairing before")
+				}
+				if left, err := m.store.Pushes(ctx); err != nil || len(left) != 0 {
+					t.Errorf("the address is still kept: %v (%v)", left, err)
+				}
+				if got := readStream(t, m.stream, key.String(), "", 0); len(got) != 1 {
+					t.Errorf("its own consumer pulls %d item(s), want 1", len(got))
+				}
+			})
+		}
+	})
+}
+
+// A stream has one reader: the posts to an address begin once those to the one before
+// are over, what that one took acknowledged. Catches an item posted to both.
+func TestTheNextAddressWaitsForTheLastPost(t *testing.T) {
+	m, session := pushHarness(t)
+	key := session.key().String()
+	_ = m.outbox.Deliver(session, batchOf("one"))
+	over := make(chan struct{})
+	m.pushes.lanes = map[string]*pushLane{key: {url: "the one before", stop: func() {}, over: over}}
+
+	consumer := newPostedTo(t, nil)
+	m.pushTo(key, consumer.server.URL)
+	time.Sleep(50 * time.Millisecond)
+	if got := consumer.said(t); len(got) != 0 {
+		t.Errorf("posted %v beside the last post", got)
+	}
+	close(over)
+	consumer.waits(t, []string{"one"})
+}
+
+// A bridge that stops posts nothing more: a pairing that completes meanwhile is posted
+// by the next start. Catches a post the end of the process cuts.
+func TestNothingIsPostedOnceTheBridgeStops(t *testing.T) {
+	m, session := pushHarness(t)
+	key := session.key().String()
+	_ = m.outbox.Deliver(session, batchOf("one"))
+	consumer := newPostedTo(t, nil)
+	m.stopPushes()
+	m.pushTo(key, consumer.server.URL)
+	if m.pushing(key) {
+		t.Error("posts begin once the bridge stopped")
+	}
+}
+
+// Forgetting an address and pairing the number again are one after the other. Catches
+// the address a pairing has just written forgotten as the one before's, and its stream
+// posted to nobody.
+func TestAPairingsAddressIsNotForgottenAsTheLastOnes(t *testing.T) {
+	ctx := context.Background()
+	m, session := pushHarness(t)
+	key := session.key().String()
+	if err := savePushOn(ctx, m.store.DB, key, "x", "http://127.0.0.1:1"); err != nil {
+		t.Fatal(err)
+	}
+	paired := m.turn(session.key()) // a pairing is completing
+	ended := make(chan bool, 1)
+	go func() {
+		over, err := m.endPush(ctx, key)
+		if err != nil {
+			t.Error(err)
+		}
+		ended <- over
+	}()
+	time.Sleep(50 * time.Millisecond) // endPush is there by now
+	if err := m.store.SavePairing(ctx, SessionMapping{DeviceJID: "y", OrganizationID: "org", Address: session.Address,
+		Delivery: deliveryPull, PushTo: "http://127.0.0.1:1"}, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	paired()
+	if <-ended {
+		t.Error("the new pairing's address is forgotten")
+	}
 }
 
 // What a reader got through is acknowledged though it is gone by the time it says so:

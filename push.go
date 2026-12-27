@@ -43,10 +43,13 @@ type pushLane struct {
 	over chan struct{} // closed once it posts nothing more
 }
 
+// The device is the one whose pairing named the address: a bridge from before pushes
+// pairs a number again and leaves this table as it was (Store.dropPushesLeft).
 const createPushes = `
 	create table if not exists bridge_pushes (
-		session text primary key,
-		url     text not null
+		session    text primary key,
+		device_jid text not null,
+		url        text not null
 	)`
 
 // pushTo has the stream of key posted to url from now on, and to no other address: a
@@ -91,6 +94,9 @@ func (m *Manager) pushing(key string) bool {
 // startPushes posts on what an earlier process left, a session it no longer holds
 // included: what it owes is owed all the same.
 func (m *Manager) startPushes(ctx context.Context) error {
+	if err := m.store.dropPushesLeft(ctx); err != nil {
+		return err
+	}
 	pushed, err := m.store.Pushes(ctx)
 	if err != nil {
 		return err
@@ -214,16 +220,30 @@ func (s *Store) Pushes(ctx context.Context) (map[string]string, error) {
 	return pushed, rows.Err()
 }
 
-// savePushOn keeps where a pairing has its session's stream posted, "" for one that is
-// pulled.
-func savePushOn(ctx context.Context, db execer, key, url string) error {
+// dropPushesLeft drops the address of every stream whose session was paired again, to
+// be pulled, by a bridge from before pushes, one this store was rolled back to: posted
+// there, the stream would never reach the consumer that pulls it.
+func (s *Store) dropPushesLeft(ctx context.Context) error {
+	_, err := s.DB.ExecContext(ctx, `
+		delete from bridge_pushes
+		where exists (select 1 from bridge_sessions
+			where address || '@' || organization_id = session and delivery = $1)
+		and not exists (select 1 from bridge_sessions
+			where address || '@' || organization_id = session and bridge_sessions.device_jid = bridge_pushes.device_jid)`,
+		deliveryPull)
+	return err
+}
+
+// savePushOn keeps where the pairing of device has its session's stream posted, "" for
+// one that is pulled.
+func savePushOn(ctx context.Context, db execer, key, device, url string) error {
 	if url == "" {
 		_, err := db.ExecContext(ctx, `delete from bridge_pushes where session = $1`, key)
 		return err
 	}
 	_, err := db.ExecContext(ctx, `
-		insert into bridge_pushes (session, url) values ($1, $2)
-		on conflict (session) do update set url = excluded.url`, key, url)
+		insert into bridge_pushes (session, device_jid, url) values ($1, $2, $3)
+		on conflict (session) do update set device_jid = excluded.device_jid, url = excluded.url`, key, device, url)
 	return err
 }
 

@@ -552,7 +552,7 @@ func (s *Store) SavePairing(ctx context.Context, m SessionMapping, replaced stri
 		return err
 	}
 	if m.Delivery == deliveryPull {
-		if err := savePushOn(ctx, tx, key, m.PushTo); err != nil {
+		if err := savePushOn(ctx, tx, key, m.DeviceJID, m.PushTo); err != nil {
 			return err
 		}
 	}
@@ -579,7 +579,8 @@ func (s *Store) GetMapping(ctx context.Context, deviceJID string) (*SessionMappi
 	err := s.DB.QueryRowContext(ctx, `
 		select organization_id, address, agent_id, webhook_url, delivery, window_hours, coalesce(url, '')
 		from bridge_sessions left join bridge_pushes on session = address || '@' || organization_id
-		where device_jid = $1`,
+			and bridge_pushes.device_jid = bridge_sessions.device_jid
+		where bridge_sessions.device_jid = $1`,
 		deviceJID).Scan(&m.OrganizationID, &m.Address, &m.AgentID, &m.WebhookURL, &m.Delivery, &m.WindowHours, &m.PushTo)
 	if err == sql.ErrNoRows {
 		return nil, nil
