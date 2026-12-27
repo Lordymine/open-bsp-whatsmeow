@@ -43,6 +43,9 @@ type Server struct {
 	// The idempotency keys of the dispatches this process is sending
 	// (dispatches.go).
 	keys dispatchKeys
+
+	// Closed once the process stops (Serve).
+	stopping <-chan struct{}
 }
 
 func NewServer(cfg *Config, manager *Manager, log waLog.Logger) *Server {
@@ -124,13 +127,38 @@ func (r *muxRefusal) Header() http.Header         { return r.header }
 func (r *muxRefusal) WriteHeader(status int)      { r.status = status }
 func (r *muxRefusal) Write(b []byte) (int, error) { return len(b), nil }
 
-func (s *Server) ListenAndServe() error {
+// SHUTDOWN_WAIT is how long a stop gives the calls under way to end, and then the
+// sessions and their posts (Manager.Stop). Nothing is lost past it: WhatsApp delivers
+// again what was not written, and the next process posts again what nobody answered.
+var SHUTDOWN_WAIT = 10 * time.Second
+
+// Serve answers on the configured address until ctx ends, then takes no more calls and
+// lets those under way end, for SHUTDOWN_WAIT at most. A pull that waits for an item is
+// answered at once (handlePull).
+func (s *Server) Serve(ctx context.Context) error {
 	ln, err := listen(s.cfg.ListenAddr)
 	if err != nil {
 		return err
 	}
+	s.stopping = ctx.Done()
+	server := &http.Server{Handler: s.routes()}
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		<-ctx.Done()
+		most, cancel := context.WithTimeout(context.Background(), SHUTDOWN_WAIT)
+		defer cancel()
+		if err := server.Shutdown(most); err != nil {
+			s.log.Warnf("Calls still under way %s after the stop are cut: %v", SHUTDOWN_WAIT, err)
+			server.Close()
+		}
+	}()
 	s.log.Infof("Listening on %s", s.cfg.ListenAddr)
-	return http.Serve(ln, s.routes())
+	if err := server.Serve(ln); err != http.ErrServerClosed {
+		return err
+	}
+	<-ended
+	return nil
 }
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
@@ -1363,15 +1391,15 @@ type pullAnswer struct {
 	FilterRevision *string      `json:"filter_revision"`
 }
 
-// pulled reads the stream of key past after (Stream.Read) and answers what its
-// consumer is told, whoever started the conversation.
-func (m *Manager) pulled(ctx context.Context, key, after string, limit int, wait time.Duration) (pullAnswer, error) {
+// pulled reads the stream of key past after (Stream.Read), waiting until done at most,
+// and answers what its consumer is told, whoever started the conversation.
+func (m *Manager) pulled(done context.Context, key, after string, limit int, wait time.Duration) (pullAnswer, error) {
 	answer := pullAnswer{Session: key, Cursor: after}
 	from, err := streamCursor(after)
 	if err != nil {
 		return answer, err
 	}
-	if answer.Items, err = m.stream.Read(ctx, key, from, limit, wait); err != nil {
+	if answer.Items, err = m.stream.Read(done, key, from, limit, wait); err != nil {
 		return answer, err
 	}
 	if n := len(answer.Items); n > 0 {
@@ -1379,7 +1407,7 @@ func (m *Manager) pulled(ctx context.Context, key, after string, limit int, wait
 	} else {
 		answer.Items = []StreamItem{}
 	}
-	answer.FilterRevision, err = m.store.FilterRevision(ctx, key)
+	answer.FilterRevision, err = m.store.FilterRevision(context.WithoutCancel(done), key)
 	return answer, err
 }
 
@@ -1445,7 +1473,17 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	answer, err := s.manager.pulled(r.Context(), key, req.After, limit, wait)
+	// a stop answers whoever waits with what there is
+	ctx, answered := context.WithCancel(r.Context())
+	defer answered()
+	go func() {
+		select {
+		case <-s.stopping:
+			answered()
+		case <-ctx.Done():
+		}
+	}()
+	answer, err := s.manager.pulled(ctx, key, req.After, limit, wait)
 	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return

@@ -378,6 +378,9 @@ type Manager struct {
 	pushes  pushes
 	log     waLog.Logger
 
+	// Set once the process stops, so that no session connects again (Stop).
+	stopping atomic.Bool
+
 	mu       sync.RWMutex
 	sessions map[sessionKey]*Session    // by owner and number
 	pending  map[string]*PendingSession // by pairing session id
@@ -424,6 +427,45 @@ type Manager struct {
 	// How long a session resumed at start waits before it is dialled, nil a draw
 	// under START_JITTER (startJitter).
 	jitter func() time.Duration
+}
+
+// Stop closes every session's link and then ends every post, for SHUTDOWN_WAIT at most:
+// a receiver that hangs is cut, and what it was sent is posted again by the next start.
+// The store is let go after it, and not before.
+func (m *Manager) Stop() {
+	m.stopping.Store(true)
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		var links sync.WaitGroup
+		for _, session := range m.Sessions("") {
+			links.Go(func() { m.halt(session) })
+		}
+		links.Wait()
+		m.stopPushes()
+		m.outbox.Close()
+	}()
+	select {
+	case <-ended:
+	case <-time.After(SHUTDOWN_WAIT):
+		m.log.Warnf("Still ending %s after the stop: cut, and what was under way is done again by the next start", SHUTDOWN_WAIT)
+	}
+}
+
+// halt closes a session's link, says so in its stream, as of any link that drops, and
+// writes what the bridge had yet to of its chats. Contract 1's receiver is not told: a
+// word to it is a post, and at a stop it may be gone already.
+func (m *Manager) halt(session *Session) {
+	linked := m.linked(session)
+	if session.Client != nil {
+		session.Client.Disconnect()
+	}
+	if _, kept := session.receiver.(*Stream); kept && linked {
+		m.postLinkState(session, "disconnected")
+	}
+	if err := m.writeChats(session); err != nil {
+		m.log.Warnf("Write the chats of %s failed: %v", session.key(), err)
+	}
 }
 
 // START_JITTER bounds the wait before each session a start resumes is dialled:

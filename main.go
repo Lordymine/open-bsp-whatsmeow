@@ -8,6 +8,8 @@ package main
 import (
 	"context"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"go.mau.fi/whatsmeow/store"
@@ -47,10 +49,12 @@ func main() {
 		log.Errorf("Config: %v", err)
 		os.Exit(1)
 	}
+	// SIGTERM (a deploy, a stop), or a parent that is gone, lets what is under way end.
+	stopped, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	if cfg.ExitWithStdin {
 		go exitWithStdin(os.Stdin, func() {
 			log.Infof("Stdin closed: the parent is gone, and so is the bridge")
-			os.Exit(0)
+			stop()
 		})
 	}
 	askHistory(cfg.HistoryDays)
@@ -73,9 +77,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	server := NewServer(cfg, manager, log.Sub("http"))
-	if err := server.ListenAndServe(); err != nil {
+	err = NewServer(cfg, manager, log.Sub("http")).Serve(stopped)
+	if err != nil {
 		log.Errorf("HTTP server: %v", err)
+	}
+	stop() // a second signal ends the process at once
+	manager.Stop()
+	st.DB.Close()
+	if err != nil {
 		os.Exit(1)
 	}
 }

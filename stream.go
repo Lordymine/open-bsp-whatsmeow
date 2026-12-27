@@ -280,12 +280,13 @@ func streamCursor(raw string) (int64, error) {
 // Read acknowledges session's items through after, deleting them and their
 // media, and answers the oldest that follow, at most limit. With none to answer
 // it waits up to wait for one to land, and answers what came; nothing, once the
-// wait is over or the reader is gone. A cursor the stream never handed out
-// acknowledges nothing, and the read starts at the oldest item still owed: its
-// answer carries the cursors to go on from. What the reader got through is
-// acknowledged even when it is gone by now.
-func (s *Stream) Read(ctx context.Context, session string, after int64, limit int, wait time.Duration) ([]StreamItem, error) {
-	after, err := s.acknowledge(context.WithoutCancel(ctx), session, after)
+// wait is over or done is. A cursor the stream never handed out acknowledges
+// nothing, and the read starts at the oldest item still owed: its answer carries
+// the cursors to go on from. done ends the wait and nothing else: what the reader
+// got through is acknowledged even when it is gone by now.
+func (s *Stream) Read(done context.Context, session string, after int64, limit int, wait time.Duration) ([]StreamItem, error) {
+	ctx := context.WithoutCancel(done)
+	after, err := s.acknowledge(ctx, session, after)
 	if err != nil {
 		return nil, err
 	}
@@ -300,7 +301,7 @@ func (s *Stream) Read(ctx context.Context, session string, after int64, limit in
 		landed := s.landed(session)
 		items, last, err := s.items(ctx, session, after, limit)
 		if err == nil && len(items) > 0 {
-			s.handOut(context.WithoutCancel(ctx), session, last)
+			s.handOut(ctx, session, last)
 		}
 		if err != nil || len(items) > 0 || expired == nil {
 			return items, err
@@ -309,7 +310,7 @@ func (s *Stream) Read(ctx context.Context, session string, after int64, limit in
 		case <-landed:
 		case <-expired:
 			return nil, nil
-		case <-ctx.Done():
+		case <-done.Done():
 			return nil, nil
 		}
 	}

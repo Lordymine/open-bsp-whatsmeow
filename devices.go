@@ -562,8 +562,15 @@ func (m *Manager) unlockKeys(ctx context.Context, session *Session) error {
 	return nil
 }
 
-// connectSession dials a held session's socket; never one that is locked.
+// errStopping is a session asked to connect by a process that is ending.
+var errStopping = errors.New("the bridge is stopping")
+
+// connectSession dials a held session's socket; never one that is locked, nor any once
+// the bridge stops.
 func (m *Manager) connectSession(session *Session) error {
+	if m.stopping.Load() {
+		return errStopping
+	}
 	if session.locked.Load() {
 		return errKeysUnavailable
 	}
