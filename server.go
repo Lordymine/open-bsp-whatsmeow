@@ -76,7 +76,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /sessions/{session}", s.auth(s.handleSessionStatus))
 	mux.HandleFunc("PATCH /sessions/{session}", s.auth2(s.handleSessionUpdate))
 	mux.HandleFunc("DELETE /sessions/{session}", s.auth(s.handleLogout))
-	mux.Handle("/sessions/{session}/{leaf...}", session)
+	mux.Handle("/sessions/{session}/{leaf...}", s.answering(session))
 	mux.HandleFunc("GET /contacts/{address}", s.auth(s.handleContacts))
 	mux.HandleFunc("GET /profiles/{address}/{peer}", s.auth(s.handleProfile))
 	mux.HandleFunc("GET /groups/{address}", s.auth(s.handleGroups))
@@ -86,8 +86,41 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("DELETE /groups/{address}/{group}", s.auth(s.handleLeaveGroup))
 	mux.HandleFunc("POST /groups/{address}/{group}/members", s.auth(s.handleAddMembers))
 	mux.HandleFunc("DELETE /groups/{address}/{group}/members", s.auth(s.handleRemoveMembers))
-	return withContract(mux)
+	return withContract(s.answering(mux))
 }
+
+// answering is mux, which under contract 2 refuses a route it does not have as every
+// call is refused: behind the bearer, and in JSON. Under contract 1 it answers in the
+// mux's own words, as it always did.
+func (s *Server) answering(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refuses, pattern := mux.Handler(r)
+		if pattern != "" || !speaks2(r) {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		s.auth(func(w http.ResponseWriter, r *http.Request) {
+			said := muxRefusal{header: http.Header{}}
+			refuses.ServeHTTP(&said, r)
+			if said.status != http.StatusMethodNotAllowed {
+				apiError(w, r, http.StatusNotFound, "", "the bridge has no route "+r.URL.Path, nil)
+				return
+			}
+			w.Header().Set("Allow", said.header.Get("Allow"))
+			apiError(w, r, said.status, "", r.Method+" is not for this route, which takes "+said.header.Get("Allow"), nil)
+		})(w, r)
+	})
+}
+
+// muxRefusal takes a mux's own answer, for its status and the methods it names.
+type muxRefusal struct {
+	header http.Header
+	status int
+}
+
+func (r *muxRefusal) Header() http.Header         { return r.header }
+func (r *muxRefusal) WriteHeader(status int)      { r.status = status }
+func (r *muxRefusal) Write(b []byte) (int, error) { return len(b), nil }
 
 func (s *Server) ListenAndServe() error {
 	ln, err := listen(s.cfg.ListenAddr)
@@ -117,6 +150,7 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			apiError(w, r, http.StatusUnauthorized, "unauthorized", "unauthorized", nil)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, BODY_MAX)
 		next(w, r)
 	}
 }
@@ -324,7 +358,7 @@ func (s *Server) serveDispatch(rw http.ResponseWriter, r *http.Request, find fun
 	contractOf(r).sends = true
 	var req dispatchRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		apiError(rw, r, http.StatusBadRequest, "", err.Error(), nil)
+		badBody(rw, r, err)
 		return
 	}
 	// The dispatcher keeps the answer on its row; the log keeps it beside the
@@ -1188,7 +1222,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Filter *filterRule `json:"filter"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
+		badBody(w, r, err)
 		return
 	}
 	if err := checkWindow(req.WindowHours); err != nil {
@@ -1339,7 +1373,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	ref := r.PathValue("session")
 	var req pullRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
+		badBody(w, r, err)
 		return
 	}
 	if _, err := streamCursor(req.After); err != nil {
@@ -1473,7 +1507,7 @@ func (s *Server) handleSessionUpdate(w http.ResponseWriter, r *http.Request) {
 		WindowHours *int `json:"window_hours"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
+		badBody(w, r, err)
 		return
 	}
 	session, ok := s.resolve(w, r, r.PathValue("session"))

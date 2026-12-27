@@ -794,7 +794,7 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	var req groupRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
+		badBody(w, r, err)
 		return
 	}
 	name := strings.TrimSpace(req.Name)
@@ -886,7 +886,7 @@ func (s *Server) handleRenameGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	var req groupRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
+		badBody(w, r, err)
 		return
 	}
 	name := strings.TrimSpace(req.Name)
@@ -935,7 +935,7 @@ func (s *Server) handleAddMembers(w http.ResponseWriter, r *http.Request) {
 	}
 	var req groupRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
+		badBody(w, r, err)
 		return
 	}
 	members, err := memberJIDs(req.Members)
@@ -973,7 +973,7 @@ func (s *Server) handleRemoveMembers(w http.ResponseWriter, r *http.Request) {
 	}
 	var req groupRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
+		badBody(w, r, err)
 		return
 	}
 	wanted, err := memberJIDs(req.Members)

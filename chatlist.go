@@ -410,7 +410,7 @@ func roomFailed(w http.ResponseWriter, r *http.Request, chat string, err error) 
 func roomRequest(w http.ResponseWriter, r *http.Request) (groupRequest, bool) {
 	var req groupRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		apiError(w, r, http.StatusBadRequest, "", "the body is no JSON: "+err.Error(), nil)
+		badBody(w, r, fmt.Errorf("the body is no JSON: %w", err))
 		return req, false
 	}
 	return req, true

@@ -143,7 +143,7 @@ func (s *Server) handleHistoryRequest(w http.ResponseWriter, r *http.Request) {
 		Count *int       `json:"count"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		apiError(w, r, http.StatusBadRequest, "bad_request", "the request cannot be read: "+err.Error(), nil)
+		badBody(w, r, fmt.Errorf("the request cannot be read: %w", err))
 		return
 	}
 	var (

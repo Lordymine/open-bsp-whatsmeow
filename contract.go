@@ -139,6 +139,20 @@ func writeAPIError(w http.ResponseWriter, asJSON bool, status int, code, message
 	_ = json.NewEncoder(w).Encode(body)
 }
 
+// BODY_MAX is the largest body a call may bring, a rule that names every chat of a large
+// account included.
+const BODY_MAX = 4 << 20
+
+// badBody refuses a body that does not read: 413 for one over BODY_MAX, else 400.
+func badBody(w http.ResponseWriter, r *http.Request, err error) {
+	var large *http.MaxBytesError
+	if errors.As(err, &large) {
+		apiError(w, r, http.StatusRequestEntityTooLarge, "", fmt.Sprintf("the body is over %d bytes", large.Limit), nil)
+		return
+	}
+	apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
+}
+
 // statusCode is the code a refusal carries when its caller names none: the one
 // API.md gives the status, or a plain word for a status it gives none.
 func statusCode(status int) string {
@@ -151,6 +165,10 @@ func statusCode(status int) string {
 		return "forbidden"
 	case http.StatusNotFound:
 		return "not_found"
+	case http.StatusMethodNotAllowed:
+		return "method_not_allowed"
+	case http.StatusRequestEntityTooLarge:
+		return "too_large"
 	case http.StatusConflict:
 		return "conflict"
 	case http.StatusNotAcceptable:

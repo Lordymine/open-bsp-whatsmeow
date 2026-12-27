@@ -96,6 +96,62 @@ func TestARequestForAContractNotServedIsRefused(t *testing.T) {
 	}
 }
 
+// A body is read to a limit, whatever it is of. Catches a process killed by one call.
+func TestABodyTooLargeIsRefused(t *testing.T) {
+	m, session := pullHarness(t)
+	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
+	defer server.Close()
+	of := "/sessions/" + session.key().String()
+	large := strings.Repeat(" ", BODY_MAX) + "{}"
+	for _, call := range [][2]string{
+		{"POST", "/sessions"}, {"PATCH", of}, {"PUT", of + "/filter"}, {"POST", of + "/pull"},
+		{"POST", of + "/dispatch"}, {"POST", "/dispatch"},
+	} {
+		resp, data := contractCall(t, server, call[0], call[1], "2", large)
+		if resp.StatusCode != http.StatusRequestEntityTooLarge || !strings.Contains(string(data), `"too_large"`) {
+			t.Errorf("%s %s answers %d %s", call[0], call[1], resp.StatusCode, data)
+		}
+	}
+}
+
+// A route the bridge does not have, or has for another method, is refused as any call
+// is: behind the bearer, in JSON. Catches a client that decodes every answer and fails
+// on a page of text. Contract 1's answer stays the text it was.
+func TestAnUnknownRouteIsRefusedInJSON(t *testing.T) {
+	m, _ := pullHarness(t)
+	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
+	defer server.Close()
+	for _, tc := range []struct {
+		method, path, contract, code, allow string
+		status                              int
+	}{
+		{"GET", "/nothing", "2", "not_found", "", 404},
+		{"GET", "/sessions/1@acme/nothing", "2", "not_found", "", 404},
+		{"GET", "/sessions/1@acme/dispatch", "2", "method_not_allowed", "POST", 405},
+		{"PUT", "/capabilities", "2", "method_not_allowed", "GET, HEAD", 405},
+		{"GET", "/nothing", "", "", "", 404},
+		{"PUT", "/capabilities", "", "", "GET, HEAD", 405},
+	} {
+		resp, data := contractCall(t, server, tc.method, tc.path, tc.contract, "")
+		var said struct{ Code string }
+		isJSON := json.Unmarshal(data, &said) == nil
+		if resp.StatusCode != tc.status || said.Code != tc.code || isJSON != (tc.contract == "2") || resp.Header.Get("Allow") != tc.allow {
+			t.Errorf("%s %s under contract %q answers %d %s, and allows %q", tc.method, tc.path, tc.contract, resp.StatusCode, data, resp.Header.Get("Allow"))
+		}
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, server.URL+"/nothing", nil)
+	req.Header.Set(contractHeader, "2")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("a route the bridge does not have, with no bearer: %d", resp.StatusCode)
+	}
+}
+
 // The declaration names the contract every response's header does: a consumer
 // that reads one and branches on the other never sees them disagree.
 func TestCapabilitiesNameTheContractServed(t *testing.T) {
