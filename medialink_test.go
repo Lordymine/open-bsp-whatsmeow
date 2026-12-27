@@ -237,7 +237,7 @@ func TestAFetchThatFailsDoesNotSayTheLink(t *testing.T) {
 		status int
 	}{
 		"nothing listens":        {gone.URL + "/ingest/media/SECRET?token=SECRET", http.StatusServiceUnavailable},
-		"a scheme of its own":    {"gopher://storage/SECRET", http.StatusServiceUnavailable},
+		"a scheme of its own":    {"gopher://storage/SECRET", http.StatusUnprocessableEntity},
 		"redirected to nonsense": {bad.URL + "/SECRET", http.StatusServiceUnavailable},
 		"relative":               {"ingest/media/SECRET", http.StatusUnprocessableEntity},
 		"no address":             {"http://storage:SECRET%zz/SECRET", http.StatusUnprocessableEntity},

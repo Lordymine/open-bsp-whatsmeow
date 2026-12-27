@@ -72,8 +72,7 @@ func parsePeer(raw string) (peerRef, string, error) {
 	case strings.HasPrefix(raw, "@"):
 		return peerRef{}, "people.kinds", fmt.Errorf("%s: WhatsApp has no handles, name a person by number or LID", raw)
 	}
-	number := strings.TrimPrefix(raw, "+")
-	if number != "" && digitsOf(number) == number {
+	if number, ok := phoneNumber(raw); ok {
 		return peerRef{jid: types.NewJID(number, types.DefaultUserServer)}, "", nil
 	}
 	if jid, err := types.ParseJID(raw); err == nil && jid.User != "" &&

@@ -10,7 +10,6 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -220,7 +219,7 @@ func (s *Server) handleHistoryRequest(w http.ResponseWriter, r *http.Request) {
 // `<lid>@lid`, a group's, a list's or a channel's JID), or a person's JID; ok is
 // false for what names no chat.
 func pathChat(raw string) (types.JID, bool) {
-	if number := strings.TrimPrefix(raw, "+"); number != "" && digitsOf(number) == number {
+	if number, ok := phoneNumber(raw); ok {
 		return types.NewJID(number, types.DefaultUserServer), true
 	}
 	jid, err := types.ParseJID(raw)

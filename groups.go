@@ -518,8 +518,8 @@ func groupJID(raw string) (types.JID, error) {
 	return jid, nil
 }
 
-// memberJIDs turns the consumer's addresses into the JIDs the wire takes:
-// digits are a phone number; a full JID passes as it is.
+// memberJIDs turns the consumer's addresses into the JIDs the wire takes: a phone
+// number, with its + or without; a full JID passes as it is.
 func memberJIDs(addresses []string) ([]types.JID, error) {
 	jids := make([]types.JID, 0, len(addresses))
 	for _, address := range addresses {
@@ -535,10 +535,11 @@ func memberJIDs(addresses []string) ([]types.JID, error) {
 			jids = append(jids, jid)
 			continue
 		}
-		if digitsOf(address) != address {
+		number, ok := phoneNumber(address)
+		if !ok {
 			return nil, fmt.Errorf("%s is not a phone number", address)
 		}
-		jids = append(jids, types.NewJID(address, types.DefaultUserServer))
+		jids = append(jids, types.NewJID(number, types.DefaultUserServer))
 	}
 	if len(jids) == 0 {
 		return nil, errors.New("no members named")

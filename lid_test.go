@@ -92,14 +92,21 @@ func TestLIDOnlyPeerKeepsItsServer(t *testing.T) {
 	}
 }
 
-// A number reaches WhatsApp as bare digits; any other spelling is refused
-// before the session is asked anything.
+// A number reaches WhatsApp as bare digits, written with its + or without; any other
+// spelling is refused before the session is asked anything.
 func TestDispatchNumberIsDigits(t *testing.T) {
-	for _, address := range []string{"+542617078202", "54 9 261 707-8202", "(261) 7078202"} {
+	for address, want := range map[string]string{
+		"542617078202": "542617078202", "+542617078202": "542617078202",
+		"54 9 261 707-8202": "", "(261) 7078202": "", "+": "", "++542617078202": "",
+	} {
 		var req dispatchRequest
 		req.Record.ConversationAddress = address
-		if chat, err := dispatchChatJID(req); err == nil {
+		chat, err := dispatchChatJID(req)
+		if want == "" && err == nil {
 			t.Errorf("dispatchChatJID(%q) = %s, want a refusal", address, chat)
+		}
+		if want != "" && (err != nil || chat != types.NewJID(want, types.DefaultUserServer)) {
+			t.Errorf("dispatchChatJID(%q) = %s, %v; want %s", address, chat, err, want)
 		}
 	}
 }

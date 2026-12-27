@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 )
@@ -112,6 +113,13 @@ func ConfigFromEnv() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// isHTTP answers whether raw is an address the bridge can post to, or fetch from: an
+// absolute http or https URL.
+func isHTTP(raw string) bool {
+	at, err := url.Parse(raw)
+	return err == nil && (at.Scheme == "http" || at.Scheme == "https") && at.Host != ""
 }
 
 // historyDays reads HISTORY_DAYS: a whole number of days, at least one, and

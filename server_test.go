@@ -83,6 +83,11 @@ func TestResolveMediaURL(t *testing.T) {
 		})
 	}
 
+	for _, link := range []string{"ftp://storage.example/x", "file:///etc/passwd", "https:x"} {
+		if _, err := resolveMediaURL("http://localhost:8793", link); err == nil {
+			t.Errorf("%s should be refused: nothing is fetched from it", link)
+		}
+	}
 	if _, err := resolveMediaURL("://nonsense", "/m/x"); err == nil {
 		t.Fatal("a malformed base should be reported, not dialed")
 	}

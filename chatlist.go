@@ -251,7 +251,7 @@ func chatOf(w http.ResponseWriter, r *http.Request, session *Session) (string, t
 	raw := strings.TrimSpace(r.PathValue("chat"))
 	var jid types.JID
 	if !strings.Contains(raw, "@") {
-		if number := strings.TrimPrefix(raw, "+"); number != "" && digitsOf(number) == number {
+		if number, ok := phoneNumber(raw); ok {
 			jid = types.NewJID(number, types.DefaultUserServer)
 		}
 	} else if parsed, err := types.ParseJID(raw); err == nil && parsed.User != "" {

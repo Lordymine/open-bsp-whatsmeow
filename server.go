@@ -412,10 +412,10 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, session *Session, 
 			"external_id": externalID(session.Address, canonicalUser(session, chat, types.JID{}), session.Address, resp.ID),
 			"status":      "sent",
 		}
-		// The number WhatsApp files the user under, where the dispatch wrote
-		// another: what they say comes from it, and the consumer files it with
-		// the written one.
-		if chat.User != written.User {
+		// The number WhatsApp files the user under, where the dispatch wrote it
+		// another way, a + included: what they say comes from it, and the
+		// consumer files it with the written one.
+		if user, _, _ := strings.Cut(req.Record.ConversationAddress, "@"); chat.User != user {
 			answer["conversation_address"] = chat.User
 		}
 		writeJSON(w, answer)
@@ -855,6 +855,9 @@ func resolveMediaURL(base, media string) (string, error) {
 		return "", fmt.Errorf("media_url: %w", withoutLink(err))
 	}
 	if ref.IsAbs() {
+		if !isHTTP(media) {
+			return "", errors.New("media_url is no http(s) address")
+		}
 		return media, nil
 	}
 	if base == "" {
@@ -1074,17 +1077,18 @@ func buildRevoke(
 
 func dispatchChatJID(req dispatchRequest) (types.JID, error) {
 	// conversation_address is the chat: a full JID for groups and LID-only
-	// peers (contains "@"), the peer's bare number for every other direct chat.
+	// peers (contains "@"), the peer's number for every other direct chat.
 	if addr := req.Record.ConversationAddress; addr != "" {
 		if strings.Contains(addr, "@") {
 			return types.ParseJID(addr)
 		}
 		// WhatsApp leaves a query for a JID it cannot read unanswered, so a
 		// number in any other spelling would hold the send until it times out
-		if strings.Trim(addr, "0123456789") != "" {
-			return types.JID{}, fmt.Errorf("conversation_address %q is not a phone number: digits only, no + or separators", addr)
+		number, ok := phoneNumber(addr)
+		if !ok {
+			return types.JID{}, fmt.Errorf("conversation_address %q is not a phone number: +<E.164> or its digits, no separators", addr)
 		}
-		return addressJID(addr), nil
+		return types.NewJID(number, types.DefaultUserServer), nil
 	}
 	return types.JID{}, fmt.Errorf("record has no conversation_address")
 }
@@ -1190,7 +1194,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Filter != nil {
-		if err := req.Filter.compile(); err != nil {
+		if err := req.Filter.accept(); err != nil {
 			apiError(w, r, http.StatusUnprocessableEntity, "invalid", "filter: "+err.Error(), nil)
 			return
 		}
@@ -1694,6 +1698,13 @@ func namesMatch(words []string, name string) bool {
 		}
 	}
 	return true
+}
+
+// phoneNumber reads a number as somebody is named by it, +<E.164> or its digits alone,
+// into the digits every address is; ok is false for any other spelling.
+func phoneNumber(raw string) (number string, ok bool) {
+	number = strings.TrimPrefix(raw, "+")
+	return number, number != "" && digitsOf(number) == number
 }
 
 // digitsOf keeps only the digits of a query, so `+54 9 261 610-4507` and the

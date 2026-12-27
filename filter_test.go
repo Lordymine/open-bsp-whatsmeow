@@ -316,6 +316,10 @@ func TestARuleTheJudgeCannotReadIsRefused(t *testing.T) {
 		{"a revision past 128 bytes", `{"revision": "` + strings.Repeat("r", 129) + `", "mode": "all"}`, http.StatusUnprocessableEntity, "invalid"},
 		{"an empty chat", `{"revision": "a", "mode": "none", "watch": [""]}`, http.StatusUnprocessableEntity, "invalid"},
 		{"a negative min_members", `{"revision": "a", "mode": "all", "watch_only": {"min_members": -1}}`, http.StatusUnprocessableEntity, "invalid"},
+		{"a chat by a name", `{"revision": "a", "mode": "none", "watch": ["Ana"]}`, http.StatusUnprocessableEntity, "invalid"},
+		{"a chat by an @handle", `{"revision": "a", "mode": "all", "ignore": ["@ana"]}`, http.StatusUnprocessableEntity, "invalid"},
+		{"a chat of no server of WhatsApp's", `{"revision": "a", "mode": "none", "watch": ["5491166660200@example.com"]}`, http.StatusUnprocessableEntity, "invalid"},
+		{"a number with separators", `{"revision": "a", "mode": "none", "watch": ["+54 9 11 6666-0200"]}`, http.StatusUnprocessableEntity, "invalid"},
 		{"no JSON", `mode=all`, http.StatusBadRequest, "bad_request"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -344,13 +348,15 @@ func TestThePairingsRuleIsTheSessionsOnceItPairs(t *testing.T) {
 	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
 	number := "5491155550100"
 
-	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2",
-		`{"owner": "acme", "delivery": "pull", "filter": {"revision": "r1", "mode": "kinda"}}`)
-	if resp.StatusCode != http.StatusUnprocessableEntity {
-		t.Errorf("a pairing with a rule the judge cannot read: %d %s", resp.StatusCode, data)
+	for _, rule := range []string{`{"revision": "r1", "mode": "kinda"}`, `{"revision": "r1", "mode": "none", "watch": ["@ana"]}`} {
+		resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2",
+			`{"owner": "acme", "delivery": "pull", "filter": `+rule+`}`)
+		if resp.StatusCode != http.StatusUnprocessableEntity {
+			t.Errorf("a pairing with the rule %s: %d %s", rule, resp.StatusCode, data)
+		}
 	}
 
-	resp, data = contractCall(t, server, http.MethodPost, "/sessions", "2",
+	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2",
 		`{"owner": "acme", "delivery": "pull", "filter": {"revision": "r1", "mode": "none", "watch": ["5491166660200"]}}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("pairing: %d %s", resp.StatusCode, data)
@@ -781,6 +787,82 @@ func TestASendIntoARefusedChatIs409AndNothingGoesOut(t *testing.T) {
 	}
 	if len(ids) != 2 {
 		t.Errorf("%d message(s) went out, want 2", len(ids))
+	}
+}
+
+// A chat is watched as the dispatch writes it or as WhatsApp files it, and one that
+// WhatsApp files as a chat on ignore is refused however it is written. A number
+// written with its + is answered with the chat it was filed under. Catches a message
+// sent to somebody ignored, by the number they no longer go by.
+func TestASendIsJudgedByTheChatItIsFiledAs(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		ids []types.MessageID
+	)
+	wire := &fakeWire{}
+	wire.send = sentBy(&ids, &mu)
+	m, session, server, _ := readServer(t, wire)
+	session.Client = newClient(linkedDevice(t, m.store, session.Address, 1), waLog.Noop)
+	key := session.key().String()
+	written, filed := types.NewJID("5588999341568", types.DefaultUserServer), types.NewJID("558899341568", types.DefaultUserServer)
+	wire.onWhatsApp = func(phones []string) ([]types.IsOnWhatsAppResponse, error) {
+		return []types.IsOnWhatsAppResponse{{Query: phones[0], JID: filed, IsIn: true}}, nil
+	}
+	for address, said := range map[string]bool{filed.User: false, filed.String(): false, "+" + filed.User: true} {
+		resp, data := dispatchCall(t, server, "/sessions/"+key+"/dispatch", "2", "",
+			strings.Replace(textTo("hola"), "120363000000000001@g.us", address, 1))
+		if resp.StatusCode != http.StatusOK || strings.Contains(string(data), "conversation_address") != said {
+			t.Errorf("a send to %s: %d %s; want the chat it is filed under said: %v", address, resp.StatusCode, data, said)
+		}
+	}
+	for _, c := range []struct {
+		name, rule string
+		status     int
+	}{
+		{"no rule", "", http.StatusOK},
+		{"watched as it is written", `{"revision": "a", "mode": "none", "watch": ["` + written.User + `"]}`, http.StatusOK},
+		{"watched as it is filed", `{"revision": "b", "mode": "none", "watch": ["` + filed.User + `"]}`, http.StatusOK},
+		{"ignored as it is filed", `{"revision": "c", "mode": "none", "watch": ["` + written.User + `"], "ignore": ["` + filed.User + `"]}`, http.StatusConflict},
+		{"ignored as it is filed, under all", `{"revision": "d", "mode": "all", "ignore": ["` + filed.User + `"]}`, http.StatusConflict},
+	} {
+		if c.rule != "" {
+			if err := m.store.SaveFilter(context.Background(), key, ruleOf(t, c.rule), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, address := range []string{written.User, "+" + written.User} {
+			body := strings.Replace(textTo("hola"), "120363000000000001@g.us", address, 1)
+			resp, data := dispatchCall(t, server, "/sessions/"+key+"/dispatch", "2", "", body)
+			if resp.StatusCode != c.status {
+				t.Errorf("%s, a send to %s: %d %s, want %d", c.name, address, resp.StatusCode, data, c.status)
+			}
+			if c.status == http.StatusOK && !strings.Contains(string(data), `"conversation_address":"`+filed.User+`"`) {
+				t.Errorf("a send to %s does not say the chat it went to: %s", address, data)
+			}
+		}
+	}
+	resp, data := dispatchCall(t, server, "/sessions/"+key+"/dispatch", "2", "",
+		strings.Replace(textTo("hola"), "120363000000000001@g.us", "+"+filed.User, 1))
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("a send to the number on ignore: %d %s", resp.StatusCode, data)
+	}
+}
+
+// A rule kept by a bridge that took any reference is read as it was, one that names
+// nothing among its chats: it judges by the others. Catches an upgrade that stops a
+// session's intake over a rule its consumer wrote long ago.
+func TestAKeptRuleThatNamesNoChatIsReadStill(t *testing.T) {
+	m, session, _ := filterServer(t)
+	key := session.key().String()
+	if _, err := m.store.DB.Exec(`insert into bridge_filters (session, revision, rule, updated_at) values ($1, 'r1',
+		'{"revision": "r1", "mode": "none", "watch": ["@ana", "`+bobJID.User+`"]}', 0)`, key); err != nil {
+		t.Fatal(err)
+	}
+	for chat, want := range map[types.JID]bool{bobJID: true, anaJID: false} {
+		verdict, err := m.judgeChat(session, chat, types.JID{}, lineTraffic)
+		if err != nil || verdict.admits() != want {
+			t.Errorf("%s: %s, %v; want admitted %v", chat, verdict, err, want)
+		}
 	}
 }
 

@@ -95,6 +95,23 @@ func (r *filterRule) compile() error {
 	return nil
 }
 
+// accept is compile for a rule at the door, which refuses besides one that names what
+// is no chat: nothing would ever match it, and its writer would wait for items that
+// never come. A rule kept from before is read all the same.
+func (r *filterRule) accept() error {
+	if err := r.compile(); err != nil {
+		return err
+	}
+	for list, refs := range map[string][]string{"watch": r.Watch, "ignore": r.Ignore} {
+		for _, ref := range refs {
+			if _, ok := pathChat(chatKey(ref)); !ok {
+				return fmt.Errorf("%w: %q in %s names no chat, as items and GET /chats write it: a number, <lid>@lid, <id>@g.us, <id>@newsletter or <id>@broadcast", errInvalidRule, ref, list)
+			}
+		}
+	}
+	return nil
+}
+
 // chatKey is the one spelling a chat reference is matched under, however it was
 // written: a number as bare digits (`+5491166660200` and
 // `5491166660200@s.whatsapp.net` are the same chat), any other chat as its JID
@@ -343,11 +360,11 @@ func (m *Manager) admitsPerson(session *Session, jid, alt types.JID) (bool, erro
 }
 
 // watchedFirst answers whether the session's rule admits a send into a chat, as
-// the dispatch wrote it or as WhatsApp files it: either admitted is enough
-// (API.md, Watch it first). Refused, it writes 409 outside_filter, and nothing is
-// sent: the consumer watches the chat, then sends.
+// WhatsApp files it or as the dispatch wrote it: either admitted is enough, unless
+// the chat it is filed as is on ignore (API.md, Watch it first). Refused, it writes
+// 409 outside_filter, and nothing is sent: the consumer watches the chat, then sends.
 func (s *Server) watchedFirst(w http.ResponseWriter, r *http.Request, session *Session, written, filed types.JID) bool {
-	for _, chat := range []types.JID{written, filed} {
+	for _, chat := range []types.JID{filed, written} {
 		verdict, err := s.manager.judgeChat(session, chat, types.JID{}, lineTraffic)
 		if err != nil {
 			ruleUnavailable(w, r, err)
@@ -355,6 +372,9 @@ func (s *Server) watchedFirst(w http.ResponseWriter, r *http.Request, session *S
 		}
 		if verdict.admits() {
 			return true
+		}
+		if verdict == refuseIgnored {
+			break
 		}
 	}
 	apiError(w, r, http.StatusConflict, "outside_filter",
@@ -628,7 +648,7 @@ func (s *Server) handleWriteFilter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rule := &req.filterRule
-	if err := rule.compile(); err != nil {
+	if err := rule.accept(); err != nil {
 		apiError(w, r, http.StatusUnprocessableEntity, "invalid", err.Error(), nil)
 		return
 	}

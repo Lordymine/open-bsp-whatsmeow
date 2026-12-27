@@ -31,7 +31,7 @@ func TestGroupJIDTakesGroupsOnly(t *testing.T) {
 // Members arrive as the consumer spells people: digits, or a JID it read off a
 // message. Anything else is refused before a query is sent.
 func TestMemberJIDs(t *testing.T) {
-	jids, err := memberJIDs([]string{"5491100000000", " 5492604586396 ", "", "1234@lid"})
+	jids, err := memberJIDs([]string{"5491100000000", " +5492604586396 ", "", "1234@lid"})
 	if err != nil {
 		t.Fatalf("memberJIDs: %v", err)
 	}
