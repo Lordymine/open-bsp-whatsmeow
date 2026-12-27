@@ -122,6 +122,7 @@ func openSQLite(ctx context.Context, databaseURL string, log waLog.Logger) (*Sto
 		appendParam("_pragma=busy_timeout(5000)")
 	}
 
+	ownStore(sqlitePath(databaseURL), log)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)

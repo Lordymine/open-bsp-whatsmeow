@@ -1400,8 +1400,10 @@ more, since it may be running still: it takes at most 6 to notice, and stops. On
 was frozen for longer than that (its machine paused, its container stopped) stops the
 moment it wakes, without asking.
 
-open-bsp-whatsmeow tolerates the overlap: the old process hears WhatsApp's
-`StreamReplaced`, and `replaced` is said only if it outlives a two-minute grace.
+open-bsp-whatsmeow holds a SQLite store the same way, and a second process listens
+only once it has the lock. On Postgres it takes none and tolerates the overlap: the old
+process hears WhatsApp's `StreamReplaced`, and `replaced` is said only if it outlives a
+two-minute grace.
 
 Sessions start with a few seconds of jitter each, so a restart does not burst
 the platform.

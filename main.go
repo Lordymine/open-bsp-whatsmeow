@@ -62,6 +62,10 @@ func main() {
 	DELIVERY_WINDOW = time.Duration(cfg.WindowHours) * time.Hour
 	WINDOW_MAX = time.Duration(cfg.WindowMaxHours) * time.Hour
 
+	release, err := holdStore(stopped, cfg.DatabaseURL, log.Sub("store"))
+	if err != nil {
+		return // stopped before the store was this process's
+	}
 	ctx := context.Background()
 
 	st, err := OpenStore(ctx, cfg.DatabaseURL, log.Sub("store"))
@@ -84,6 +88,7 @@ func main() {
 	stop() // a second signal ends the process at once
 	manager.Stop()
 	st.DB.Close()
+	release()
 	if err != nil {
 		os.Exit(1)
 	}
