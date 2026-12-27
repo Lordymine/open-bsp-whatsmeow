@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -93,6 +94,26 @@ func TestARequestForAContractNotServedIsRefused(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get(contractHeader) != contractServed {
 		t.Errorf("a bearer one letter longer: %d, contract %q", resp.StatusCode, resp.Header.Get(contractHeader))
+	}
+}
+
+// The account's phone number has a field of its own, once paired and on the session:
+// a consumer of both platforms reads it there, since on Telegram the address is none.
+func TestThePhoneNumberHasItsOwnField(t *testing.T) {
+	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
+	number := "5491155550100"
+	_, data := contractCall(t, server, http.MethodPost, "/sessions", "2", `{"owner": "acme", "delivery": "pull"}`)
+	if strings.Contains(string(data), `"phone"`) {
+		t.Errorf("a pairing nobody scanned names a phone: %s", data)
+	}
+	var pending PairingState
+	_ = json.Unmarshal(data, &pending)
+	pairNow(t, m, data, number)
+	for _, path := range []string{"/sessions/pending/" + pending.Pairing, "/sessions/" + number + "@acme"} {
+		var said struct{ Phone string }
+		if _, data := contractCall(t, server, http.MethodGet, path, "2", ""); json.Unmarshal(data, &said) != nil || said.Phone != number {
+			t.Errorf("%s answers %s, want the phone %s", path, data, number)
+		}
 	}
 }
 

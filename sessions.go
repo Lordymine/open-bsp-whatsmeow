@@ -888,8 +888,10 @@ type PairingState struct {
 	QRCode      string `json:"qr_code,omitempty"`
 	PairingCode string `json:"pairing_code,omitempty"`
 	// Set once paired: the organizations_addresses.address of the new session,
-	// its key, and whether it replaced a session its owner held for the number.
+	// the account's phone number, which on WhatsApp is the same, its key, and whether
+	// it replaced a session its owner held for the number.
 	Address  string `json:"address,omitempty"`
+	Phone    string `json:"phone,omitempty"`
 	Session  string `json:"session,omitempty"`
 	Replaced *bool  `json:"replaced,omitempty"`
 	// Set on error: why, as API.md's table says it, and WhatsApp's own words.
@@ -919,6 +921,7 @@ func (p *PendingSession) state() *PairingState {
 		QRCode:      p.qrCode,
 		PairingCode: p.pairingCode,
 		Address:     p.Session.Address,
+		Phone:       p.Session.Address,
 		Error:       p.errMessage,
 	}
 	if status == "error" {
@@ -1345,6 +1348,7 @@ type SessionStatus struct {
 	Session        string         `json:"session"`
 	Owner          string         `json:"owner"`
 	Address        string         `json:"address"`
+	Phone          string         `json:"phone"` // the address, on WhatsApp
 	AgentID        string         `json:"agent_id"`
 	Delivery       string         `json:"delivery"`
 	State          string         `json:"state"` // connected | connecting | disconnected | locked
@@ -1377,6 +1381,7 @@ func (s *Session) status() SessionStatus {
 		Session:      s.key().String(),
 		Owner:        s.OrganizationID,
 		Address:      s.Address,
+		Phone:        s.Address,
 		AgentID:      s.AgentID,
 		Delivery:     delivery,
 		State:        state,
