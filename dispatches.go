@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -124,7 +125,7 @@ func (k *dispatchKeys) claim(ctx context.Context, db *sql.DB, session, key strin
 		// not seen, or not within the keep: sent
 	case err != nil:
 		return claim{}, err
-	case keptHash != hash.body && keptHash != hash.linked:
+	case keptHash != hash.body && !slices.Contains(hash.before[:], keptHash):
 		return claim{reused: true}, nil
 	case state == keyAnswered:
 		return claim{replay: &kept}, nil
@@ -192,16 +193,24 @@ func (w *keepingWriter) Write(b []byte) (int, error) {
 
 // bodyHashes is what a dispatch asks for, as the bridge reads it: two bodies that
 // differ in their spelling alone ask for the same. So do two that differ in the
-// link their file is fetched from: a caller signs a new one for each try, and the
-// file is the content's. linked is the hash with the link, which v0.4.0 kept, and
-// its keys are still sent again; for a body with no link the two are one.
-type bodyHashes struct{ body, linked string }
+// link their file is fetched from, which a caller signs anew for each try, or in how
+// long the account stays online after, which is counted from it: neither is what is
+// sent. before is the same body as v0.4.0 hashed it, with both, and as v0.4.1 did,
+// without the link: their keys are still sent again.
+type bodyHashes struct {
+	body   string
+	before [2]string
+}
 
 func hashBody(req dispatchRequest) (hashes bodyHashes, err error) {
-	if hashes.linked, err = hashOf(req); err != nil {
+	if hashes.before[0], err = hashOf(req); err != nil {
 		return hashes, err
 	}
 	req.MediaURL = ""
+	if hashes.before[1], err = hashOf(req); err != nil {
+		return hashes, err
+	}
+	req.EngagedUntil = ""
 	hashes.body, err = hashOf(req)
 	return hashes, err
 }

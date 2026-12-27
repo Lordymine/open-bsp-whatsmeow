@@ -49,6 +49,47 @@ func TestAFileSentAgainWithANewLinkIsTheSameSend(t *testing.T) {
 	}
 }
 
+// engaged is a dispatch after which the account stays online until then.
+func engaged(body, until string) string {
+	return strings.TrimSuffix(body, "}") + `, "engaged_until": "` + until + `"}`
+}
+
+// How long the account stays online after a send is counted from each try of it: one
+// that says another moment is the same send, and is answered as the first was. A key
+// v0.4.1 kept, whose hash had the moment in it, is answered still; the hash here is
+// v0.4.1's own, of this body. Catches a send that went out refused, made again, as
+// another body's key.
+func TestASendEngagedForLongerIsTheSameSend(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		ids []types.MessageID
+	)
+	wire := &fakeWire{}
+	wire.send = sentBy(&ids, &mu)
+	m, session, server, _ := readServer(t, wire)
+	path := "/sessions/" + session.key().String() + "/dispatch"
+
+	if resp, data := dispatchCall(t, server, path, "2", "k-1", engaged(textTo("hola"), "2026-01-01T00:00:00Z")); resp.StatusCode != http.StatusOK {
+		t.Fatalf("the first try: %d %s", resp.StatusCode, data)
+	}
+	resp, data := dispatchCall(t, server, path, "2", "k-1", engaged(textTo("hola"), "2026-01-01T00:01:00Z"))
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Idempotent-Replayed") != "true" || len(ids) != 1 {
+		t.Errorf("engaged for longer: %d %s, sent %d time(s)", resp.StatusCode, data, len(ids))
+	}
+
+	if _, err := m.store.DB.Exec(`
+		insert into bridge_dispatches (session, idem_key, body_hash, state, status, content_type, answer, at)
+		values ($1, 'k-0', '39f89bb9ad1d11aed00a081417ffe036e6eb96c2cdd67cdbabc20ab61d9afac4', $2, 200, 'application/json', '{"status":"sent"}', $3)`,
+		session.key().String(), keyAnswered, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	resp, data = dispatchCall(t, server, path, "2", "k-0",
+		engaged(fileTo("files/a", "https://storage.example/a?sig=2"), "2026-01-01T00:00:00Z"))
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Idempotent-Replayed") != "true" {
+		t.Errorf("the send v0.4.1 answered, made again: %d %s", resp.StatusCode, data)
+	}
+}
+
 // v0.4.0 kept the hash of the whole body, its link with it. A key it answered is
 // answered still, a text's and a file's, and nothing is sent twice for the upgrade;
 // and a text's hash is what it was, so v0.4.0 put back knows the keys kept since. The
