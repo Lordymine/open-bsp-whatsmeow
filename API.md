@@ -319,7 +319,7 @@ logged.
 | `email_setup_required` | Telegram | Telegram asks this account to set a login email first; the bridge does not do that |
 | `payment_required` | Telegram | Telegram would only send the code by paid SMS |
 | `code_type_unsupported` | Telegram | A delivery a server cannot receive (Firebase SMS) |
-| `flood` | Telegram | `retry_after` says when a code can be asked again. Until then every pairing of the number answers the same, and the platform is not asked |
+| `flood` | Telegram | `retry_after` says when a code can be asked again. Until then every pairing of the number, or by QR when it was one by QR, answers the same, and the platform is not asked |
 | `banned` | both | |
 | `rejected` | both | Anything else the platform refused, its words in `error`; also a pairing the bridge could not finish, or could not save, its store or its sealer out of reach, which it unlinks: a session the account had goes on |
 
@@ -401,7 +401,9 @@ Its owner settles it:
 - `POST /sessions/{session}/start` tries it again on the keys it had, from where it
   was, its rule with it. It connects, or the platform ends it again.
 - `DELETE /sessions/{session}` forgets it, keys and all, and logs it out in case the
-  platform knows it after all.
+  platform knows it after all. An import whose keys were
+  [another account's](#moving-a-session-import-start-release) is not logged out: that
+  login is not the session's.
 - Pairing the account again starts over, as for one the bridge never held.
 
 open-bsp-gotd keeps them. open-bsp-whatsmeow cannot: its library drops a device's
@@ -474,8 +476,8 @@ id, or drops it: once acknowledged, it does not come again.
   and a consumer goes on from the cursors of what it is answered.
 - Items come oldest first, at most `limit` (default 20, at most 100) and under 16 MB
   together: what would pass that waits for the next read, and an item larger than that
-  by itself comes alone. An item's `cursor` acknowledges through it; the answer's `cursor` is the last item's, or
-  `after` when none came, and is the next `after`.
+  by itself comes alone. An item's `cursor` acknowledges through it; the answer's
+  `cursor` is the last item's, or `after` when none came, and is the next `after`.
 - With nothing owed the read waits up to `wait` seconds (default and most 30; `0`
   answers at once), and answers as soon as an item lands.
 - `session` is the session's name, and `filter_revision` its rule's revision as
@@ -801,7 +803,7 @@ throw away.
 |---|---|
 | `revision` | Required, the writer's own string, at most 128 bytes. The bridge stores it and echoes it verbatim. |
 | `mode` | Required: `none` (only what is watched) or `all` (everything not refused). |
-| `watch`, `ignore` | Chat references, spelled as items and `GET /chats` spell them, or `self`, the account's own chat, on both platforms. A rule is matched by address and asks the platform nothing, so what could never match is `422 invalid`, here and at pairing: what is no reference at all and, where a chat has no other name than its id (Telegram), an `@handle` or a number written `+<E.164>`. |
+| `watch`, `ignore` | Chat references, spelled as items and `GET /chats` spell them, or `self`, the account's own chat, on both platforms. A rule is matched by address and asks the platform nothing, so what could never match is `422 invalid`, here and at pairing: what is no reference at all and, where a chat has no other name than its id (Telegram), an `@handle` or a number written `+<E.164>`. Digits alone are an id there: a phone number written so is taken, and matches nobody. |
 | `watch_only` | Under mode `all`, what passes only when watched: `broadcast`, a channel (on WhatsApp, one the account runs: the only ones that arrive); `min_members`, a group of at least that many members (`0` or absent: no limit). |
 | `if_revision` | Optional: write only if the stored revision is this one, else `409 revision_conflict`. |
 
@@ -1395,12 +1397,13 @@ A Telegram session used by two processes at once is revoked for good
 before it opens any session, and holds it for its life: a Postgres advisory
 lock, or a lock file beside SQLite. A second process waits, answering
 `503 standby` to everything until it holds the lock. A deploy therefore stops
-the old process before the new one serves; the consumer sees `disconnected`,
-a few seconds of `503`, then `connected`. On Postgres a process that ended without
-letting the store go (it was killed, or its connection dropped) is given 10 seconds
-more, since it may be running still: it takes at most 6 to notice, and stops. One that
-was frozen for longer than that (its machine paused, its container stopped) stops the
-moment it wakes, without asking.
+the old process before the new one serves; the consumer's calls fail for a few
+seconds, then it hears the `disconnected` the old one wrote as it stopped, and
+`connected`. On Postgres a process that ended without letting the store go (it was
+killed, or its connection dropped) is given 10 seconds more, since it may be running
+still: it takes at most 6 to notice, and stops. One that was frozen for longer than
+that (its machine paused, its container stopped) stops the moment it wakes, without
+asking.
 
 open-bsp-whatsmeow holds a SQLite store the same way, and a second process listens
 only once it has the lock. On Postgres it takes none and tolerates the overlap: the old
@@ -1443,7 +1446,12 @@ moves between holders without pairing again.
   session starts from the moment it is started, and what was said between the two
   is not delivered.
 - `address` is the account's, as its pairing would answer it; `window_hours`,
-  `filter` and `agent_id` are a pairing's.
+  `filter` and `agent_id` are a pairing's. Whose the keys are, the platform says
+  when the session first connects, since its last holder may be on them until then.
+  Another account's end the session there, with nothing of that account read:
+  `logged_out`, `cause: "unlinked"`. Delete it and import it under its own address.
+  Until the platform has said that the keys are the account's, the bridge logs nothing
+  out with them, whether the session is deleted or the account is paired over it.
 - An imported session starts `stopped`, and stays so across the bridge's own
   restarts. The consumer stops its own copy first, then calls `POST
   /sessions/{session}/start`, which answers the session; `connected` follows, and
@@ -1470,8 +1478,8 @@ delivered, and `timestamp`, when it was said.
 | Word | `extra` | WhatsApp | Telegram |
 |---|---|---|---|
 | `connected` | `device` on a pairing, none on a reconnect | yes (`device_jid` too, contract 1) | yes |
-| `disconnected` | `cause` when it is not a dropped link: `keys_unavailable` | The socket dropped, and whatsmeow redials; or the bridge stopped | The connection dropped, and gotd redials; or the bridge stopped |
-| `logged_out` | `cause`; `reason`, the platform's own code, if it said one | `unlinked` (from the phone, or its device is gone from the store), `replaced` (to contract 1's receiver alone: the owner paired the account again, delivered elsewhere) | `revoked` (`AUTH_KEY_UNREGISTERED`, `SESSION_REVOKED`), `expired` (`SESSION_EXPIRED`), `duplicated` (`AUTH_KEY_DUPLICATED`), `deleted` (`USER_DEACTIVATED`), `unlinked` (its keys are gone from the store) |
+| `disconnected` | `cause` when it is not a dropped link: `keys_unavailable` | The socket dropped, and whatsmeow redials; or the bridge stopped, heard once it is back | The connection dropped, and gotd redials; or the bridge stopped, heard once it is back |
+| `logged_out` | `cause`; `reason`, the platform's own code, if it said one | `unlinked` (from the phone, or its device is gone from the store), `replaced` (to contract 1's receiver alone: the owner paired the account again, delivered elsewhere) | `revoked` (`AUTH_KEY_UNREGISTERED`, `SESSION_REVOKED`), `expired` (`SESSION_EXPIRED`), `duplicated` (`AUTH_KEY_DUPLICATED`), `deleted` (`USER_DEACTIVATED`), `unlinked` (its keys are gone from the store, or are another account's than its import said) |
 | `temporary_ban` | `code`, `expire` (seconds) | yes | none |
 | `banned` | | none | `USER_DEACTIVATED_BAN` |
 | `restricted` | | none | `FROZEN_METHOD_INVALID`: reads work, sends do not |

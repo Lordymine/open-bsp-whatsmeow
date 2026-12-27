@@ -47,7 +47,9 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   profile's picture) and the ones a consumer reads (`GET /media`) have their
   own, and in either the files up to 4 MB and the larger ones do: a file waits
   for its own kind alone, in the order they came. Under a memory limit, give the
-  bridge 1 GB: with all of it taken the process peaks under 900 MB.
+  bridge 1 GB: with all of it taken the process peaks under 900 MB. A post of a
+  stream is held besides until it is answered, some 5 MB for one of 2 MB: a
+  receiver that hangs holds one for each of its sessions, 15 minutes at a time.
 - **A file has a limit** — 50 MB in a stream, 100 MB for contract 1's push. One
   its sender declares over it is not downloaded, and none is read past it
   whatever it declared: its message arrives as a `media_placeholder` with the
@@ -55,23 +57,23 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 - **A file that stops moving is let go** — a server of WhatsApp's that sends
   nothing for 20 seconds is left for the next one, and a download that stalls
   is tried five times over some seven minutes, then its message arrives as a
-  `media_placeholder`, as does one still coming after 15 minutes. The session's
-  own events wait meanwhile, no other's. A consumer that reads nothing of a file
-  for 10 seconds is let go, and so is contract 1's receiver when it takes nothing
-  for 30. A receiver that is slow and takes the file has up to 5 minutes for it. One
-  receiver has half the room at most, so beside a slow one the others' files up
-  to 50 MB go on, until one over 50 MB is next: it may not fit before the slow
-  receiver is through, and every session's files over 4 MB wait behind it, as
-  they do behind two slow receivers with 100 MB each. Messages and smaller files
-  go on.
+  `media_placeholder`, as does one still coming after 15 minutes. What the
+  session hears meanwhile waits behind it, in its order; no other session's does.
+  A consumer that reads nothing of a file for 10 seconds is let go, and so is
+  contract 1's receiver when it takes nothing for 30. A receiver that is slow
+  and takes the file has up to 5 minutes for it. One receiver has half the room
+  at most, so beside a slow one the others' files up to 50 MB go on, until one
+  over 50 MB is next: it may not fit before the slow receiver is through, and
+  every session's files over 4 MB wait behind it, as they do behind two slow
+  receivers with 100 MB each. Messages and smaller files go on.
 - **A stop lets what is under way end** — on SIGTERM the bridge takes no more
   calls, lets those it has finish for 10 seconds, saves the session whose code was
-  just scanned, closes each session's link and says `disconnected` in its stream,
-  and ends its posts and its logouts within 10 seconds more.
-  Give it 30 before killing it (Docker gives 10 unless told otherwise). One that is
-  killed loses nothing it had written; a send under way is left unsure, and a code
-  scanned at that very moment pairs nothing: the next start logs its device out, as
-  it does any whose logout did not end.
+  just scanned, closes each session's link and writes `disconnected` in its stream,
+  which its consumer hears once the bridge is back, and ends its posts and its
+  logouts within 10 seconds more. Give it 30 before killing it (Docker gives 10
+  unless told otherwise). One that is killed loses nothing it had written; a send
+  under way is left unsure, and a code scanned at that very moment pairs nothing:
+  the next start logs its device out, as it does any whose logout did not end.
 - **No Supabase credentials** — the bridge only holds the shared
   `BRIDGE_TOKEN` and talks to the three edge functions over HTTP.
 - **One replica by design** — a WhatsApp session is a single WebSocket. A second
@@ -173,7 +175,9 @@ API.md lists ([Since 2.0](API.md#since-20)).
   with `delivery: "push"` is delivered as before until it is paired again.
 - **A rule that names what no chat can match is `422 invalid`**, where it was taken:
   what is neither a number, a JID nor `self`.
-- The stream says `disconnected` when the bridge stops.
+- **A stop writes `disconnected` in the stream**, which is read or posted once the
+  bridge is back, before its `connected`. While the bridge is down its calls fail, and
+  that is what says so.
 
 **For a consumer of contract 1,** such as OpenBSP, its routes, its errors and the
 way it is posted to are v0.4.1's.
@@ -201,12 +205,26 @@ way it is posted to are v0.4.1's.
   device. It could turn out `paired` a moment later.
 - New fields, which a consumer that does not know them passes over: `by` on a
   status, `conversation_name` on an edit, `voice`, `round` and `animation` on a file,
-  `phone` on a session and a pairing, `left_out` on a send's answer.
+  `size` on a `media_placeholder`'s file, as its sender declared it, `phone` on a
+  session and a pairing, `left_out` on a send's answer.
+- **A button that only WhatsApp's app can follow is one of `links`**, with an `action`
+  and neither a `url` nor a `phone`. Such a button was left out.
+- A send to a number written with a `+` is answered with `conversation_address`, the
+  chat it went to, as one written another way than WhatsApp files it was.
 - A `media_url` that is not `http` or `https` is a `422`, where it was a `503` tried
   again for ever; a request's body over 4 MB is a `413`; and a person may be written
   `+<E.164>`.
 
-And a stop takes up to 20 seconds when something is under way (above).
+**Before the upgrade, ask again for the sends whose answer never came** and whose
+content carries `quote`, `interactive`, `voice`, `round` or `animation`. v0.4.1 did not
+read those, so the body it kept beside the key is another one to v0.5.0, which answers
+`422 key_reused` under it for 24 hours after it was sent. Any other send is known to
+both.
+
+**A stop takes up to 20 seconds** when something is under way (above). On SQLite a
+second process waits until the first has stopped, and the first start writes
+`<file>.lock` beside the store and takes the other users' rights off its files. One
+run by another user than the store's own may not: it says so in the log, and starts.
 
 ## Going back from v0.5.0 to v0.4.1
 
@@ -216,9 +234,12 @@ number is paired again, and v0.5.0 takes the store up again later. Meanwhile:
 - **A session whose stream v0.5.0 posts is not posted to.** v0.4.1 takes it for one
   that pulls, and keeps what happens in its stream for as long as its window. It may be
   pulled, or v0.5.0 posts it once it is back.
-- **A send that carried `engaged_until`** through v0.5.0, sent again under its key,
+- **A send that carried `engaged_until`** through v0.5.0, or whose content carried
+  `quote`, `interactive`, `voice`, `round` or `animation`, sent again under its key,
   answers `422 key_reused` for 24 hours after it was sent, so ask again for those whose
   answer never came before going back.
+- **A device whose logout did not end** stays linked until v0.5.0 is back, which ends
+  it.
 - **`self` in a rule names no chat**: write the account's number beside it.
 - **When v0.5.0 was stopped in the middle of WhatsApp's queue**, the messages it held
   come, and the edits and receipts beside them do not. So go back once the sessions are
