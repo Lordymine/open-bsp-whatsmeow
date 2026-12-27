@@ -55,10 +55,8 @@ type Session struct {
 	// Set while the session is pairing; used to surface QR rotation and
 	// completion to the polling endpoint.
 	Pending *PendingSession
-	// Held while its pairing completes, which PairSuccess and the connection
-	// after it both ask for, and what the device hears by then waits for
-	// (handleEvent).
-	pairing sync.Mutex
+	// What its device hears, one event at a time (handleEvent).
+	events line
 
 	// Groups whose metadata (subject → conversation name) was already sent
 	// this process lifetime; re-sending after a restart is harmless.
@@ -1207,8 +1205,6 @@ func (m *Manager) failPending(session *Session, reason, message string) {
 // with the one it replaced. One the store will not take fails, and leaves the
 // session its owner had as it was.
 func (m *Manager) completePairing(session *Session, ownJID types.JID) {
-	session.pairing.Lock()
-	defer session.pairing.Unlock()
 	defer m.linkEnded(session)
 	if session.Address != "" || session.retired.Load() {
 		return // the other of the two events completed it, or failed it
@@ -1297,12 +1293,6 @@ func (m *Manager) turn(key sessionKey) (done func()) {
 	held := lock.(*sync.Mutex)
 	held.Lock()
 	return held.Unlock
-}
-
-// settled waits for the session's pairing, when one is completing.
-func (s *Session) settled() {
-	s.pairing.Lock()
-	defer s.pairing.Unlock()
 }
 
 // savePairing is Store.SavePairing, tried again briefly (ACKED_RETRY) when the

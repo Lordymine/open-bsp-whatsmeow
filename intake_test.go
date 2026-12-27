@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
@@ -88,6 +89,59 @@ func streamIDs(t *testing.T, s *Stream, session string) []string {
 		}
 	}
 	return ids
+}
+
+// What a session hears while a message's file is on its way comes after that message, in
+// the order it was heard, though whatsmeow asks for each on its own: it waits for a
+// handler five minutes, and a connection made again does not wait at all. Another
+// session waits for nothing. Catches an edit that reaches the consumer before its
+// message, and is let go as one of a message nobody knows.
+func TestWhatFollowsAMessageWaitsForIt(t *testing.T) {
+	m, session, _ := intakeHarness(t)
+	downloading, come := make(chan struct{}), make(chan struct{})
+	m.wire = func(*Session) waWire {
+		return &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) {
+			close(downloading)
+			<-come
+			return []byte("%PDF"), nil
+		}}
+	}
+	message := doing(func() { m.handleEvent(session, documentFrom("D1", 4)) })
+	<-downloading
+	key := &waCommon.MessageKey{RemoteJID: proto.String(anaJID.String()), FromMe: proto.Bool(false), ID: proto.String("D1")}
+	var heard []<-chan struct{}
+	for _, evt := range []any{
+		textFrom("M2", "hola"),
+		messageFrom(anaJID, "R3", &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{Type: waE2E.ProtocolMessage_REVOKE.Enum(), Key: key}}),
+		&events.Disconnected{},
+		textFrom("M4", "chau"),
+	} {
+		heard = append(heard, doing(func() { m.handleEvent(session, evt) }))
+		time.Sleep(20 * time.Millisecond) // heard in this order
+	}
+	other := heldSession(t, m, "acme", "5491100000008", 1)
+	if m.handleEvent(other, textFrom("O1", "hola")); len(streamIDs(t, m.stream, other.key().String())) != 1 {
+		t.Error("another session waits for the file")
+	}
+	if items := readStream(t, m.stream, session.key().String(), "", 0); len(items) != 0 {
+		t.Errorf("before the message came %s", items[0].Body)
+	}
+
+	close(come)
+	<-message
+	for _, done := range heard {
+		<-done
+	}
+	items := readStream(t, m.stream, session.key().String(), "", 0)
+	want := []string{`"type":"file"`, `.M2"`, `"revokes"`, `"disconnected"`, `.M4"`}
+	if len(items) != len(want) {
+		t.Fatalf("the consumer hears %d items, want %d", len(items), len(want))
+	}
+	for i, item := range items {
+		if !strings.Contains(string(item.Body), want[i]) {
+			t.Errorf("item %d is %s, want %s", i, item.Body, want[i])
+		}
+	}
 }
 
 // A message whose write fails is reported unhandled, so WhatsApp is never told it

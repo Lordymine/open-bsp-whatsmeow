@@ -147,7 +147,7 @@ var (
 	// DOWNLOAD_RETRY is the wait before each try again of a download that stalled,
 	// its room given back meanwhile: as many tries as one that fails gets, the last
 	// ones far enough apart to outlive a server that is out for a few minutes. The
-	// session's own events wait behind the file.
+	// session's own events wait behind the file (handleEvent).
 	DOWNLOAD_RETRY = []time.Duration{time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute}
 
 	// UPLOAD_STALL is how long the other end may take nothing of a file it is sent,

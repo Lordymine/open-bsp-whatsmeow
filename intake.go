@@ -111,16 +111,39 @@ func (m *Manager) loadIntakeTries(ctx context.Context) error {
 	return rows.Err()
 }
 
+// line lets one through at a time, in the order they came to it.
+type line struct {
+	mu   sync.Mutex
+	last chan struct{} // closed once the last that came is through
+}
+
+// wait returns once everybody that came before is through, and answers what says that
+// its caller is.
+func (l *line) wait() (through func()) {
+	mine := make(chan struct{})
+	l.mu.Lock()
+	before := l.last
+	l.last = mine
+	l.mu.Unlock()
+	if before != nil {
+		<-before
+	}
+	return func() { close(mine) }
+}
+
 // handleEvent is whatsmeow's handler. It answers whether the event is handled,
 // which for a message is whether WhatsApp hears that it was received: only once
 // what the message says is written, or once it is let go with a gap. An event
 // left unhandled is owed again by WhatsApp on the session's next connection,
 // which comes once the store takes writes again (owesRedelivery).
 //
-// What a device hears while its pairing is being saved waits: until then it is no
-// one's, and it would be dropped as heard by a session still pairing.
+// A session's events are handled one at a time, in the order they come. whatsmeow
+// alone would not have it so: it goes on to the next one when a handler takes over
+// five minutes, and a connection made again starts on its own while the last one's
+// handler runs. So an edit would come before the message whose file is still on its
+// way, and what a device hears while its pairing is being saved would be no one's.
 func (m *Manager) handleEvent(session *Session, evt any) bool {
-	session.settled()
+	defer session.events.wait()()
 	handled := m.handled(session, evt)
 	if !handled {
 		m.owesRedelivery(session)
