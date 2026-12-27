@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -170,6 +171,32 @@ func TestAPushPostsWhatAPullAnswers(t *testing.T) {
 	if resp, data := contractCall(t, server, http.MethodPost, "/sessions/"+key+"/pull", "2", `{}`); resp.StatusCode != http.StatusConflict {
 		t.Errorf("a pull beside the posts: %d %s, want 409", resp.StatusCode, data)
 	}
+}
+
+// A post is under 16 MB, whatever its items add up to, and an item that is larger goes
+// alone: nothing is left behind and the order holds. Catches a post a consumer refuses
+// for its size, and is posted again until the window drops all of it.
+func TestAPostIsUnder16MB(t *testing.T) {
+	if whole := STREAM_BYTES + 1<<16; whole > 16_000_000 { // 100 cursors, and the answer around the items
+		t.Errorf("a post may be %d bytes", whole)
+	}
+	most := STREAM_BYTES
+	t.Cleanup(func() { STREAM_BYTES = most })
+	STREAM_BYTES = 15_000
+
+	m, session := pushHarness(t)
+	key := session.key().String()
+	for id, thousands := range []int{6, 6, 6, 1, 17, 1, 1} {
+		batch := batchOf(fmt.Sprint(id))
+		batch.Messages[0].Content = MessageContent{Version: "1", Type: "text", Text: strings.Repeat("a", thousands*1000)}
+		if err := m.outbox.Deliver(session, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	consumer := newPostedTo(t, nil)
+	m.pushTo(key, consumer.server.URL)
+	consumer.waits(t, []string{"0", "1"}, []string{"2", "3"}, []string{"4"}, []string{"5", "6"})
+	owesNothing(t, m, key)
 }
 
 // Nothing refuses an item: whatever is no 2xx means later, and the same items are

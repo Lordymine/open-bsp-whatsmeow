@@ -472,8 +472,9 @@ id, or drops it: once acknowledged, it does not come again.
   answered (the session was moved here, or the bridge's store was put back to an
   earlier day) acknowledges nothing either: the read starts at the oldest item owed,
   and a consumer goes on from the cursors of what it is answered.
-- Items come oldest first, at most `limit` (default 20, at most 100). An item's
-  `cursor` acknowledges through it; the answer's `cursor` is the last item's, or
+- Items come oldest first, at most `limit` (default 20, at most 100) and under 16 MB
+  together: what would pass that waits for the next read, and an item larger than that
+  by itself comes alone. An item's `cursor` acknowledges through it; the answer's `cursor` is the last item's, or
   `after` when none came, and is the next `after`.
 - With nothing owed the read waits up to `wait` seconds (default and most 30; `0`
   answers at once), and answers as soon as an item lands.
@@ -530,7 +531,7 @@ Content-Type: application/json
   fetches it does not fetch it again, so the next post goes faster.
 - **A post can be large.** A batch of history holds up to 200 messages, and one after
   an outage all that WhatsApp kept meanwhile, so a consumer, and any proxy before it,
-  takes bodies of 16 MB.
+  takes bodies of 16 MB. A post is larger only when one item is, by itself.
 
 ### Items
 
