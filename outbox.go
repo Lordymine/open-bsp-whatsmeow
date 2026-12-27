@@ -12,8 +12,8 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
-// Outbox is how a batch reaches whatsapp-web-webhook. WhatsApp is told a message
-// arrived once the handler is done with it (intake.go), and never sends it again
+// Outbox is contract 1's push, how a batch reaches whatsapp-web-webhook (contract
+// 2's is the stream, posted: push.go). WhatsApp is told a message arrived once the handler is done with it (intake.go), and never sends it again
 // after: so the batch is written to bridge_outbox first, the handler returns, and
 // the post is the outbox's. A lane per session posts its rows oldest first and deletes
 // each one the receiver took or refused for good; anything that may clear on its
@@ -126,9 +126,9 @@ func (o *Outbox) Start(ctx context.Context) error {
 }
 
 // Deliver queues batch for session's receiver and returns once it is durable, the
-// batch stamped with the session it is of. A pull session's batch goes to its
-// stream: its consumer reads it there, and nobody is posted to. A push session's
-// is kept under the session's key, and its lane is the session's; a store that
+// batch stamped with the session it is of. Contract 2's goes to the session's
+// stream, which is pulled or posted from there. Contract 1's is kept in the outbox
+// under the session's key, and its lane is the session's; a store that
 // refuses the write gets the batch posted right here instead, on the event loop
 // with no retry. An error is the batch neither kept nor sent: the message it came
 // from is left for WhatsApp to send again (intake.go).

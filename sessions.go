@@ -43,12 +43,14 @@ type Session struct {
 	// empty is the bridge-wide OPENBSP_URL. Kept verbatim for the mapping —
 	// `receiver` is the client it resolves to.
 	WebhookURL string
-	// How its traffic travels, push or pull (SessionMapping.Delivery); kept
-	// verbatim for the mapping, as WebhookURL is.
+	// How its traffic travels, and where its stream is posted
+	// (SessionMapping.Delivery, PushTo); kept verbatim for the mapping, as
+	// WebhookURL is.
 	Delivery string
-	// Where this session's traffic goes: every post about it — batches,
-	// media, lifecycle — rides this receiver and no other. The stream, for a
-	// session that pulls.
+	PushTo   string
+	// Where this session's traffic goes: every batch, medium and word about it
+	// rides this receiver and no other. The stream, for a session that pulls and
+	// for one whose stream is posted.
 	receiver Receiver
 	// Set while the session is pairing; used to surface QR rotation and
 	// completion to the polling endpoint.
@@ -373,6 +375,7 @@ type Manager struct {
 	openbsp *OpenBSP
 	outbox  *Outbox
 	stream  *Stream
+	pushes  pushes
 	log     waLog.Logger
 
 	mu       sync.RWMutex
@@ -475,18 +478,21 @@ func randomID() string {
 	return hex.EncodeToString(buf)
 }
 
-// Start resumes the outbox, then connects every device already present in the
-// session store, each after its own few seconds of jitter (dialResumed) — what an
-// earlier process still owes goes out before anything new,
-// the offline queue it held mid-drain included. The streams need no resuming: their
-// consumers read them, and a restart only drops what is past its window. The history
-// syncs it kept are imported once each session connects, and the history requests
-// it left running end with no_answer.
+// Start resumes the outbox and the streams the bridge posts, then connects every
+// device already present in the session store, each after its own few seconds of
+// jitter (dialResumed) — what an earlier process still owes goes out before anything
+// new, the offline queue it held mid-drain included. A stream that is pulled needs no
+// resuming: a restart only drops what is past its window. The history syncs it kept
+// are imported once each session connects, and the history requests it left running
+// end with no_answer.
 func (m *Manager) Start(ctx context.Context) error {
 	if err := m.outbox.Start(ctx); err != nil {
 		return fmt.Errorf("resume outbox: %w", err)
 	}
 	m.stream.Start()
+	if err := m.startPushes(ctx); err != nil {
+		return fmt.Errorf("resume the streams posted: %w", err)
+	}
 	if err := m.loadIntakeTries(ctx); err != nil {
 		return fmt.Errorf("load intake tries: %w", err)
 	}
@@ -731,6 +737,7 @@ func (m *Manager) register(device *store.Device, mapping *SessionMapping) *Sessi
 		AgentID:        mapping.AgentID,
 		WebhookURL:     mapping.WebhookURL,
 		Delivery:       mapping.Delivery,
+		PushTo:         mapping.PushTo,
 		receiver:       m.receiverFor(mapping.Delivery, mapping.WebhookURL),
 	}
 	session.windowHours.Store(int32(mapping.WindowHours))
@@ -744,8 +751,8 @@ func (m *Manager) register(device *store.Device, mapping *SessionMapping) *Sessi
 	return session
 }
 
-// receiverFor is where a session's traffic goes: the stream when its consumer
-// pulls, else the base its pairing named, or OPENBSP_URL.
+// receiverFor is where a session's traffic goes: the stream, or under contract 1's
+// push the base its pairing named, or OPENBSP_URL.
 func (m *Manager) receiverFor(delivery, webhookURL string) Receiver {
 	if delivery == deliveryPull {
 		return m.stream
@@ -930,29 +937,28 @@ func (p *PendingSession) state() *PairingState {
 // polling) or, when phoneNumber is given, a phone pairing code. Pairing
 // completes asynchronously: on PairSuccess the event handler saves the
 // mapping, notifies whatsapp-web-management, and flips the pending status.
-// webhookURL is where the paired session will deliver; empty means the
-// bridge-wide OPENBSP_URL, and the caller has checked that one of the two exists
-// unless delivery is pull, which keeps the traffic for its consumer to read.
-// history is what the pairing asks the phone for, which it hears only now.
-// windowHours is the window the session asks, 0 none: the bridge's, or the one
-// of the session the pairing replaces. rule is the filter it names, nil for none
-// (Store.SavePairing).
+// ask is the mapping the pairing asks for, its device and number still to come: the
+// caller has checked that a session that is not kept in the stream has somewhere to
+// be posted, its WebhookURL or OPENBSP_URL. Its WindowHours is 0 for none: the
+// bridge's window, or the one of the session the pairing replaces. history is what
+// the pairing asks the phone for, which it hears only now. rule is the filter it
+// names, nil for none (Store.SavePairing).
 func (m *Manager) CreateSession(
-	ctx context.Context, owner, phoneNumber, agentID, webhookURL, delivery string,
-	history HistoryAsk, windowHours int, rule *filterRule,
+	ctx context.Context, ask SessionMapping, phoneNumber string, history HistoryAsk, rule *filterRule,
 ) (*PairingState, error) {
-	device := m.store.NewDevice(owner)
+	device := m.store.NewDevice(ask.OrganizationID)
 	session := &Session{
 		Client:         newClient(device, m.log.Sub("client/pairing")),
-		OrganizationID: owner,
-		AgentID:        agentID,
-		WebhookURL:     webhookURL,
-		Delivery:       delivery,
-		receiver:       m.receiverFor(delivery, webhookURL),
+		OrganizationID: ask.OrganizationID,
+		AgentID:        ask.AgentID,
+		WebhookURL:     ask.WebhookURL,
+		Delivery:       ask.Delivery,
+		PushTo:         ask.PushTo,
+		receiver:       m.receiverFor(ask.Delivery, ask.WebhookURL),
 		history:        history,
 		firstRule:      rule,
 	}
-	session.windowHours.Store(int32(windowHours))
+	session.windowHours.Store(int32(ask.WindowHours))
 	session.Client.GetClientPayload = pairingPayload(device, history)
 
 	pending := &PendingSession{
@@ -1131,6 +1137,7 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 		AgentID:        session.AgentID,
 		WebhookURL:     session.WebhookURL,
 		Delivery:       session.Delivery,
+		PushTo:         session.PushTo,
 		WindowHours:    int(session.windowHours.Load()),
 	}, replaced, session.firstRule); err != nil {
 		m.log.Errorf("Save the pairing of %s for %s failed, unlinking it: %v", ownJID, key, err)
@@ -1154,6 +1161,9 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	}
 	m.sessions[key] = session
 	m.mu.Unlock()
+	if session.receiver == Receiver(m.stream) {
+		m.pushTo(key.String(), session.PushTo) // what the old one left in the stream too
+	}
 
 	if session.Pending != nil {
 		session.Pending.mu.Lock()
@@ -1360,7 +1370,7 @@ func (s *Session) status() SessionStatus {
 		state = "connecting"
 	}
 	delivery := deliveryPush
-	if s.Delivery == deliveryPull {
+	if s.Delivery == deliveryPull && s.PushTo == "" {
 		delivery = deliveryPull
 	}
 	return SessionStatus{

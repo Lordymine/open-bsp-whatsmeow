@@ -16,9 +16,10 @@ import (
 )
 
 // Receiver is where a session's traffic goes: the batches, the media they name
-// and the lifecycle words. A push session's is the consumer it posts to (OpenBSP,
-// aimed at the base its pairing named); a pull session's is the Stream, which
-// keeps everything for a consumer that accepts no connections and reads instead.
+// and the lifecycle words. Under contract 2 it is the Stream, which keeps
+// everything for the consumer to read or for the bridge to post to it (push.go).
+// Under contract 1's push it is the consumer itself (OpenBSP, aimed at the base its
+// pairing named).
 type Receiver interface {
 	UploadMedia(session *Session, name, mimeType string, data []byte) (string, error)
 	UploadPicture(session *Session, name, mimeType string, data []byte) (string, error)
@@ -27,24 +28,25 @@ type Receiver interface {
 	Base() string
 }
 
-// The two ways a session's traffic travels, chosen at pairing and kept with its
-// mapping (SessionMapping.Delivery).
+// The two ways a session's traffic travels, chosen at pairing: as a consumer names
+// them, and as its mapping keeps them (SessionMapping.Delivery), where pull is
+// everything the stream keeps and push is contract 1's.
 const (
 	deliveryPush = "push"
 	deliveryPull = "pull"
 )
 
-// Stream is how a pull session reaches a consumer that accepts no connections:
-// a pod in a cluster, an agent in a sandbox. Everything a push session would post
-// is kept here instead, in the order it happened — the webhook batches, the media
-// they name, the lifecycle words — and the consumer reads it (POST
-// /sessions/{session}/pull), saying with each read how far it got. What it got
-// to is deleted then and only then, so delivery is at least once, and a restart
-// of either side resumes where the consumer said it was. Lifecycle words share
-// the batches' order, so `logged_out` comes after the last batch before it.
+// Stream is what the bridge owes each session's consumer, in the order it happened:
+// the webhook batches, the media they name, the lifecycle words. A consumer that
+// accepts no connections — a pod in a cluster, an agent in a sandbox — reads it
+// (POST /sessions/{session}/pull), saying with each read how far it got; one that
+// does is posted it (push.go), and says so with a 2xx. What it got to is deleted
+// then and only then, so delivery is at least once, and a restart of either side
+// resumes where the consumer said it was. Lifecycle words share the batches' order,
+// so `logged_out` comes after the last batch before it.
 //
-// What is never read is owed for the session's window, as a push session's
-// undelivered batch is, and then dropped, with a gap in its place that says so.
+// What is never taken is owed for the session's window and then dropped, with a gap
+// in its place that says so.
 //
 // The rows live in the session store beside the outbox, under the session's key,
 // `<address>@<owner>` (sessionKey): each owner of a number reads a stream of its
@@ -95,7 +97,7 @@ const STREAM_SWEEP = time.Minute
 // STREAM_MEDIA_MAX is the largest medium the stream keeps. Its bytes sit in the
 // session store until they are read, which is no place for a video of gigabytes;
 // a larger medium is a media_placeholder with the reason, as a medium the
-// receiver refused is for a push session. It is the cap OpenBSP's storage puts
+// receiver refused is under contract 1's push. It is the cap OpenBSP's storage puts
 // on an upload.
 const STREAM_MEDIA_MAX = 50 << 20
 
@@ -230,25 +232,32 @@ func (s *Stream) keepMedium(session, name, mimeType string, data []byte) (string
 	return "media/" + id, nil
 }
 
+// wordOf is a lifecycle word as the stream keeps it: named and timed as it is written,
+// so that it says the same however often it is delivered.
+func wordOf(event SessionEvent) ([]byte, error) {
+	event.ID, event.Timestamp = randomID(), time.Now().UTC().Format(time.RFC3339)
+	return json.Marshal(event)
+}
+
 // PostSessionEvent keeps a lifecycle word in the stream, in its place among the
 // batches.
 func (s *Stream) PostSessionEvent(event SessionEvent) error {
-	payload, err := json.Marshal(event)
+	payload, err := wordOf(event)
 	if err != nil {
 		return err
 	}
 	return s.Append(event.Session, itemEvent, payload)
 }
 
-// Base is empty: a pull session's consumer is reached by nobody, so a relative
-// media_url it sends has nothing to resolve against.
+// Base is empty: a consumer that pulls is reached by nobody, and one that is posted
+// to named an address and no base, so a relative media_url has nothing to resolve
+// against.
 func (s *Stream) Base() string {
 	return ""
 }
 
-// StreamItem is one item as a read answers it: Body is what a push session would
-// have posted, byte for byte — a webhook batch for Type "batch", a session event
-// for "event" — and Cursor acknowledges through it.
+// StreamItem is one item as a read answers it: Body is a webhook batch for Type
+// "batch", a session event for "event", and Cursor acknowledges through it.
 type StreamItem struct {
 	Cursor string          `json:"cursor"`
 	Type   string          `json:"type"`
@@ -273,9 +282,10 @@ func streamCursor(raw string) (int64, error) {
 // it waits up to wait for one to land, and answers what came; nothing, once the
 // wait is over or the reader is gone. A cursor the stream never handed out
 // acknowledges nothing, and the read starts at the oldest item still owed: its
-// answer carries the cursors to go on from.
+// answer carries the cursors to go on from. What the reader got through is
+// acknowledged even when it is gone by now.
 func (s *Stream) Read(ctx context.Context, session string, after int64, limit int, wait time.Duration) ([]StreamItem, error) {
-	after, err := s.acknowledge(ctx, session, after)
+	after, err := s.acknowledge(context.WithoutCancel(ctx), session, after)
 	if err != nil {
 		return nil, err
 	}
@@ -586,7 +596,7 @@ func (s *Stream) expire(ctx context.Context, session string, terms owedTerms, cu
 		return err
 	}
 	if lost.reported(terms.mapped) {
-		gap, err := json.Marshal(keyWord(session, terms.agentID, "gap", lost.extra(gapWindow)))
+		gap, err := wordOf(keyWord(session, terms.agentID, "gap", lost.extra(gapWindow)))
 		if err != nil {
 			return err
 		}

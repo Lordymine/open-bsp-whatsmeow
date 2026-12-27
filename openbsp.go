@@ -600,8 +600,11 @@ func (o *OpenBSP) upload(organizationAddress, name, mimeType string, data []byte
 // profile's shape), read when the session connects, daily, and when WhatsApp
 // says its picture or about changed. A word names its session both ways:
 // Session and Owner for contract 2, OrganizationID and Address for contract 1
-// (Session.word).
+// (Session.word). ID is the word's own and Timestamp when it was said, given as the
+// stream keeps it (wordOf): contract 1's push posts a word without them.
 type SessionEvent struct {
+	ID             string `json:"id,omitempty"`
+	Timestamp      string `json:"timestamp,omitempty"`
 	Event          string `json:"event"` // connected | disconnected | logged_out | temporary_ban | replaced | client_outdated | profile
 	Session        string `json:"session"`
 	Owner          string `json:"owner"`

@@ -182,7 +182,7 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 		}
 	}
 
-	// A pull session's items and the media they name, until its consumer reads
+	// The items a session owes and the media they name, until its consumer takes
 	// them (see Stream), and the highest cursor the consumer was given. An item's
 	// id is its place in the stream, and neither engine hands an id out twice, so
 	// a cursor this store gave never passes an item unseen, and one above the
@@ -214,6 +214,11 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 		if _, err := db.ExecContext(ctx, statement); err != nil {
 			return nil, fmt.Errorf("create bridge_stream: %w", err)
 		}
+	}
+
+	// Where the streams the bridge posts go (push.go).
+	if _, err := db.ExecContext(ctx, createPushes); err != nil {
+		return nil, fmt.Errorf("create bridge_pushes: %w", err)
 	}
 
 	// What intake keeps before it tells WhatsApp a message arrived (intake.go): the
@@ -489,10 +494,14 @@ type SessionMapping struct {
 	// the pairing (POST /sessions); empty means the bridge-wide OPENBSP_URL,
 	// which is the only receiver open-bsp-api ever names.
 	WebhookURL string
-	// How the traffic travels: "push", posted to WebhookURL, or "pull", kept in
-	// the bridge's stream for a consumer that reads it (Stream). Chosen at
-	// pairing; anything but "pull" is push, so a row from before is.
+	// How the traffic travels: "push", posted to WebhookURL as contract 1 has it,
+	// or "pull", kept in the bridge's stream (Stream). Chosen at pairing; anything
+	// but "pull" is push, so a row from before is.
 	Delivery string
+	// Where the bridge posts the stream, "" for one its consumer pulls: contract
+	// 2's push (push.go). It is kept in a table of its own, since a stream outlives
+	// the mapping, and a bridge from before keeps the stream and posts nothing.
+	PushTo string
 	// The session's delivery window in hours; 0 is the bridge's
 	// (DELIVERY_WINDOW), and so is every row from before sessions had one.
 	WindowHours int
@@ -517,9 +526,11 @@ func saveMappingOn(ctx context.Context, db execer, m SessionMapping) error {
 
 // SavePairing writes what makes a completed pairing its owner's session, all of it
 // or nothing: its mapping, in place of the one of the device it replaces (replaced,
-// "" for none), and its rule (API.md, Pairing a number again): the one the pairing
-// named, when it named one; else the one kept, when it replaces a session; else
-// none, so a rule left under the key does not judge a pairing that named none.
+// "" for none); where its stream is posted; and its rule (API.md, Pairing a number
+// again): the one the pairing named, when it named one; else the one kept, when it
+// replaces a session; else none, so a rule left under the key does not judge a
+// pairing that named none. A pairing that leaves the stream, for contract 1's push,
+// leaves what the stream still owes where it was going.
 func (s *Store) SavePairing(ctx context.Context, m SessionMapping, replaced string, rule *filterRule) error {
 	key := sessionKey{owner: m.OrganizationID, address: m.Address}.String()
 	s.filters.write.Lock()
@@ -536,6 +547,11 @@ func (s *Store) SavePairing(ctx context.Context, m SessionMapping, replaced stri
 	}
 	if err := saveMappingOn(ctx, tx, m); err != nil {
 		return err
+	}
+	if m.Delivery == deliveryPull {
+		if err := savePushOn(ctx, tx, key, m.PushTo); err != nil {
+			return err
+		}
 	}
 	switch {
 	case rule != nil:
@@ -558,9 +574,10 @@ func (s *Store) SavePairing(ctx context.Context, m SessionMapping, replaced stri
 func (s *Store) GetMapping(ctx context.Context, deviceJID string) (*SessionMapping, error) {
 	m := SessionMapping{DeviceJID: deviceJID}
 	err := s.DB.QueryRowContext(ctx, `
-		select organization_id, address, agent_id, webhook_url, delivery, window_hours
-		from bridge_sessions where device_jid = $1`,
-		deviceJID).Scan(&m.OrganizationID, &m.Address, &m.AgentID, &m.WebhookURL, &m.Delivery, &m.WindowHours)
+		select organization_id, address, agent_id, webhook_url, delivery, window_hours, coalesce(url, '')
+		from bridge_sessions left join bridge_pushes on session = address || '@' || organization_id
+		where device_jid = $1`,
+		deviceJID).Scan(&m.OrganizationID, &m.Address, &m.AgentID, &m.WebhookURL, &m.Delivery, &m.WindowHours, &m.PushTo)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

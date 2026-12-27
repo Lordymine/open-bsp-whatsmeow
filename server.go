@@ -1161,10 +1161,12 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		// function; the bridge just carries it through to the mapping and
 		// the connected event.
 		AgentID string `json:"agent_id"`
-		// Optional: where THIS session delivers (webhook, media, lifecycle),
-		// kept with its mapping. A consumer that runs its own receiver per
-		// tenant names it here; one receiver for the whole bridge is
-		// OPENBSP_URL, the fallback.
+		// Where THIS session delivers, kept with its mapping. Under contract 2, the
+		// address its stream is posted to (push.go), and a session that pushes
+		// names one. Under contract 1, the base its webhook, media and lifecycle
+		// routes are under: a consumer that runs its own receiver per tenant names
+		// it here, and one receiver for the whole bridge is OPENBSP_URL, the
+		// fallback.
 		WebhookURL string `json:"webhook_url"`
 		// Optional: "pull" keeps the session's traffic in the bridge for a
 		// consumer that accepts no connections to read (Stream); it names no
@@ -1224,14 +1226,24 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusBadRequest, "", message, nil)
 		return
 	}
+	ask := SessionMapping{OrganizationID: owner, AgentID: req.AgentID, WindowHours: req.WindowHours}
 	switch req.Delivery {
 	case "", deliveryPush:
-		req.Delivery = deliveryPush
+		if speaks2(r) {
+			if !isHTTP(req.WebhookURL) {
+				apiError(w, r, http.StatusBadRequest, "", "a session that pushes names a webhook_url, the http(s) address its stream is posted to", nil)
+				return
+			}
+			ask.Delivery, ask.PushTo = deliveryPull, req.WebhookURL
+			break
+		}
+		ask.Delivery, ask.WebhookURL = deliveryPush, req.WebhookURL
 		if req.WebhookURL == "" && s.cfg.OpenBSPURL == "" {
 			apiError(w, r, http.StatusBadRequest, "", "webhook_url is required — this bridge has no OPENBSP_URL to fall back to", nil)
 			return
 		}
 	case deliveryPull:
+		ask.Delivery = deliveryPull
 		if req.WebhookURL != "" {
 			apiError(w, r, http.StatusBadRequest, "", "a session that pulls names no webhook_url: nobody is posted to", nil)
 			return
@@ -1247,9 +1259,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	result, err := s.manager.CreateSession(
-		r.Context(), owner, req.PhoneNumber, req.AgentID, req.WebhookURL, req.Delivery, history, req.WindowHours, req.Filter,
-	)
+	result, err := s.manager.CreateSession(r.Context(), ask, req.PhoneNumber, history, req.Filter)
 	if err != nil {
 		if result != nil && speaks2(r) {
 			// the pairing failed at once: its error state says why (API.md,
@@ -1287,22 +1297,44 @@ type pullRequest struct {
 	Limit int      `json:"limit"`
 }
 
-// pullAnswer is what a read answers: the items, oldest first, and the cursor
-// to send as the next read's after — the last item's, or after itself when
-// there was none. FilterRevision is the session's rule's revision as stored
-// now, null with no rule.
+// pullAnswer is what a read answers, and what a push posts (push.go): the
+// session's name, the items, oldest first, and the cursor to send as the next
+// read's after — the last item's, or after itself when there was none.
+// FilterRevision is the session's rule's revision as stored now, null with no rule.
 type pullAnswer struct {
+	Session        string       `json:"session"`
 	Items          []StreamItem `json:"items"`
 	Cursor         string       `json:"cursor"`
 	FilterRevision *string      `json:"filter_revision"`
+}
+
+// pulled reads the stream of key past after (Stream.Read) and answers what its
+// consumer is told, whoever started the conversation.
+func (m *Manager) pulled(ctx context.Context, key, after string, limit int, wait time.Duration) (pullAnswer, error) {
+	answer := pullAnswer{Session: key, Cursor: after}
+	from, err := streamCursor(after)
+	if err != nil {
+		return answer, err
+	}
+	if answer.Items, err = m.stream.Read(ctx, key, from, limit, wait); err != nil {
+		return answer, err
+	}
+	if n := len(answer.Items); n > 0 {
+		answer.Cursor = answer.Items[n-1].Cursor
+	} else {
+		answer.Items = []StreamItem{}
+	}
+	answer.FilterRevision, err = m.store.FilterRevision(ctx, key)
+	return answer, err
 }
 
 // handlePull is a pull session's consumer reading its stream: it acknowledges
 // what the consumer got through, which leaves the bridge, and answers what
 // follows. A session the bridge no longer holds is still read for what it owes
 // (its logout's word, the batches before it); one that owes nothing is a 404,
-// the end of that stream. A push session has no stream to read, once what a pull
-// pairing of it before left is read.
+// the end of that stream. A stream the bridge posts is not read beside the posts,
+// and contract 1's push session has none, once what a pull pairing of it before
+// left is read.
 func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	ref := r.PathValue("session")
 	var req pullRequest
@@ -1310,8 +1342,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
 		return
 	}
-	after, err := streamCursor(req.After)
-	if err != nil {
+	if _, err := streamCursor(req.After); err != nil {
 		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
 		return
 	}
@@ -1329,15 +1360,16 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	stream := s.manager.stream
-	pulls := false
+	pushes := s.manager.pushing(key)
+	feeds := false
 	if session != nil {
-		_, pulls = session.receiver.(*Stream)
+		_, feeds = session.receiver.(*Stream)
 	}
-	if !pulls {
-		// The session does not pull: one that did, logged out or paired again to
-		// push, is still read for what it owes, and then the session is what it is now.
-		holds, err := stream.Holds(r.Context(), key)
+	if !pushes && !feeds {
+		// No session feeds the stream: one that did, logged out or paired again under
+		// contract 1's push, is still read for what it owes, and then the session is
+		// what it is now.
+		holds, err := s.manager.stream.Holds(r.Context(), key)
 		if err != nil {
 			apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 			return
@@ -1347,34 +1379,27 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 			// Nothing lands in a stream no session feeds: there is nothing to wait for.
 			wait = 0
 		case session != nil:
-			apiError(w, r, http.StatusConflict, "push_session", "session "+ref+" delivers by push: its traffic is posted, not kept", nil)
-			return
+			pushes = true
 		default:
 			apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+ref, nil)
 			return
 		}
 	}
-
-	items, err := stream.Read(r.Context(), key, after, limit, wait)
-	if err != nil {
-		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
+	if pushes {
+		apiError(w, r, http.StatusConflict, "push_session", "session "+ref+" delivers by push: its traffic is posted, not pulled", nil)
 		return
 	}
-	answer := pullAnswer{Items: items, Cursor: req.After}
-	if len(items) > 0 {
-		answer.Cursor = items[len(items)-1].Cursor
-	} else {
-		answer.Items = []StreamItem{}
-	}
-	if answer.FilterRevision, err = s.manager.store.FilterRevision(r.Context(), key); err != nil {
+
+	answer, err := s.manager.pulled(r.Context(), key, req.After, limit, wait)
+	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
 	}
 	writeJSON(w, answer)
 }
 
-// handleMedium answers a medium a pull session's item names, by the uri its file
-// part (or a profile's picture) carries. It is there until that item is
+// handleMedium answers a medium a stream's item names, pulled or posted, by the uri
+// its file part (or a profile's picture) carries. It is there until that item is
 // acknowledged; after, a 404.
 func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 	key, _, ok := s.streamOf(w, r)
