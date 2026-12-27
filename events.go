@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -547,7 +548,7 @@ func chatMarks(session *Session, chat types.JID, now time.Time) (muted, archived
 	return marksOf(settings, now)
 }
 
-// mediaKinds maps a detected media message to the FilePart metadata OpenBSP
+// inboundMedia maps a detected media message to the FilePart metadata OpenBSP
 // expects; the bytes are fetched separately, from source.
 type inboundMedia struct {
 	kind    string
@@ -556,6 +557,8 @@ type inboundMedia struct {
 	caption string
 	size    uint64 // as its sender declares it
 	source  whatsmeow.DownloadableMessage
+	// What tells a voice note, a round video and a GIF from a sound and a video.
+	voice, round, animation bool
 }
 
 func inboundMediaInfo(msg *waE2E.Message) *inboundMedia {
@@ -569,14 +572,15 @@ func inboundMediaInfo(msg *waE2E.Message) *inboundMedia {
 		return &inboundMedia{kind: "image", mime: img.GetMimetype(), caption: img.GetCaption(), size: img.GetFileLength(), source: img}
 	case msg.GetAudioMessage() != nil:
 		aud := msg.GetAudioMessage()
-		return &inboundMedia{kind: "audio", mime: aud.GetMimetype(), size: aud.GetFileLength(), source: aud}
+		return &inboundMedia{kind: "audio", mime: aud.GetMimetype(), size: aud.GetFileLength(), source: aud, voice: aud.GetPTT()}
 	case msg.GetVideoMessage() != nil:
+		// a GIF is a video that plays by itself, over and over
 		vid := msg.GetVideoMessage()
-		return &inboundMedia{kind: "video", mime: vid.GetMimetype(), caption: vid.GetCaption(), size: vid.GetFileLength(), source: vid}
+		return &inboundMedia{kind: "video", mime: vid.GetMimetype(), caption: vid.GetCaption(), size: vid.GetFileLength(), source: vid, animation: vid.GetGifPlayback()}
 	case msg.GetPtvMessage() != nil:
-		// a video note, the round video recorded in the chat: a video to every reader
+		// a video note, the round video recorded in the chat
 		ptv := msg.GetPtvMessage()
-		return &inboundMedia{kind: "video", mime: ptv.GetMimetype(), caption: ptv.GetCaption(), size: ptv.GetFileLength(), source: ptv}
+		return &inboundMedia{kind: "video", mime: ptv.GetMimetype(), caption: ptv.GetCaption(), size: ptv.GetFileLength(), source: ptv, round: true}
 	case msg.GetInstantVideoMessage() != nil:
 		// an instant video: a video to every reader
 		vid := msg.GetInstantVideoMessage()
@@ -895,7 +899,15 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 		})
 	}
 
-	if body, choices := interactiveOf(evt.Message); choices != nil {
+	if body, choices, header := interactiveOf(evt.Message); choices != nil {
+		// Choices under a picture, a video, a document or a place ride on its own part,
+		// with the bot's words for its text.
+		headed := &events.Message{Info: evt.Info, Message: header}
+		if part, err := m.buildContent(session, headed, downloadMedia); part != nil {
+			part.Text = cmp.Or(whatsappToMarkdown(body), part.Text)
+			part.Interactive = choices
+			return part, err
+		}
 		part, err := dataPart("interactive", choices)
 		if err != nil {
 			return nil, err
@@ -927,16 +939,20 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 	// so consumers already know the shape.
 	//
 	// Data stays empty, as the Cloud API leaves it; what whatsmeow knows that
-	// the Cloud API does not — the type and name of the medium — rides in
+	// the Cloud API does not — the type, name and size of the medium — rides in
 	// File, minus the URI. The caption survives either way; it is the part
 	// the peer actually wrote.
+	file := FilePayload{
+		MimeType: media.mime, Name: media.name, Size: int64(media.size),
+		Voice: media.voice, Round: media.round, Animation: media.animation,
+	}
 	placeholder := &MessageContent{
 		Version:  "1",
 		Type:     "data",
 		Kind:     "media_placeholder",
 		Text:     captionText,
 		Data:     json.RawMessage("{}"),
-		File:     &FilePayload{MimeType: media.mime, Name: media.name},
+		File:     &file,
 		Mentions: captionMentions,
 	}
 
@@ -950,18 +966,14 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 	if err != nil {
 		return placeholder, err
 	}
+	file.URI, file.Size = uri, size
 
 	return &MessageContent{
-		Version: "1",
-		Type:    "file",
-		Kind:    media.kind,
-		Text:    captionText,
-		File: &FilePayload{
-			MimeType: media.mime,
-			Name:     media.name,
-			URI:      uri,
-			Size:     size,
-		},
+		Version:  "1",
+		Type:     "file",
+		Kind:     media.kind,
+		Text:     captionText,
+		File:     &file,
 		Mentions: captionMentions,
 	}, nil
 }
@@ -1052,6 +1064,15 @@ func (m *Manager) editFor(
 		}
 	}
 	edit.ConversationBroadcast = isChannel(evt.Info.Chat)
+	// The pushname is the author's, so it names the chat of a peer's own edit alone.
+	live := ""
+	if !evt.Info.IsFromMe {
+		live = evt.Info.PushName
+	}
+	chat, alt := messageChat(evt.Info.MessageSource)
+	if address, kind, ok := seenAddress(session, chat, alt); ok {
+		edit.ConversationName = knownName(session, address, kind, live)
+	}
 	return edit
 }
 
@@ -1578,15 +1599,22 @@ func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) error {
 
 	batch := WebhookBatch{OrganizationAddress: session.Address}
 
+	reader := session.Address
+	if !evt.IsFromMe {
+		reader = canonicalUser(session, evt.Sender, evt.SenderAlt)
+	}
+	by := reader
+	if key == "delivered" {
+		by = "" // it reached a phone, and nobody has looked yet
+	}
+
 	// Group receipts are per participant, so the value is a map keyed by the
 	// reader's canonical digits — OpenBSP's status merge is recursive, so
 	// readers accumulate key by key. Direct chats keep the scalar: one peer,
 	// one fact.
 	var value any = evt.Timestamp.Format(time.RFC3339)
 	if evt.IsGroup {
-		value = map[string]any{
-			canonicalUser(session, evt.Sender, evt.SenderAlt): evt.Timestamp.Format(time.RFC3339),
-		}
+		value = map[string]any{reader: value}
 	}
 
 	for _, id := range evt.MessageIDs {
@@ -1594,6 +1622,7 @@ func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) error {
 			ExternalID:          externalID(session.Address, chatSegment(session, evt.MessageSource), author, id),
 			ConversationAddress: conversationAddressFor(session, evt.MessageSource),
 			Status:              map[string]any{key: value},
+			By:                  by,
 		}
 		batch.Statuses = append(batch.Statuses, status)
 	}

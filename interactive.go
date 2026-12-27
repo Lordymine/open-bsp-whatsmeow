@@ -7,12 +7,14 @@ package main
 // (InteractiveMessage, a template's interactive form included) and a template's
 // quick replies (TemplateMessage). In, each reads as one DataPart kind
 // "interactive": the part's text is the body the bot wrote, its data the choices.
+// Choices under a file or a place ride on that part instead (content.interactive).
 // Out, a text that replies to one (re_message_id) and names one of its options,
 // by title or by id, is the press itself: the response message that shape
 // expects, which is what a bot reads as an answer — the same words typed as a
 // plain message are not one.
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -23,11 +25,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// InteractiveData is a message's choices (DataPart kind "interactive"). Form is
-// the wire shape it came in, which decides the shape its answer goes out in:
-// buttons | list | native_flow | template. Options are what a reply can press;
-// Links are buttons that open a URL or dial a number on the reader's phone,
-// which a reply cannot press.
+// InteractiveData is a message's choices (DataPart kind "interactive", or
+// content.interactive on a file or a place). Form is the wire shape it came in,
+// which decides the shape its answer goes out in: buttons | list | native_flow |
+// template. Options are what a reply can press; Links are buttons that open a
+// URL, dial a number or need WhatsApp's own app, which a reply cannot press.
 type InteractiveData struct {
 	Form    string              `json:"form"`
 	Header  string              `json:"header,omitempty"`
@@ -49,18 +51,23 @@ type InteractiveOption struct {
 	Index       *uint32 `json:"index,omitempty"`
 }
 
-// InteractiveLink is a button that leaves the chat: a URL or a phone number.
+// InteractiveLink is a button that leaves the chat, by its URL or its phone
+// number, or one that needs WhatsApp's own app, which Action names in WhatsApp's
+// words (cta_copy, send_location, galaxy_message, …).
 type InteractiveLink struct {
-	Title string `json:"title"`
-	URL   string `json:"url,omitempty"`
-	Phone string `json:"phone,omitempty"`
+	Title  string `json:"title"`
+	URL    string `json:"url,omitempty"`
+	Phone  string `json:"phone,omitempty"`
+	Action string `json:"action,omitempty"`
 }
 
 // nativeFlowParams is every field the native-flow buttons this file reads put in
 // their ButtonParamsJSON: quick_reply {display_text, id}, cta_url {display_text,
-// url}, cta_call {display_text, phone_number}, single_select {title, sections}.
+// url}, cta_call {display_text, phone_number}, single_select {title, sections},
+// and the label of any other button, display_text or a form's flow_cta.
 type nativeFlowParams struct {
 	DisplayText string `json:"display_text"`
+	FlowCTA     string `json:"flow_cta"`
 	ID          string `json:"id"`
 	URL         string `json:"url"`
 	PhoneNumber string `json:"phone_number"`
@@ -75,11 +82,13 @@ type nativeFlowParams struct {
 	} `json:"sections"`
 }
 
-// addNativeFlowButton reads one native-flow button into data; a name this file
-// does not know adds nothing.
+// addNativeFlowButton reads one native-flow button into data. One this file does
+// not know, or whose fields do not read, is a link nothing but WhatsApp's own app
+// follows, with its name for an action.
 func addNativeFlowButton(data *InteractiveData, name, paramsJSON string) {
 	var p nativeFlowParams
 	if err := json.Unmarshal([]byte(paramsJSON), &p); err != nil {
+		data.Links = append(data.Links, InteractiveLink{Action: name})
 		return
 	}
 	switch name {
@@ -100,10 +109,33 @@ func addNativeFlowButton(data *InteractiveData, name, paramsJSON string) {
 		data.Links = append(data.Links, InteractiveLink{Title: p.DisplayText, URL: p.URL})
 	case "cta_call":
 		data.Links = append(data.Links, InteractiveLink{Title: p.DisplayText, Phone: p.PhoneNumber})
+	default:
+		data.Links = append(data.Links, InteractiveLink{
+			Title: cmp.Or(p.DisplayText, p.FlowCTA, p.Title), Action: name,
+		})
 	}
 }
 
-func nativeFlowOf(msg *waE2E.InteractiveMessage) (string, *InteractiveData) {
+// interactiveHeader is what a bot's message may put over its words.
+type interactiveHeader interface {
+	GetImageMessage() *waE2E.ImageMessage
+	GetVideoMessage() *waE2E.VideoMessage
+	GetDocumentMessage() *waE2E.DocumentMessage
+	GetLocationMessage() *waE2E.LocationMessage
+}
+
+// headerOf is the header as a message of its own, empty when it holds no file and no
+// place.
+func headerOf(header interactiveHeader) *waE2E.Message {
+	return &waE2E.Message{
+		ImageMessage:    header.GetImageMessage(),
+		VideoMessage:    header.GetVideoMessage(),
+		DocumentMessage: header.GetDocumentMessage(),
+		LocationMessage: header.GetLocationMessage(),
+	}
+}
+
+func nativeFlowOf(msg *waE2E.InteractiveMessage) (string, *InteractiveData, *waE2E.Message) {
 	data := &InteractiveData{
 		Form:   "native_flow",
 		Header: msg.GetHeader().GetTitle(),
@@ -112,12 +144,12 @@ func nativeFlowOf(msg *waE2E.InteractiveMessage) (string, *InteractiveData) {
 	for _, button := range msg.GetNativeFlowMessage().GetButtons() {
 		addNativeFlowButton(data, button.GetName(), button.GetButtonParamsJSON())
 	}
-	return msg.GetBody().GetText(), data
+	return msg.GetBody().GetText(), data, headerOf(msg.GetHeader())
 }
 
-// interactiveOf reads the choices msg offers, with the body they come under; nil
-// when msg offers none.
-func interactiveOf(msg *waE2E.Message) (string, *InteractiveData) {
+// interactiveOf reads the choices msg offers, with the body they come under and the
+// file or place over it; nil when msg offers none.
+func interactiveOf(msg *waE2E.Message) (body string, choices *InteractiveData, header *waE2E.Message) {
 	if b := msg.GetButtonsMessage(); b != nil {
 		data := &InteractiveData{Form: "buttons", Header: b.GetText(), Footer: b.GetFooterText()}
 		for _, button := range b.GetButtons() {
@@ -130,7 +162,7 @@ func interactiveOf(msg *waE2E.Message) (string, *InteractiveData) {
 				ID: button.GetButtonID(), Title: button.GetButtonText().GetDisplayText(),
 			})
 		}
-		return b.GetContentText(), data
+		return b.GetContentText(), data, headerOf(b)
 	}
 
 	if l := msg.GetListMessage(); l != nil {
@@ -145,7 +177,7 @@ func interactiveOf(msg *waE2E.Message) (string, *InteractiveData) {
 				})
 			}
 		}
-		return l.GetDescription(), data
+		return l.GetDescription(), data, nil
 	}
 
 	if i := msg.GetInteractiveMessage(); i != nil {
@@ -161,7 +193,7 @@ func interactiveOf(msg *waE2E.Message) (string, *InteractiveData) {
 			h = t.GetHydratedFourRowTemplate()
 		}
 		if h == nil {
-			return "", nil
+			return "", nil, nil
 		}
 		data := &InteractiveData{
 			Form: "template", Header: h.GetHydratedTitleText(), Footer: h.GetHydratedFooterText(),
@@ -182,10 +214,10 @@ func interactiveOf(msg *waE2E.Message) (string, *InteractiveData) {
 				data.Links = append(data.Links, InteractiveLink{Title: c.GetDisplayText(), Phone: c.GetPhoneNumber()})
 			}
 		}
-		return h.GetHydratedContentText(), data
+		return h.GetHydratedContentText(), data, headerOf(h)
 	}
 
-	return "", nil
+	return "", nil, nil
 }
 
 // responseText is the choice an answer to an interactive message names, as the
@@ -211,10 +243,13 @@ func responseText(msg *waE2E.Message) (text string, ctx *waE2E.ContextInfo) {
 // rememberInteractive keeps the choices a message carries, if it carries any,
 // under the message's external id — the id an answer will reply to.
 func (m *Manager) rememberInteractive(externalID string, content *MessageContent) {
-	if content.Type != "data" || content.Kind != "interactive" {
+	choices := content.Data
+	if content.Interactive != nil {
+		choices, _ = json.Marshal(content.Interactive)
+	} else if content.Type != "data" || content.Kind != "interactive" {
 		return
 	}
-	if err := m.store.SaveInteractive(context.Background(), externalID, content.Data); err != nil {
+	if err := m.store.SaveInteractive(context.Background(), externalID, choices); err != nil {
 		m.log.Errorf("Save interactive %s failed: %v", externalID, err)
 	}
 }

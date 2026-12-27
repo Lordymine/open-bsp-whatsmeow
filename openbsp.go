@@ -288,6 +288,10 @@ type WebhookStatus struct {
 	ExternalID          string         `json:"external_id"`
 	ConversationAddress string         `json:"conversation_address"`
 	Status              map[string]any `json:"status"`
+	// Who read or played it: the account itself, on another of its devices, or
+	// whoever it was sent to. The external id names the message's author, never
+	// its reader.
+	By string `json:"by,omitempty"`
 }
 
 // WebhookContact is a pushname courtesy: the name a person goes by on the
@@ -304,6 +308,7 @@ type WebhookEdit struct {
 	OriginalMessageID   string `json:"original_message_id"`
 	ConversationAddress string `json:"conversation_address,omitempty"`
 	SenderAddress       string `json:"sender_address,omitempty"`
+	ConversationName    string `json:"conversation_name,omitempty"`
 	Text                string `json:"text"`
 	// Who the new text names: an edit is where an @name most often arrives, the
 	// half-typed original having had none.
@@ -348,6 +353,8 @@ type MessageContent struct {
 	ReMessageID string          `json:"re_message_id,omitempty"`
 	Forwarded   bool            `json:"forwarded,omitempty"`
 	Mentions    []Mention       `json:"mentions,omitempty"`
+	// The choices a bot put under a file or a place (interactive.go).
+	Interactive *InteractiveData `json:"interactive,omitempty"`
 }
 
 // Mention is a soft reference to who the text calls out. Address is the
@@ -419,12 +426,17 @@ type ContactData struct {
 
 // FilePayload describes a medium. A FilePart always carries a URI; a
 // media_placeholder carries the same struct with the URI omitted, which is
-// the whole of what it is saying.
+// the whole of what it is saying; its Size is the one the sender declared.
+// Voice, Round and Animation tell a voice note, a round video and a GIF from a
+// sound and a video.
 type FilePayload struct {
-	MimeType string `json:"mime_type"`
-	URI      string `json:"uri,omitempty"`
-	Name     string `json:"name,omitempty"`
-	Size     int64  `json:"size,omitempty"`
+	MimeType  string `json:"mime_type"`
+	URI       string `json:"uri,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Size      int64  `json:"size,omitempty"`
+	Voice     bool   `json:"voice,omitempty"`
+	Round     bool   `json:"round,omitempty"`
+	Animation bool   `json:"animation,omitempty"`
 }
 
 // ResponseError is a receiver that answered, and not with a success: Status
