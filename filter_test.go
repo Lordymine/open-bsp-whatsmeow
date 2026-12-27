@@ -375,6 +375,43 @@ func TestThePairingsRuleIsTheSessionsOnceItPairs(t *testing.T) {
 	}
 }
 
+// self in a rule is the account's own chat, under its number and under its LID, and
+// nobody else's: a pairing by QR writes it before it knows which number will pair.
+func TestSelfInARuleIsTheAccountsOwnChat(t *testing.T) {
+	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
+	number := "5491155550100"
+	pair := func(rule string) *Session {
+		t.Helper()
+		resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2", `{"owner": "acme", "delivery": "pull", "filter": `+rule+`}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("pairing with %s: %d %s", rule, resp.StatusCode, data)
+		}
+		pairNow(t, m, data, number)
+		session := m.Get(sessionKey{owner: "acme", address: number})
+		session.Client.Store.LID = types.NewJID("777000111", types.HiddenUserServer)
+		return session
+	}
+	for _, tc := range []struct {
+		rule        string
+		own, others filterVerdict
+	}{
+		{`{"revision": "a", "mode": "none", "watch": ["self"]}`, admitWatched, refuseMode},
+		{`{"revision": "b", "mode": "all", "ignore": ["self"]}`, refuseIgnored, admitMode},
+	} {
+		session := pair(tc.rule)
+		for chat, want := range map[types.JID]filterVerdict{
+			types.NewJID(number, types.DefaultUserServer):     tc.own,
+			types.NewJID("777000111", types.HiddenUserServer): tc.own,
+			anaJID:   tc.others,
+			largeJID: tc.others,
+		} {
+			if got, err := m.judgeChat(session, chat, types.JID{}, lineTraffic); err != nil || got != want {
+				t.Errorf("%s under %s: %s (%v), want %s", chat, tc.rule, got, err, want)
+			}
+		}
+	}
+}
+
 // pairsWithRule completes owner's pairing of number on device n, naming rule.
 func pairsWithRule(t *testing.T, m *Manager, owner, number string, n uint16, rule *filterRule) *Session {
 	t.Helper()

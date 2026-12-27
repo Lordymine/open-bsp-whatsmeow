@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -104,13 +105,17 @@ func (r *filterRule) accept() error {
 	}
 	for list, refs := range map[string][]string{"watch": r.Watch, "ignore": r.Ignore} {
 		for _, ref := range refs {
-			if _, ok := pathChat(chatKey(ref)); !ok {
-				return fmt.Errorf("%w: %q in %s names no chat, as items and GET /chats write it: a number, <lid>@lid, <id>@g.us, <id>@newsletter or <id>@broadcast", errInvalidRule, ref, list)
+			if _, ok := pathChat(chatKey(ref)); !ok && chatKey(ref) != selfChat {
+				return fmt.Errorf("%w: %q in %s names no chat, as items and GET /chats write it: a number, <lid>@lid, <id>@g.us, <id>@newsletter or <id>@broadcast, or self", errInvalidRule, ref, list)
 			}
 		}
 	}
 	return nil
 }
+
+// selfChat names the account's own chat in a rule, whatever the account: a pairing
+// names it before anybody knows which number will pair.
+const selfChat = "self"
 
 // chatKey is the one spelling a chat reference is matched under, however it was
 // written: a number as bare digits (`+5491166660200` and
@@ -168,7 +173,7 @@ type filterItem struct {
 	kind chatKind
 	// Every spelling the bridge knows the chat by, any of which a list may name: a
 	// group's, a channel's or a list's JID; a direct chat's number and its LID
-	// (`<lid>@lid`), each when known.
+	// (`<lid>@lid`), each when known, and selfChat for the account's own.
 	refs []string
 	// A group's member count as last known; 0 when the bridge does not know it.
 	members int
@@ -283,9 +288,14 @@ func (s *Session) directChat(item filterItem, chat, alt types.JID) (filterItem, 
 		}
 	}
 	item.kind = chatDirect
+	own := ownUsers(s)
 	for _, jid := range []types.JID{pn, lid} {
-		if !jid.IsEmpty() {
-			item.refs = append(item.refs, jidKey(jid))
+		if jid.IsEmpty() {
+			continue
+		}
+		item.refs = append(item.refs, jidKey(jid))
+		if slices.Contains(own, jid.User) {
+			item.refs = append(item.refs, selfChat)
 		}
 	}
 	return item, nil
