@@ -542,9 +542,10 @@ func TestAHistorySyncThatWaitsAgainIsNotTried(t *testing.T) {
 	if counted := <-came; counted != 1 {
 		t.Errorf("a sync being downloaded has %d tries", counted)
 	}
-	time.Sleep(100 * time.Millisecond) // it waits by now
-	if counted := tries(); counted != 0 {
-		t.Errorf("a sync that waits again has %d tries", counted)
+	for deadline := time.Now().Add(5 * time.Second); tries() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("a sync that waits again has %d tries", tries())
+		}
 	}
 	others.leave()
 	awaitImport(t, m.store)
