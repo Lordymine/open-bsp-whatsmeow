@@ -96,8 +96,8 @@ func TestLIDOnlyPeerKeepsItsServer(t *testing.T) {
 // spelling is refused before the session is asked anything.
 func TestDispatchNumberIsDigits(t *testing.T) {
 	for address, want := range map[string]string{
-		"542617078202": "542617078202", "+542617078202": "542617078202",
-		"54 9 261 707-8202": "", "(261) 7078202": "", "+": "", "++542617078202": "",
+		"5491155550100": "5491155550100", "+5491155550100": "5491155550100",
+		"54 9 11 5555-0100": "", "(11) 55550100": "", "+": "", "++5491155550100": "",
 	} {
 		var req dispatchRequest
 		req.Record.ConversationAddress = address

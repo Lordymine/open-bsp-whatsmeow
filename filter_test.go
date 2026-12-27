@@ -841,7 +841,7 @@ func TestASendIsJudgedByTheChatItIsFiledAs(t *testing.T) {
 	m, session, server, _ := readServer(t, wire)
 	session.Client = newClient(linkedDevice(t, m.store, session.Address, 1), waLog.Noop)
 	key := session.key().String()
-	written, filed := types.NewJID("5588999341568", types.DefaultUserServer), types.NewJID("558899341568", types.DefaultUserServer)
+	written, filed := types.NewJID("5588999990000", types.DefaultUserServer), types.NewJID("558899990000", types.DefaultUserServer)
 	wire.onWhatsApp = func(phones []string) ([]types.IsOnWhatsAppResponse, error) {
 		return []types.IsOnWhatsAppResponse{{Query: phones[0], JID: filed, IsIn: true}}, nil
 	}
