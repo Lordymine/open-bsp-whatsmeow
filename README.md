@@ -63,10 +63,12 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   they do behind two slow receivers with 100 MB each. Messages and smaller files
   go on.
 - **A stop lets what is under way end** — on SIGTERM the bridge takes no more
-  calls, lets those it has finish for 10 seconds, closes each session's link and
-  says `disconnected` in its stream, and ends its posts within 10 seconds more.
+  calls, lets those it has finish for 10 seconds, saves the session whose code was
+  just scanned, closes each session's link and says `disconnected` in its stream,
+  and ends its posts and its logouts within 10 seconds more.
   Give it 30 before killing it (Docker gives 10 unless told otherwise). One that is
-  killed loses nothing it had written; a send under way is left unsure.
+  killed loses nothing it had written; a send under way is left unsure, and a code
+  scanned at that very moment may leave the phone listing a device no session has.
 - **No Supabase credentials** — the bridge only holds the shared
   `BRIDGE_TOKEN` and talks to the three edge functions over HTTP.
 - **One replica by design** — a WhatsApp session is a single WebSocket.

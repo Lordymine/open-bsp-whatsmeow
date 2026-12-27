@@ -72,6 +72,7 @@ func (m *Manager) handle(session *Session, evt any) error {
 		m.failPending(session, pairRejected, "pairing stream error: "+v.Code)
 
 	case *events.PairError:
+		m.linkEnded(session)
 		m.failPending(session, pairRejected, fmt.Sprintf("pairing failed: %v", v.Error))
 
 	case *events.LoggedOut:

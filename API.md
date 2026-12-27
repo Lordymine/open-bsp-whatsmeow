@@ -276,7 +276,9 @@ one owner holds the account, and answer `409 ambiguous_session` once two do.
 | `error` | `reason`, `error` (text) | Start again |
 
 `GET /sessions/pending/{pairing}` answers the current state. A pairing that has
-not finished in 10 minutes is `error`, `reason: "timeout"`.
+not finished in 10 minutes is `error`, `reason: "timeout"`. `paired` and `error` are
+final: a code scanned in time counts, and one scanned after an `error` leaves no device
+on the account.
 
 Where the platform sends a code (`pairing.steps` has `code`), a number has one pairing
 open at a time, since a number that is sent many codes is soon sent none. A `POST

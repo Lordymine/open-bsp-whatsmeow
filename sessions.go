@@ -380,6 +380,9 @@ type Manager struct {
 
 	// Set once the process stops, so that no session connects again (Stop).
 	stopping atomic.Bool
+	// The devices being linked (mayLink), and those being logged out that no session
+	// holds (unlink), which a stop waits for: cut, the phone would go on listing them.
+	linking, unlinking sync.WaitGroup
 
 	mu       sync.RWMutex
 	sessions map[sessionKey]*Session    // by owner and number
@@ -431,13 +434,18 @@ type Manager struct {
 
 // Stop closes every session's link and then ends every post, for SHUTDOWN_WAIT at most:
 // a receiver that hangs is cut, and what it was sent is posted again by the next start.
-// The store is let go after it, and not before.
+// A device being linked is a session first, closed with the others, and one being logged
+// out is let go. The store is let go after it all, and not before.
 func (m *Manager) Stop() {
-	m.stopping.Store(true)
+	m.mu.Lock()
+	m.stopping.Store(true) // under mayLink's lock: no device is linked from here on
+	m.mu.Unlock()
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
+		m.linking.Wait()
 		var links sync.WaitGroup
+		links.Go(m.unlinking.Wait)
 		for _, session := range m.Sessions("") {
 			links.Go(func() { m.halt(session) })
 		}
@@ -877,6 +885,8 @@ type PendingSession struct {
 	reason      string // why it failed: pairTimeout, pairPhoneInvalid, …
 	errMessage  string
 	createdAt   time.Time
+	// Its code was scanned in time, and the device is being linked (mayLink).
+	linking bool
 	// Paired, it took the place of a session its owner held for the number.
 	replaced bool
 }
@@ -892,16 +902,62 @@ const (
 	pairRejected     = "rejected"      // anything else WhatsApp refused
 )
 
-// fail ends the pairing in error, for reason, unless it already ended: answers
-// whether it did.
+// fail ends the pairing in error, for reason, unless it already ended or its device is
+// being linked, whose own end is the pairing's: answers whether it did.
 func (p *PendingSession) fail(reason, message string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.status != "pending" {
+	return p.failHeld(reason, message)
+}
+
+// failHeld is fail for a caller that holds p.mu.
+func (p *PendingSession) failHeld(reason, message string) bool {
+	if p.status != "pending" || p.linking {
 		return false
 	}
 	p.status, p.reason, p.errMessage = "error", reason, message
 	return true
+}
+
+// expire ends a pairing whose time is over, for a caller that holds p.mu.
+func (p *PendingSession) expire() {
+	if time.Since(p.createdAt) > pendingTTL {
+		p.failHeld(pairTimeout, "pairing timed out")
+	}
+}
+
+// mayLink answers whether the device a pairing's code was scanned for is linked, asked
+// at the last moment it can be refused: WhatsApp has not been told, and the phone says
+// it could not link. A pairing that is over links none, nor does a bridge that is
+// stopping: its consumer heard that it failed, and the phone would list a device nobody
+// asked for. A code scanned in time counts, whatever the clock says from here on, and a
+// stop waits until its device is a session's, or is not linked after all (linkEnded).
+func (m *Manager) mayLink(pending *PendingSession) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pending.mu.Lock()
+	defer pending.mu.Unlock()
+	pending.expire()
+	if m.stopping.Load() || pending.status != "pending" || pending.linking {
+		return false
+	}
+	pending.linking = true
+	m.linking.Add(1)
+	return true
+}
+
+// linkEnded is the end of what mayLink let begin, if it did.
+func (m *Manager) linkEnded(session *Session) {
+	pending := session.Pending
+	if pending == nil {
+		return
+	}
+	pending.mu.Lock()
+	defer pending.mu.Unlock()
+	if pending.linking {
+		pending.linking = false
+		m.linking.Done()
+	}
 }
 
 // phoneReason is why WhatsApp would not pair by a number: one it cannot be, or
@@ -945,31 +1001,21 @@ func (p *PendingSession) state() *PairingState {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	status := p.status
-	if status == "pending" && time.Since(p.createdAt) > pendingTTL {
-		status = "error"
-		if p.errMessage == "" {
-			p.errMessage = "pairing timed out"
-		}
-		if p.reason == "" {
-			p.reason = pairTimeout
-		}
-	}
-
+	p.expire()
 	state := &PairingState{
 		Pairing:     p.ID,
 		SessionID:   p.ID,
-		Status:      status,
+		Status:      p.status,
 		QRCode:      p.qrCode,
 		PairingCode: p.pairingCode,
 		Address:     p.Session.Address,
 		Phone:       p.Session.Address,
 		Error:       p.errMessage,
 	}
-	if status == "error" {
+	if p.status == "error" {
 		state.Reason = p.reason
 	}
-	if status == "paired" {
+	if p.status == "paired" {
 		replaced := p.replaced
 		state.Session = p.Session.key().String()
 		state.Replaced = &replaced
@@ -1013,6 +1059,7 @@ func (m *Manager) CreateSession(
 		createdAt: time.Now(),
 	}
 	session.Pending = pending
+	session.Client.PrePairCallback = func(types.JID, string, string) bool { return m.mayLink(pending) }
 	session.Client.AddEventHandlerWithSuccessStatus(func(evt any) bool { return m.handleEvent(session, evt) })
 
 	m.mu.Lock()
@@ -1162,6 +1209,7 @@ func (m *Manager) failPending(session *Session, reason, message string) {
 func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	session.pairing.Lock()
 	defer session.pairing.Unlock()
+	defer m.linkEnded(session)
 	if session.Address != "" || session.retired.Load() {
 		return // the other of the two events completed it, or failed it
 	}
@@ -1187,15 +1235,16 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	}, replaced, session.firstRule); err != nil {
 		m.log.Errorf("Save the pairing of %s for %s failed, unlinking it: %v", ownJID, key, err)
 		session.retired.Store(true) // nothing it hears from here on is a session's
-		if session.Pending != nil {
-			session.Pending.fail(pairRejected, "the bridge could not save the session: pair again")
-		}
-		go func() {
+		m.unlinking.Go(func() {
 			// WhatsApp ends the pairing's connection for the device's own, the one
 			// that can log it out
 			session.Client.WaitForConnection(m.unlinkWithin())
 			m.unlink(session)
-		}()
+		})
+		m.linkEnded(session)
+		if session.Pending != nil {
+			session.Pending.fail(pairRejected, "the bridge could not save the session: pair again")
+		}
 		return
 	}
 
@@ -1331,7 +1380,7 @@ func (m *Manager) replace(ctx context.Context, old, session *Session) {
 	case old.locked.Load():
 		m.forgetLocked(ctx, old)
 	default:
-		go m.unlink(old)
+		m.unlinking.Go(func() { m.unlink(old) })
 	}
 }
 

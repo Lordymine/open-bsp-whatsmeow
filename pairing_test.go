@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -106,6 +107,142 @@ func TestAPairingTheStoreRefusesLeavesTheSessionItsOwnerHad(t *testing.T) {
 	}
 	if mapped := rows(t, m, "bridge_sessions"); len(mapped) != 1 || mapped[0][0] != taken.DeviceJID {
 		t.Errorf("the mappings are %v, want the new pairing's alone", mapped)
+	}
+}
+
+// scanned is a pairing acme asked for whose code the phone has scanned, up to what
+// whatsmeow asks before it tells WhatsApp the device is linked, and its answer.
+func scanned(t *testing.T, m *Manager, server *httptest.Server, before func(*PendingSession)) (*PendingSession, bool) {
+	t.Helper()
+	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2", `{"owner": "acme", "delivery": "pull"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pairing: %d %s", resp.StatusCode, data)
+	}
+	pending := pendingOf(t, m, data)
+	if before != nil {
+		before(pending)
+	}
+	pairedAs(pending.Session.Client.Store, 4)
+	return pending, pending.Session.Client.PrePairCallback(*pending.Session.Client.Store.ID, "android", "")
+}
+
+// late has a pairing's 10 minutes over.
+func late(pending *PendingSession) {
+	pending.mu.Lock()
+	defer pending.mu.Unlock()
+	pending.createdAt = time.Now().Add(-pendingTTL - time.Second)
+}
+
+// A pairing that said it failed is over: a code scanned after it links no device, and it
+// does not turn out paired. Catches an error that became a session its consumer had
+// given up on, and the phone listing a device nobody reads.
+func TestACodeScannedTooLateLinksNoDevice(t *testing.T) {
+	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
+	for name, end := range map[string]func(*PendingSession){
+		"10 minutes passed":  late,
+		"the codes ran out":  func(p *PendingSession) { p.fail(pairTimeout, "timeout") },
+		"WhatsApp closed it": func(p *PendingSession) { m.handleEvent(p.Session, &events.Disconnected{}) },
+	} {
+		pending, links := scanned(t, m, server, end)
+		if state := pending.state(); links || state.Status != "error" || state.Reason != pairTimeout {
+			t.Errorf("%s: the device is linked: %v, and the pairing is %+v", name, links, state)
+		}
+	}
+}
+
+// A code scanned in time counts, however long its device takes to be linked: no clock
+// ends the pairing meanwhile, its codes', its socket's or its own. Catches a pairing
+// that said timeout of a device the phone was linking. One that fails all the same says
+// what failed.
+func TestACodeScannedInTimeCounts(t *testing.T) {
+	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
+	for _, linked := range []bool{true, false} {
+		pending, links := scanned(t, m, server, nil)
+		if !links {
+			t.Fatal("a code scanned in time links no device")
+		}
+		late(pending)
+		pending.fail(pairTimeout, "timeout")
+		m.handleEvent(pending.Session, &events.Disconnected{})
+		if state := pending.state(); state.Status != "pending" {
+			t.Errorf("while its device is being linked the pairing is %+v", state)
+		}
+		if !linked {
+			m.handleEvent(pending.Session, &events.PairError{Error: errors.New("no socket")})
+			if state := pending.state(); state.Status != "error" || state.Reason != pairRejected || !strings.Contains(state.Error, "no socket") {
+				t.Errorf("a device that was not linked after all leaves the pairing %+v", state)
+			}
+			continue
+		}
+		m.handleEvent(pending.Session, &events.PairSuccess{ID: *pending.Session.Client.Store.ID})
+		if state := pending.state(); state.Status != "paired" || state.Address != sealedNumber {
+			t.Errorf("the pairing is %+v, want paired", state)
+		}
+	}
+}
+
+// A bridge that stops links no other device, and one it was linking is a session before
+// the store is let go: saved, and closed with the rest. Catches a stop between the scan
+// and the save, after which the phone listed a device the next start knew nothing of.
+func TestAStopWaitsForTheDeviceBeingLinked(t *testing.T) {
+	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
+	pending, links := scanned(t, m, server, nil)
+	if !links {
+		t.Fatal("a code scanned in time links no device")
+	}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		m.Stop()
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("the bridge stopped with a device half linked")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, links := scanned(t, m, server, nil); links {
+		t.Error("a bridge that is stopping links another device")
+	}
+
+	m.handleEvent(pending.Session, &events.PairSuccess{ID: *pending.Session.Client.Store.ID})
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the bridge does not stop once the device is linked")
+	}
+	if mapped := rows(t, m, "bridge_sessions"); len(mapped) != 1 || mapped[0][0] != pending.Session.DeviceJID {
+		t.Errorf("the sessions saved are %v, want the one just paired", mapped)
+	}
+}
+
+// A bridge that stops lets a device it is logging out go first: one whose pairing could
+// not be saved, or the one a new pairing replaced. Catches the logout the end of the
+// process cut, and the phone listing a device no session holds.
+func TestAStopWaitsForALogout(t *testing.T) {
+	for _, saved := range []bool{false, true} {
+		m, _ := pullHarness(t)
+		m.ackedRetry, m.unlinkWait = []time.Duration{}, time.Millisecond
+		m.log = warnHook{Logger: waLog.Noop, warned: func(said string) {
+			if strings.HasPrefix(said, "Log out the device") {
+				time.Sleep(300 * time.Millisecond) // WhatsApp takes its time
+			}
+		}}
+		held := heldSession(t, m, "org", sealedNumber, 1)
+		device := linkedDevice(t, m.store, sealedNumber, 2)
+		stays := device.ID.String()
+		if !saved {
+			stays = held.DeviceJID
+			if _, err := m.store.DB.Exec(`create trigger refuse before insert on bridge_sessions
+				begin select raise(abort, 'refused'); end`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		session := &Session{Client: newClient(device, waLog.Noop), OrganizationID: "org", Delivery: deliveryPull, receiver: m.stream}
+		m.handleEvent(session, &events.PairSuccess{ID: *device.ID})
+		m.Stop()
+		if left := rows(t, m, "whatsmeow_device"); len(left) != 1 || left[0][0] != stays {
+			t.Errorf("saved %v: a stop leaves %d devices, want %s alone", saved, len(left), stays)
+		}
 	}
 }
 
