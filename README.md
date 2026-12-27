@@ -36,11 +36,12 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
     pulls or the bridge posts to it. Only an acknowledgement or the window takes
     anything out of it ([The stream](#the-stream)).
   - **Contract 1's push** (OpenBSP) keeps each batch in `bridge_outbox`. A lane
-    per session posts them oldest first, one at a time, retrying an outage on a
-    1 s → 1 min ladder for the window and a 500 for 5 minutes, while those behind
-    it go on; a 4xx is the receiver's final answer and is dropped. A batch has 30
-    seconds to be answered, and says at most 500 things (messages, receipts,
-    names) in 1 MB, so one the receiver never takes costs that and no more.
+    per session posts them oldest first, one at a time, retrying an outage or a
+    5xx on a 1 s → 1 min ladder for the window, a 500 for 5 minutes, while those
+    behind it go on; a 4xx is the receiver's final answer and is dropped, except
+    408 and 429. A batch has 30 seconds to be answered, and says at most 500
+    things (messages, names, each reader's receipt for each message) in 1 MB, so
+    one the receiver never takes costs that and no more.
 - **Files fit in memory** — a file is held whole while it is handled, so the
   ones handled at once, over every session, have room for 364 MB, each counted
   twice, and one that does not fit waits. The files carried (downloaded, sent, a
@@ -192,12 +193,16 @@ way it is posted to are v0.4.1's.
   its `read`, a group message's readers one by one, a person's name and their
   profile. Merge each into what you keep key by key, as deep as it goes, and never in
   place of the one before.
-- **No batch is larger than 500 things in 1 MB**, a thing being a message, a receipt or
-  a name. v0.4.1 posted the queue's messages as one batch, however many: a receiver
-  that could not get through it in 30 seconds was posted it again until the window
-  ended, and one that answered `500` for 5 minutes lost all of it. A longer queue now
-  comes as several batches, its messages first, and one that fails costs itself
-  alone. An ordinary one comes in one, as before.
+- **No batch is larger than 500 things in 1 MB**, a thing being a message, a name or one
+  reader's receipt for one message. v0.4.1 posted the queue's messages as one batch,
+  however many: a receiver that could not get through it in 30 seconds was posted it
+  again until the window ended, and one that answered `500` for 5 minutes lost all of
+  it. A longer queue now comes as several batches, its messages first, and one that
+  fails costs itself alone. An ordinary one comes in one, as before.
+- **Contract 1's push takes every 5xx for "later"** and posts the batch again until the
+  window ends, a `500` for 5 minutes as before. The ones it did not know dropped the
+  batch at once: a `546` among them, which is Supabase's for a function past its CPU or
+  its memory.
 - **A picture, a video, a document or a place with a bot's buttons under it comes as
   itself**, the choices on its content's `interactive`. Before, the buttons came alone
   and the picture was lost.

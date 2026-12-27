@@ -68,7 +68,8 @@ var (
 )
 
 // BATCH_LINES and BATCH_BYTES are the most one batch carries: how many things it says
-// (a message, a receipt, a name) and what they take as JSON. A receiver works through a
+// (a message, a name, one reader's receipt for one message: a big group's are what a
+// receiver takes longest over) and what they take as JSON. A receiver works through a
 // batch before it answers, and one it cannot get through in the time a post has fails
 // each time it is posted, then goes whole: what WhatsApp kept over a long outage has no
 // other bound. History's own batches (historyBatchSize) are well under it.
@@ -512,9 +513,13 @@ const (
 	// The receiver threw on it: a blip, or a batch it will never take.
 	faulted
 	// The batch never reached a receiver able to answer: the network, a timeout, a
-	// gateway with nothing behind it, a rate limit.
+	// gateway with nothing behind it, a rate limit, a host that stopped the receiver
+	// (Supabase answers 546 for a function past its CPU or its memory).
 	unreachable
 )
+
+// deliveryVerdict is what a post's answer says of its batch. Only a 4xx is about the
+// content. Every 5xx means later, whatever its number.
 
 func deliveryVerdict(err error) verdict {
 	if err == nil {
@@ -524,12 +529,12 @@ func deliveryVerdict(err error) verdict {
 	if !errors.As(err, &response) {
 		return unreachable
 	}
-	switch response.Status {
-	case http.StatusRequestTimeout, http.StatusTooManyRequests,
-		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return unreachable
-	case http.StatusInternalServerError:
+	switch status := response.Status; {
+	case status == http.StatusInternalServerError:
 		return faulted
+	case status > http.StatusInternalServerError,
+		status == http.StatusRequestTimeout, status == http.StatusTooManyRequests:
+		return unreachable
 	}
 	return refused
 }

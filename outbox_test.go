@@ -381,6 +381,8 @@ func TestDeliveryVerdict(t *testing.T) {
 		{&ResponseError{Status: http.StatusBadGateway}, unreachable},
 		{&ResponseError{Status: http.StatusServiceUnavailable}, unreachable},
 		{&ResponseError{Status: http.StatusGatewayTimeout}, unreachable},
+		{&ResponseError{Status: 546}, unreachable}, // a Supabase function past its CPU
+		{&ResponseError{Status: http.StatusNotImplemented}, unreachable},
 		{&ResponseError{Status: http.StatusInternalServerError}, faulted},
 		{&ResponseError{Status: http.StatusBadRequest}, refused},
 		{&ResponseError{Status: http.StatusUnauthorized}, refused},
