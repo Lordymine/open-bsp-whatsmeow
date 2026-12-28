@@ -276,9 +276,9 @@ one owner holds the account, and answer `409 ambiguous_session` once two do.
 | `error` | `reason`, `error` (text) | Start again |
 
 `GET /sessions/pending/{pairing}` answers the current state. A pairing that has
-not finished in 10 minutes is `error`, `reason: "timeout"`. `paired` and `error` are
-final: a code scanned in time counts, and one scanned after an `error` leaves no device
-on the account.
+not finished in 10 minutes, and on Telegram about a minute more, is `error`,
+`reason: "timeout"`. `paired` and `error` are final: a code scanned in time counts, and
+one scanned after an `error` leaves no device on the account.
 
 Where the platform sends a code (`pairing.steps` has `code`), a number has one pairing
 open at a time, since a number that is sent many codes is soon sent none. A `POST
@@ -312,14 +312,14 @@ logged.
 
 | `reason` | Platform | |
 |---|---|---|
-| `timeout` | both | 10 minutes passed, or the platform closed the pairing |
+| `timeout` | both | Its time passed, or the platform closed the pairing |
 | `phone_invalid` | both | The number is not one the platform knows |
 | `code_expired` | Telegram | Resend, or start again |
 | `email_code_unsupported` | Telegram | Telegram sent the code to the account's login email, which the bridge does not take |
 | `email_setup_required` | Telegram | Telegram asks this account to set a login email first; the bridge does not do that |
 | `payment_required` | Telegram | Telegram would only send the code by paid SMS |
 | `code_type_unsupported` | Telegram | A delivery a server cannot receive (Firebase SMS) |
-| `flood` | Telegram | `retry_after` says when a code can be asked again. Until then every pairing of the number, or by QR when it was one by QR, answers the same, and the platform is not asked |
+| `flood` | Telegram | `retry_after` says when a code can be asked again. Until then another pairing of the number, or by QR when it was one by QR, answers the same, and the platform is not asked. One whose code was scanned goes on |
 | `banned` | both | |
 | `rejected` | both | Anything else the platform refused, its words in `error`; also a pairing the bridge could not finish, or could not save, its store or its sealer out of reach, which it unlinks: a session the account had goes on |
 
@@ -1387,23 +1387,23 @@ operator chooses it:
   minutes. Its stream, rule and window are read and written as ever. It is
   never logged out, its keys never replaced: connecting without them would
   cost the session. Only its owner pairing the account again ends it, as any
-  pairing again does, and the bridge then forgets its device, which cannot be
-  logged out without its keys.
+  pairing again does. Its device cannot be logged out without its keys: open-bsp-gotd
+  does it at the first start that opens them, and open-bsp-whatsmeow forgets it.
 
 ### One process per store
 
 A Telegram session used by two processes at once is revoked for good
 (`AUTH_KEY_DUPLICATED`). So open-bsp-gotd takes an exclusive lock on its store
 before it opens any session, and holds it for its life: a Postgres advisory
-lock, or a lock file beside SQLite. A second process waits, answering
-`503 standby` to everything until it holds the lock. A deploy therefore stops
-the old process before the new one serves; the consumer's calls fail for a few
-seconds, then it hears the `disconnected` the old one wrote as it stopped, and
-`connected`. On Postgres a process that ended without letting the store go (it was
-killed, or its connection dropped) is given 10 seconds more, since it may be running
-still: it takes at most 6 to notice, and stops. One that was frozen for longer than
-that (its machine paused, its container stopped) stops the moment it wakes, without
-asking.
+lock, or a lock file beside SQLite. A second process waits until it holds the lock:
+on SQLite it listens on nothing meanwhile, and on Postgres it answers `503 standby` to
+everything. A deploy therefore stops the old process before the new one serves; the
+consumer's calls fail for a few seconds, then it hears the `disconnected` the old one
+wrote as it stopped, and `connected`. On Postgres a process that ended without letting
+the store go (it was killed, or its connection dropped) is given 10 seconds more, since
+it may be running still: it takes at most 6 to notice, and stops. One that was frozen for
+longer than that (its machine paused, its container stopped) stops the moment it wakes,
+without asking.
 
 open-bsp-whatsmeow holds a SQLite store the same way, and a second process listens
 only once it has the lock. On Postgres it takes none and tolerates the overlap: the old
