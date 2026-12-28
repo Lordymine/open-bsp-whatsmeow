@@ -32,20 +32,28 @@ running() { [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = 
 
 restarts() { docker inspect -f '{{.RestartCount}}' "$name" 2>/dev/null; }
 
-# The bridge listens once its store is open and its sessions are started, so any answer
-# says it is up. Then it has to stay up. One that ends is started again by Docker, over
-# and over: the first time is enough to know.
+# Asks the bridge for a path, with its token: the path, then curl's own options.
+ask() {
+  curl -s -H "Bridge-Contract: 2" -H @- "http://127.0.0.1:$port$1" "${@:2}" \
+    <<<"Authorization: Bearer $(setting BRIDGE_TOKEN)"
+}
+
+# The bridge is up once its store is open and its sessions are started. Until then it
+# answers nothing, or 503 standby (v0.6.0 on). Then it has to stay up. One that ends is
+# started again by Docker, over and over: the first time is enough to know.
 comes_up() {
   local first
   first=$(restarts) || return 1
   for _ in {1..60}; do
     running && [ "$(restarts)" = "$first" ] || return 1
-    if curl -s -m 2 -o /dev/null "http://127.0.0.1:$port/"; then
-      sleep 5
-      running && [ "$(restarts)" = "$first" ]
-      return
-    fi
-    sleep 1
+    case $(ask /capabilities -m 2 -o /dev/null -w '%{http_code}') in
+      000 | 503) sleep 1 ;;
+      *)
+        sleep 5
+        running && [ "$(restarts)" = "$first" ]
+        return
+        ;;
+    esac
   done
   return 1
 }
@@ -53,8 +61,7 @@ comes_up() {
 # "<connected> <all>" sessions; "0 0" from a version that does not list them (v0.3.0).
 sessions() {
   local list
-  list=$(curl -s -m 10 -H "Bridge-Contract: 2" -H @- "http://127.0.0.1:$port/sessions" \
-    <<<"Authorization: Bearer $(setting BRIDGE_TOKEN)") || true
+  list=$(ask /sessions -m 10) || true
   echo "$(grep -o '"connected":true' <<<"$list" | wc -l)" \
     "$(grep -o '"connected":' <<<"$list" | wc -l)"
 }
