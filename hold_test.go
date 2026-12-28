@@ -4,16 +4,22 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
@@ -261,6 +267,215 @@ func TestAHoldThatIsLostIsNotTakenWhileItsHolderStillRuns(t *testing.T) {
 		t.Errorf("a second process holds the store %s before the first knows it does not", knew.Sub(by))
 	}
 	first()
+}
+
+// pooler is a small Postgres pooler, before a server's sessions it opened itself. In session
+// mode each client keeps the one it was lent; in transaction mode it lends one for each
+// statement, or each transaction, the last it got back unless it goes by turns.
+type pooler struct {
+	bySession, byTurns atomic.Bool
+
+	mu   sync.Mutex
+	idle []*pgconn.PgConn
+}
+
+// newPooler is a pooler of as many sessions of the server at url, and the URL through it.
+func newPooler(t *testing.T, url string, sessions int) (*pooler, string) {
+	t.Helper()
+	p := &pooler{}
+	database, err := pgconn.ParseConfig(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	database.RuntimeParams["search_path"] = schemaName
+	for range sessions {
+		session, err := pgconn.ConnectConfig(context.Background(), database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { session.Close(context.Background()) })
+		p.idle = append(p.idle, session)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go p.serve(client)
+		}
+	}()
+	return p, fmt.Sprintf("postgres://%s@%s/%s?sslmode=disable", database.User, listener.Addr(), database.Database)
+}
+
+func (p *pooler) lend() *pgconn.PgConn {
+	for ; ; time.Sleep(time.Millisecond) {
+		p.mu.Lock()
+		if n := len(p.idle); n > 0 {
+			at := n - 1
+			if p.byTurns.Load() {
+				at = 0
+			}
+			session := p.idle[at]
+			p.idle = slices.Delete(p.idle, at, at+1)
+			p.mu.Unlock()
+			return session
+		}
+		p.mu.Unlock()
+	}
+}
+
+func (p *pooler) takeBack(session *pgconn.PgConn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.idle = append(p.idle, session)
+}
+
+func (p *pooler) serve(client net.Conn) {
+	defer client.Close()
+	ours := pgproto3.NewBackend(client, client)
+	if _, err := ours.ReceiveStartupMessage(); err != nil {
+		return
+	}
+	for _, hello := range []pgproto3.BackendMessage{
+		&pgproto3.AuthenticationOk{},
+		&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"},
+		&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"},
+		&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 1}},
+		&pgproto3.ReadyForQuery{TxStatus: 'I'},
+	} {
+		ours.Send(hello)
+	}
+	if ours.Flush() != nil {
+		return
+	}
+	var session *pgconn.PgConn
+	defer func() {
+		if session != nil {
+			p.takeBack(session)
+		}
+	}()
+	for {
+		asked, err := ours.Receive()
+		query, ok := asked.(*pgproto3.Query)
+		if err != nil || !ok { // what the bridge says is all in the simple protocol
+			return
+		}
+		if session == nil {
+			session = p.lend()
+		}
+		session.Frontend().Send(query)
+		if session.Frontend().Flush() != nil {
+			return
+		}
+		for ready := false; !ready; {
+			said, err := session.Frontend().Receive()
+			if err != nil {
+				return
+			}
+			ours.Send(said)
+			if end, ok := said.(*pgproto3.ReadyForQuery); ok {
+				ready = true
+				if end.TxStatus == 'I' && !p.bySession.Load() {
+					p.takeBack(session)
+					session = nil
+				}
+			}
+		}
+		if ours.Flush() != nil {
+			return
+		}
+	}
+}
+
+// A lock taken through a pooler in transaction mode is the pooler's. The bridge says so and
+// does not start: however the pooler lends its sessions, whether or not another process holds
+// the store, and leaving no lock there. In session mode it holds the store as with no pooler.
+// Catches a bridge that runs there beside another, and one that waits for ever, in standby,
+// for a lock its own last run left with the pooler.
+func TestAPoolerInTransactionModeIsRefused(t *testing.T) {
+	server := os.Getenv(testPostgresEnv)
+	if server == "" {
+		t.Skip(testPostgresEnv + " is unset")
+	}
+	holdsOften(t)
+	url := freshDatabase(t, server)
+	kept := func() { t.Error("the hold is lost") }
+	admin, err := sql.Open("pgx", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	refused := func(when string) {
+		t.Helper()
+		for _, sessions := range []int{1, 2, 3, 7} {
+			for _, byTurns := range []bool{false, true} {
+				p, through := newPooler(t, url, sessions)
+				p.byTurns.Store(byTurns)
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_, err := holdStore(ctx, through, waLog.Noop, func() {})
+				cancel()
+				if !errors.Is(err, errPooled) {
+					t.Fatalf("%s, a pooler of %d, by turns %v: %v", when, sessions, byTurns, err)
+				}
+			}
+		}
+	}
+
+	refused("nobody holding it")
+	locks := -1
+	if err := admin.QueryRow(`select count(*) from pg_locks where locktype = 'advisory'
+		and database = (select oid from pg_database where datname = current_database())`).Scan(&locks); err != nil || locks != 0 {
+		t.Errorf("refused, it leaves %d locks with the pooler: %v", locks, err)
+	}
+
+	p, through := newPooler(t, url, 3)
+	p.bySession.Store(true)
+	release, err := holdStore(context.Background(), through, waLog.Noop, kept)
+	if err != nil {
+		t.Fatalf("in session mode: %v", err)
+	}
+	refused("another process holding it")
+	release()
+}
+
+// The connection the store is held on is asked whose session it is, and not only whether it
+// answers: one the server's side of was changed for another holds nothing. Catches a bridge
+// that goes on without its lock behind a pooler, which answers for a session that is gone.
+func TestAHoldBehindAnotherSessionIsLost(t *testing.T) {
+	server := os.Getenv(testPostgresEnv)
+	if server == "" {
+		t.Skip(testPostgresEnv + " is unset")
+	}
+	check := HOLD_CHECK
+	t.Cleanup(func() { HOLD_CHECK = check })
+	HOLD_CHECK = 20 * time.Millisecond
+
+	p, through := newPooler(t, freshDatabase(t, server), 3)
+	p.bySession.Store(true)
+	p.byTurns.Store(true)
+	lost := make(chan struct{})
+	release, err := holdStore(context.Background(), through, waLog.Noop, func() { close(lost) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-lost:
+		t.Fatal("in session mode the hold is lost")
+	case <-time.After(10 * HOLD_CHECK):
+	}
+	p.bySession.Store(false)
+	select {
+	case <-lost:
+	case <-time.After(10 * time.Second):
+		t.Error("another session answers its connection, and it goes on")
+	}
+	release()
 }
 
 // The store's files are for the bridge's own user to read, though its umask lets everyone:

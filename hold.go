@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
@@ -112,26 +113,29 @@ var (
 // the bridge's name and the search_path it runs on, on a connection kept for the
 // process's life. Postgres lets the lock go when that connection ends, so the
 // connection is checked, and lost is called the moment it fails. bridge_hold says
-// whether the last holder let go itself, its clients closed. A pooler in
-// transaction mode hands each statement to another server session, where no
-// session lock holds: the store needs a direct connection, or a pooler in
-// session mode.
+// whether the last holder let go itself, its clients closed.
 func holdAdvisory(ctx context.Context, databaseURL string, log waLog.Logger, lost func()) (release func(), err error) {
 	every, answer, grace := HOLD_CHECK, HOLD_ANSWER, HOLD_GRACE
 	db, err := postgresPool(databaseURL)
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxIdleConns(0) // the hold's connection, and no other once it is checked
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-	err = waitForHold(ctx, log, func() (held bool, err error) {
-		err = conn.QueryRowContext(ctx,
-			`select pg_try_advisory_lock(hashtext('open-bsp-whatsmeow'), hashtext(current_setting('search_path')))`).Scan(&held)
-		return held, err
-	})
+	var holder int // the server's session the lock is of
+	err = refusePooled(ctx, db, conn)
+	if err == nil {
+		err = waitForHold(ctx, log, func() (held bool, err error) {
+			err = conn.QueryRowContext(ctx, `
+				select pg_try_advisory_lock(hashtext('open-bsp-whatsmeow'), hashtext(current_setting('search_path'))),
+					pg_backend_pid()`).Scan(&held, &holder)
+			return held, err
+		})
+	}
 	if err != nil {
 		conn.Close()
 		db.Close()
@@ -155,7 +159,11 @@ func holdAdvisory(ctx context.Context, databaseURL string, log waLog.Logger, los
 		if err := watchHold(done, every, grace-every, time.Now, func() error {
 			check, cancel := context.WithTimeout(context.Background(), answer)
 			defer cancel()
-			return conn.PingContext(check)
+			session, err := serverSession(check, conn)
+			if err == nil && session != holder {
+				err = errors.New("another session of the server's answers its connection")
+			}
+			return err
 		}); err != nil {
 			log.Errorf("The hold on the store is gone: %v", err)
 			lost()
@@ -167,6 +175,50 @@ func holdAdvisory(ctx context.Context, databaseURL string, log waLog.Logger, los
 		_, _ = conn.ExecContext(context.Background(), `update bridge_hold set released = true`)
 		letGo()
 	}, nil
+}
+
+// errPooled is why a store behind a pooler in transaction mode is refused.
+var errPooled = errors.New("DATABASE_URL goes through a pooler in transaction mode, where no lock on the store holds, " +
+	"so a second bridge could run beside this one: connect to Postgres directly, or through a pooler in session mode")
+
+// refusePooled answers errPooled when conn, one of db's, is not one session of the server's
+// for as long as it is open. A pooler in transaction mode lends a session for each
+// statement: a lock taken there stays with the pooler, held by nobody who runs, or by
+// whoever asks next. So it is found out before any lock is asked for. A session of conn's
+// own answers it each time, and never another connection open beside it. A pooler that
+// lends the last session it got back lends conn's to the other; one that lends the oldest
+// lends conn another the second time, or its only one to both. It is asked over again for
+// a pool that others use meanwhile.
+func refusePooled(ctx context.Context, db *sql.DB, conn *sql.Conn) error {
+	other, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer other.Close()
+	own := 0
+	for range 5 {
+		for _, asked := range []*sql.Conn{conn, conn, other} {
+			session, err := serverSession(ctx, asked)
+			if err != nil {
+				return err
+			}
+			if own == 0 {
+				own = session
+			}
+			if (session == own) != (asked == conn) {
+				return errPooled
+			}
+		}
+	}
+	return nil
+}
+
+// serverSession is the server's session that answers conn, by its process id. It is asked
+// with no prepared statement, whatever the DSN says: behind a pooler in transaction mode
+// one may fail as such.
+func serverSession(ctx context.Context, conn *sql.Conn) (pid int, err error) {
+	err = conn.QueryRowContext(ctx, `select pg_backend_pid()`, pgx.QueryExecModeSimpleProtocol).Scan(&pid)
+	return pid, err
 }
 
 // markHeld writes in the store that this process holds it, once the last one that did has
