@@ -550,19 +550,20 @@ func (s *Store) SavePairing(ctx context.Context, m SessionMapping, replaced stri
 		return err
 	}
 	defer tx.Rollback()
+	if err := heldOn(ctx, tx, m.DeviceJID); err != nil {
+		return err
+	}
 	if replaced != "" {
 		if _, err := tx.ExecContext(ctx, `delete from bridge_sessions where device_jid = $1`, replaced); err != nil {
 			return err
 		}
+	}
+	if replaced != "" && replaced != m.DeviceJID { // WhatsApp may give the new device the old one's JID
 		if err := markUnheldOn(ctx, tx, replaced, m.OrganizationID); err != nil {
 			return err
 		}
 	}
 	if err := saveMappingOn(ctx, tx, m); err != nil {
-		return err
-	}
-	// last, since WhatsApp may have given the new device the JID of the old one
-	if _, err := tx.ExecContext(ctx, `delete from bridge_unheld where device_jid = $1`, m.DeviceJID); err != nil {
 		return err
 	}
 	if m.Delivery == deliveryPull {

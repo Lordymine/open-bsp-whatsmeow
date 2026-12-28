@@ -299,6 +299,54 @@ func TestTheNextStartLogsOutWhatNoSessionHolds(t *testing.T) {
 	})
 }
 
+// A bridge that starts while another one pairs, as two may on Postgres, finds the device
+// before its session is saved. It logs out none that has a session by then, and one it is
+// logging out is no pairing's any more. Catches the logout of a device just paired, and a
+// pairing that says paired for one that is gone.
+func TestADevicePairedMeanwhileIsNotLoggedOut(t *testing.T) {
+	for _, first := range []string{"the pairing", "the logout"} {
+		t.Run(first+" is first", func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, newStore func() string) {
+				sealer := &fileSealer{path: writeKey(t, t.TempDir(), "a")}
+				path := newStore()
+				pairs, _ := startedBridge(t, path, sealer, time.Hour, func(m *Manager) { logsOut(m) })
+				pairs.ackedRetry = []time.Duration{}
+				pairing := sealedPairing(t, pairs, "org", 1, nil)
+				device := *pairing.Client.Store.ID
+				if !pairs.mayLink(pairing.Pending, device) {
+					t.Fatal("a code scanned in time links no device")
+				}
+				saved := func() { pairs.handleEvent(pairing, &events.PairSuccess{ID: device}) }
+
+				var asked func() []string
+				starts, _ := startedBridge(t, path, sealer, time.Hour, func(m *Manager) {
+					asked = logsOut(m)
+					if first == "the pairing" {
+						m.connect = func(*Session) error { saved(); return nil }
+						return
+					}
+					wire := m.wire
+					m.wire = func(session *Session) waWire { saved(); return wire(session) }
+				})
+				starts.unlinking.Wait()
+				pairs.unlinking.Wait()
+
+				state := pairing.Pending.state()
+				sessions, devices := len(rows(t, pairs, "bridge_sessions")), len(rows(t, pairs, "whatsmeow_device"))
+				if first == "the pairing" {
+					if state.Status != "paired" || len(asked()) != 0 || sessions != 1 || devices != 1 {
+						t.Errorf("the pairing is %+v, with %v logged out, %d session(s) and %d device(s)", state, asked(), sessions, devices)
+					}
+					return
+				}
+				if state.Status != "error" || state.Reason != pairRejected || len(asked()) != 1 || sessions != 0 || devices != 0 {
+					t.Errorf("the pairing is %+v, with %v logged out, %d session(s) and %d device(s)", state, asked(), sessions, devices)
+				}
+			})
+		})
+	}
+}
+
 // A device is written down before it is linked, or it is not: a store that cannot take
 // it would not take its session. Catches one linked with nothing to say whose it is.
 func TestADeviceThatCannotBeWrittenDownIsNotLinked(t *testing.T) {

@@ -1418,8 +1418,12 @@ func (m *Manager) forgetLocked(ctx context.Context, old *Session) {
 // yet, which cannot. One that does not reach WhatsApp stays, nothing running it, and the
 // next start tries again (unheld.go).
 func (m *Manager) unlink(session *Session) {
-	device := session.Client.Store.ID
 	session.Client.WaitForConnection(m.unlinkWithin())
+	m.logOut(session)
+}
+
+func (m *Manager) logOut(session *Session) {
+	device := session.Client.Store.ID
 	ctx, cancel := context.WithTimeout(context.Background(), m.unlinkWithin())
 	defer cancel()
 	err := m.wireOf(session).Logout(ctx)
