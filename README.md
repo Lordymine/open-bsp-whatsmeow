@@ -171,7 +171,8 @@ they rely on the disk's own encryption.
 ## Upgrading to v0.6.0
 
 v0.6.0 opens a v0.5.0 store as it is, sealed or not, and every session goes on from
-where it was.
+where it was. It serves contract 2.2, whose additions API.md lists
+([Since 2.1](API.md#since-21)).
 
 **On Postgres, look at `DATABASE_URL` first.** The bridge holds its store with a lock
 that belongs to one connection, so it has to connect directly, or through a pooler in
@@ -193,6 +194,23 @@ way to the old address holds it back; a call given up on may be made again.
 
 **A session says when it was paired**, in `paired_at`, and `null` when a version before
 this one paired it.
+
+**An account makes channels once its owner has accepted WhatsApp's terms for them**, on
+the phone. Until then WhatsApp refuses to make one, and the answer is its refusal: the
+bridge accepts nothing in the owner's name.
+
+## Going back from v0.6.0 to v0.5.0
+
+Stop one and start the other: v0.5.0 opens the store as it is, sealed or not, no number
+is paired again, and v0.6.0 takes the store up again later. Meanwhile:
+
+- **A number that was moved stays moved**, to its stream and to the address it named
+  last. What its old address was still owed is posted there.
+- **A post holds 20 items** whatever the session's `limit` says, which v0.6.0 finds as it
+  was. A consumer that asked for fewer because it can take no more is better off pulling
+  meanwhile.
+- **A number paired there says `paired_at: null`**, in v0.6.0 too.
+- **On Postgres nothing keeps two processes apart**: stop v0.6.0 first.
 
 ## Upgrading to v0.5.0
 
@@ -658,7 +676,8 @@ it (canonical digits; absent when WhatsApp itself did, and on the account's own
   [{address, name, type}]` (`parent_group`, `sub_group`, `sibling_group`);
   `picture: "set" | "removed"`; `unknown: [tag]`, a change whatsmeow could not
   read. The account's own arrival is one too: added to a group, it alone
-  joined; a group made with it in, created, `by` its creator.
+  joined; a group made with it in, created, `by` its creator. So is a channel the
+  account made, through the bridge or on its phone: created, `by` the account.
 - A direct chat's `disappearing` timer, by whoever set it.
 - `pinned`: a message pinned for everyone in the chat (`false`, unpinned),
   `message` its external id, `until` when the pin lapses, `by` who pinned it.

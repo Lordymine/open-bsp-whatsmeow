@@ -36,6 +36,26 @@ type fakeWire struct {
 	patch  func() error                             // of the address book
 	logout func() error                             // of the device
 	down   bool                                     // no link
+
+	// a channel made and read, and what is at a path on the media servers
+	createChannel func(name string) (*types.NewsletterMetadata, error)
+	channel       func(types.JID) (*types.NewsletterMetadata, error)
+	path          func(string) ([]byte, error)
+}
+
+func (f *fakeWire) CreateNewsletter(_ context.Context, params whatsmeow.CreateNewsletterParams) (*types.NewsletterMetadata, error) {
+	f.count("CreateNewsletter")
+	return f.createChannel(params.Name)
+}
+
+func (f *fakeWire) GetNewsletterInfo(_ context.Context, jid types.JID) (*types.NewsletterMetadata, error) {
+	f.count("GetNewsletterInfo")
+	return f.channel(jid)
+}
+
+func (f *fakeWire) DownloadMediaWithOnlyPath(_ context.Context, path string) ([]byte, error) {
+	f.count("DownloadMediaWithOnlyPath")
+	return f.path(path)
 }
 
 func (f *fakeWire) Logout(context.Context) error {
@@ -330,7 +350,7 @@ func TestMembersCarryRolesAndNoJoinDate(t *testing.T) {
 		seat := func(number string) types.GroupParticipant {
 			return types.GroupParticipant{JID: types.NewJID(number, types.DefaultUserServer)}
 		}
-		creator, admin, member := seat("5491100000200"), seat("5491100000300"), seat("5491100000400")
+		creator, admin, member := seat("5491100000200"), seat("5491100000300"), seat(types.MetaAIJID.User)
 		creator.IsSuperAdmin, creator.IsAdmin, admin.IsAdmin = true, true, true
 		return &types.GroupInfo{JID: jid, GroupName: types.GroupName{Name: "Suppliers"},
 			Participants: []types.GroupParticipant{creator, admin, member}, ParticipantCount: count}, nil
@@ -358,6 +378,12 @@ func TestMembersCarryRolesAndNoJoinDate(t *testing.T) {
 			if _, says := member[key]; says {
 				t.Errorf("seat %d says %s: %v", i, key, member)
 			}
+		}
+	}
+
+	for i, bot := range []any{nil, nil, true} {
+		if answer.Members[i]["bot"] != bot {
+			t.Errorf("seat %d says bot %v, want %v", i, answer.Members[i]["bot"], bot)
 		}
 	}
 
@@ -427,5 +453,102 @@ func TestAPictureIsItsBytesOrNoPicture(t *testing.T) {
 	resp, data = contractCall(t, server, http.MethodGet, base+hidden.User+"/picture", "", "")
 	if code, _ := refusalOf(t, data); resp.StatusCode != http.StatusNotFound || code != "no_picture" {
 		t.Errorf("a hidden picture: %d %s", resp.StatusCode, data)
+	}
+}
+
+// A group's picture and a channel's come as a person's do: a community's is asked for as
+// one, and a channel's is where its facts say, off its link or off its path on the media
+// servers. One with none says no_picture, a chat the account is not in, or a channel it
+// only follows, unknown_chat, and a direct chat, whose picture is its person's, invalid.
+// Catches a community's picture asked for as a group's, which WhatsApp does not answer, a
+// channel's that comes with no link read as none, and a group with none read as one the
+// account is not in.
+func TestAChatsPictureIsItsBytesOrNoPicture(t *testing.T) {
+	jpeg := func(what string) []byte { return []byte("\xff\xd8\xff\xe0 " + what) }
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write(jpeg(r.URL.Path))
+	}))
+	defer cdn.Close()
+	groupID := func(user string) types.JID { return types.NewJID(user, types.GroupServer) }
+	channelID := func(user string) types.JID { return types.NewJID(user, types.NewsletterServer) }
+	group, community, bare, gone := groupID("120363000000000041"), groupID("120363000000000042"),
+		groupID("120363000000000043"), groupID("120363000000000044")
+	linked, pathed, plain, followed, none := channelID("120363400000000041"), channelID("120363400000000042"),
+		channelID("120363400000000043"), channelID("120363400000000044"), channelID("120363400000000045")
+	noQuery := &whatsmeow.IQError{Code: http.StatusNotFound, Text: "item-not-found"}
+	wire := &fakeWire{
+		groupInfo: func(jid types.JID) (*types.GroupInfo, error) {
+			if jid == gone {
+				return nil, fmt.Errorf("%w: %w", whatsmeow.ErrGroupNotFound, noQuery)
+			}
+			return &types.GroupInfo{JID: jid, GroupParent: types.GroupParent{IsParent: jid == community}}, nil
+		},
+		picture: func(jid types.JID, params *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error) {
+			if jid == bare || params.IsCommunity != (jid == community) {
+				return nil, fmt.Errorf("%w: %w", whatsmeow.ErrProfilePictureNotSet, noQuery) // as the library says it
+			}
+			size := "large"
+			if params.Preview {
+				size = "small"
+			}
+			return &types.ProfilePictureInfo{URL: cdn.URL + "/" + jid.User + "/" + size, ID: "1734411283"}, nil
+		},
+		channel: func(jid types.JID) (*types.NewsletterMetadata, error) {
+			meta := channelMeta(types.NewsletterRoleOwner)
+			meta.ID = jid
+			switch jid {
+			case linked:
+				meta.ThreadMeta.Preview = types.ProfilePictureInfo{URL: cdn.URL + "/channel/small", ID: "77"}
+				meta.ThreadMeta.Picture = &types.ProfilePictureInfo{URL: cdn.URL + "/channel/large", ID: "77"}
+			case pathed, followed:
+				meta.ThreadMeta.Preview = types.ProfilePictureInfo{DirectPath: "/v/small", ID: "78"}
+				meta.ThreadMeta.Picture = &types.ProfilePictureInfo{DirectPath: "/v/large", ID: "78"}
+			case none:
+				return nil, types.GraphQLErrors{{Extensions: types.GraphQLErrorExtensions{ErrorCode: http.StatusNotFound}}}
+			}
+			if jid == followed {
+				meta.ViewerMeta.Role = types.NewsletterRoleSubscriber
+			}
+			return meta, nil
+		},
+		path: func(path string) ([]byte, error) { return jpeg(path), nil },
+	}
+	_, session, server, _ := readServer(t, wire)
+	base := "/sessions/" + session.key().String() + "/chats/"
+
+	for _, c := range []struct{ chat, want, id string }{
+		{group.String() + "/picture", "/120363000000000041/small", "1734411283"},
+		{group.String() + "/picture?size=large", "/120363000000000041/large", "1734411283"},
+		{community.String() + "/picture", "/120363000000000042/small", "1734411283"},
+		{linked.String() + "/picture", "/channel/small", "77"},
+		{linked.String() + "/picture?size=large", "/channel/large", "77"},
+		{pathed.String() + "/picture?size=small", "/v/small", "78"},
+		{pathed.String() + "/picture?size=large", "/v/large", "78"},
+	} {
+		resp, data := contractCall(t, server, http.MethodGet, base+c.chat, "", "")
+		if resp.StatusCode != http.StatusOK || string(data) != string(jpeg(c.want)) || resp.Header.Get("Picture-Id") != c.id ||
+			resp.Header.Get("Content-Type") != "image/jpeg" {
+			t.Errorf("%s: %d %q, Picture-Id %q", c.chat, resp.StatusCode, data, resp.Header.Get("Picture-Id"))
+		}
+	}
+	for _, c := range []struct {
+		chat   string
+		status int
+		code   string
+	}{
+		{bare.String() + "/picture", http.StatusNotFound, "no_picture"},
+		{plain.String() + "/picture", http.StatusNotFound, "no_picture"},
+		{plain.String() + "/picture?size=large", http.StatusNotFound, "no_picture"},
+		{gone.String() + "/picture", http.StatusNotFound, "unknown_chat"},
+		{followed.String() + "/picture", http.StatusNotFound, "unknown_chat"},
+		{none.String() + "/picture", http.StatusNotFound, "unknown_chat"},
+		{anaJID.User + "/picture", http.StatusUnprocessableEntity, "invalid"},
+		{group.String() + "/picture?size=huge", http.StatusBadRequest, "bad_request"},
+	} {
+		resp, data := contractCall(t, server, http.MethodGet, base+c.chat, "", "")
+		if code, _ := refusalOf(t, data); resp.StatusCode != c.status || code != c.code {
+			t.Errorf("%s: %d %s, want %d %s", c.chat, resp.StatusCode, data, c.status, c.code)
+		}
 	}
 }

@@ -144,16 +144,18 @@ func (l *line) wait() (through func()) {
 // way, and what a device hears while its pairing is being saved would be no one's.
 func (m *Manager) handleEvent(session *Session, evt any) bool {
 	defer session.events.wait()()
-	session.handing.RLock()
-	defer session.handing.RUnlock()
-	handled := m.handled(session, evt)
+	handled := m.heard(session, evt)
 	if !handled {
 		m.owesRedelivery(session)
 	}
 	return handled
 }
 
-func (m *Manager) handled(session *Session, evt any) bool {
+// heard handles an event now, whatever is before it in the session's line: one that is the
+// answer to a consumer's call, which is not to wait for a file on its way.
+func (m *Manager) heard(session *Session, evt any) bool {
+	session.handing.RLock()
+	defer session.handing.RUnlock()
 	err := m.handleSafely(session, evt)
 	message, ok := evt.(*events.Message)
 	if !ok {
@@ -254,9 +256,10 @@ func (m *Manager) uncountTry(session, id string) {
 
 // ACKED_RETRY is the wait before each try again of an event WhatsApp was told
 // of before the handler ran: a receipt, a group's notification (its change, the
-// account joining it, its picture), a call, a change to the account's view of a
-// chat (app state) and a block. Nothing brings one back once the handler gives
-// up, so it is tried again here, briefly, on the event loop.
+// account joining it, its picture), a channel the account came into, a call, a
+// change to the account's view of a chat (app state) and a block. Nothing brings
+// one back once the handler gives up, so it is tried again here, briefly, on the
+// event loop.
 var ACKED_RETRY = []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 2 * time.Second}
 
 // ackedBefore answers whether whatsmeow acknowledges evt to WhatsApp whatever
@@ -278,6 +281,8 @@ func (m *Manager) ackedBefore(session *Session, evt any) (lost loss, acked bool)
 		at, chat = v.Timestamp, v.JID.ToNonAD().String()
 	case *events.JoinedGroup:
 		at, chat = v.GroupCreated, v.JID.ToNonAD().String()
+	case *events.NewsletterJoin:
+		at, chat = v.ThreadMeta.CreationTime.Time, v.ID.ToNonAD().String()
 	case *events.Picture:
 		if v.JID.Server != types.GroupServer {
 			return lost, false // a person's: a profile read again, no line of any chat

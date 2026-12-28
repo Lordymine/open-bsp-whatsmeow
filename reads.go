@@ -238,13 +238,8 @@ func (s *Server) handlePersonPicture(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	preview := true
-	switch size := r.URL.Query().Get("size"); size {
-	case "", "small":
-	case "large":
-		preview = false
-	default:
-		apiError(w, r, http.StatusBadRequest, "", fmt.Sprintf("size %q is small or large", size), nil)
+	preview, ok := pictureSize(w, r)
+	if !ok {
 		return
 	}
 	_, jid, known, err := s.manager.resolvePeer(r.Context(), session, peer, s.manager.askOnWhatsApp(session))
@@ -256,22 +251,106 @@ func (s *Server) handlePersonPicture(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusNotFound, "unknown_peer", r.PathValue("peer")+" is not on WhatsApp", nil)
 		return
 	}
-	var info *types.ProfilePictureInfo
-	err = s.manager.limited(r.Context(), session, familyPicture, 0, func() (err error) {
-		info, err = s.manager.wireOf(session).GetProfilePictureInfo(r.Context(), jid,
-			&whatsmeow.GetProfilePictureParams{Preview: preview})
-		return err
-	})
-	if errors.Is(err, whatsmeow.ErrProfilePictureNotSet) || errors.Is(err, whatsmeow.ErrProfilePictureUnauthorized) ||
-		(err == nil && (info == nil || info.URL == "")) {
-		apiError(w, r, http.StatusNotFound, "no_picture", "no picture the account may see", nil)
+	info, err := s.manager.askPicture(r.Context(), session, jid, &whatsmeow.GetProfilePictureParams{Preview: preview})
+	s.servePicture(w, r, session, info, err)
+}
+
+// handleChatPicture is GET /sessions/{session}/chats/{chat}/picture: a group's or a
+// channel's, as a person's.
+func (s *Server) handleChatPicture(w http.ResponseWriter, r *http.Request) {
+	session := s.readSession(w, r, true)
+	if session == nil {
 		return
 	}
+	preview, ok := pictureSize(w, r)
+	if !ok {
+		return
+	}
+	address, jid, kind, ok := chatOf(w, r, session)
+	if !ok {
+		return
+	}
+	if kind != chatGroup && kind != chatChannel {
+		apiError(w, r, http.StatusUnprocessableEntity, "invalid",
+			address+" is no group and no channel: a person's picture is /people/{peer}/picture", nil)
+		return
+	}
+	info, err := s.manager.chatPicture(r.Context(), session, jid, preview)
+	if notInGroup(err) {
+		apiError(w, r, http.StatusNotFound, "unknown_chat", "the account is in no chat "+address, nil)
+		return
+	}
+	s.servePicture(w, r, session, info, err)
+}
+
+// pictureSize reads ?size=: small, the thumbnail, unless it says large.
+func pictureSize(w http.ResponseWriter, r *http.Request) (preview, ok bool) {
+	switch size := r.URL.Query().Get("size"); size {
+	case "", "small":
+		return true, true
+	case "large":
+		return false, true
+	default:
+		apiError(w, r, http.StatusBadRequest, "", fmt.Sprintf("size %q is small or large", size), nil)
+		return false, false
+	}
+}
+
+// askPicture asks WhatsApp for the picture of a person or a group, nil when there is none
+// or it is hidden from the account.
+func (m *Manager) askPicture(ctx context.Context, session *Session, jid types.JID, params *whatsmeow.GetProfilePictureParams) (info *types.ProfilePictureInfo, err error) {
+	err = m.limited(ctx, session, familyPicture, 0, func() (err error) {
+		info, err = m.wireOf(session).GetProfilePictureInfo(ctx, jid, params)
+		return err
+	})
+	if errors.Is(err, whatsmeow.ErrProfilePictureNotSet) || errors.Is(err, whatsmeow.ErrProfilePictureUnauthorized) {
+		return nil, nil
+	}
+	return info, err
+}
+
+// chatPicture asks WhatsApp for the picture of a group, or of a channel the account runs,
+// whose own facts tell of it. A community's is asked for as one, so a group whose facts
+// are not known is read first.
+func (m *Manager) chatPicture(ctx context.Context, session *Session, jid types.JID, preview bool) (*types.ProfilePictureInfo, error) {
+	if isChannel(jid) {
+		var meta *types.NewsletterMetadata
+		if err := m.limited(ctx, session, familyPicture, 0, func() (err error) {
+			meta, err = m.wireOf(session).GetNewsletterInfo(ctx, jid)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		switch {
+		case meta == nil || !channelOf(meta).runs:
+			return nil, whatsmeow.ErrNotInGroup // one it only follows is no chat of its
+		case preview:
+			return &meta.ThreadMeta.Preview, nil
+		}
+		return meta.ThreadMeta.Picture, nil
+	}
+	facts, known := session.cachedGroup(jid.String())
+	if !known {
+		info, err := m.groupInfoOf(ctx, session, jid)
+		if err != nil {
+			return nil, err
+		}
+		facts = session.noteGroup(info, ownUsers(session)...)
+	}
+	return m.askPicture(ctx, session, jid, &whatsmeow.GetProfilePictureParams{Preview: preview, IsCommunity: facts.community})
+}
+
+// servePicture answers the bytes of the picture WhatsApp told of, with its id.
+func (s *Server) servePicture(w http.ResponseWriter, r *http.Request, session *Session, info *types.ProfilePictureInfo, err error) {
 	if err != nil {
 		callFailed(w, r, err)
 		return
 	}
-	data, mimeType, held, err := downloadPicture(r.Context(), info.URL, readBudget)
+	if info == nil || info.URL == "" && info.DirectPath == "" {
+		apiError(w, r, http.StatusNotFound, "no_picture", "no picture the account may see", nil)
+		return
+	}
+	data, mimeType, held, err := s.manager.readPicture(r.Context(), session, info, readBudget)
 	defer held.leave()
 	if err != nil {
 		apiError(w, r, http.StatusServiceUnavailable, "", "picture: "+err.Error(), nil)
@@ -285,11 +364,13 @@ func (s *Server) handlePersonPicture(w http.ResponseWriter, r *http.Request) {
 }
 
 // memberAnswer is one seat of a group: the person, the name the account has for
-// them, and their role. WhatsApp says neither when they joined nor who asked
+// them, and their role. Bot is WhatsApp's own assistant: of any other, WhatsApp does
+// not say whether it answers by itself. Nor does it say when they joined, or who asked
 // them in.
 type memberAnswer struct {
 	Address string `json:"address"`
 	Name    string `json:"name,omitempty"`
+	Bot     bool   `json:"bot,omitempty"`
 	Role    string `json:"role"`
 }
 
@@ -335,7 +416,8 @@ func (s *Server) handleMembers(w http.ResponseWriter, r *http.Request) {
 	members := make([]memberAnswer, 0, len(info.Participants))
 	for _, p := range info.Participants {
 		person := personOf(session, p.JID, p.PhoneNumber, p.DisplayName)
-		members = append(members, memberAnswer{Address: person.Address, Name: person.Name, Role: roleOf(p)})
+		members = append(members, memberAnswer{Address: person.Address, Name: person.Name,
+			Bot: p.JID.IsBot() || p.PhoneNumber.IsBot(), Role: roleOf(p)})
 	}
 	writeJSON(w, map[string]any{
 		"members":     members,

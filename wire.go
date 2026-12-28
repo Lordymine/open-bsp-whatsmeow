@@ -29,6 +29,12 @@ type waWire interface {
 	SetGroupName(ctx context.Context, jid types.JID, name string) error
 	LeaveGroup(ctx context.Context, jid types.JID) error
 	UpdateGroupParticipants(ctx context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantChange) ([]types.GroupParticipant, error)
+
+	// a channel, made and read (chatlist.go), and its picture, of which WhatsApp says
+	// where it is on the media servers and no more
+	CreateNewsletter(ctx context.Context, params whatsmeow.CreateNewsletterParams) (*types.NewsletterMetadata, error)
+	GetNewsletterInfo(ctx context.Context, jid types.JID) (*types.NewsletterMetadata, error)
+	DownloadMediaWithOnlyPath(ctx context.Context, directPath string) ([]byte, error)
 }
 
 // hasWire is whether the session has a way to WhatsApp at all: a test's, or a

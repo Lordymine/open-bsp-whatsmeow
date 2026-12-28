@@ -320,12 +320,9 @@ func transientSendError(err error) bool {
 	if errors.As(err, &disconnected) {
 		return true
 	}
-	var iq *whatsmeow.IQError
-	if errors.As(err, &iq) {
-		switch iq.Code {
-		case 419, 429, 500, 503, 530: // resource-limit, rate-overlimit, server errors
-			return true
-		}
+	switch code, _ := refusal(err); code {
+	case 419, 429, 500, 503, 530: // resource-limit, rate-overlimit, server errors
+		return true
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr)

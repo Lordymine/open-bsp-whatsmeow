@@ -35,6 +35,7 @@ import (
 // groupRequest is the body of a create, a rename, an add and a removal: the
 // fields each takes, the rest ignored.
 type groupRequest struct {
+	Kind    string   `json:"kind"` // what contract 2 makes: a group, or a channel
 	Name    string   `json:"name"`
 	Members []string `json:"members"`
 }
@@ -58,18 +59,20 @@ type groupView struct {
 
 // groupFacts is what every line of a group says of it: how many are in it,
 // whether the account is an admin or super-admin there, and the JID of the
-// community it belongs to ("" when none).
+// community it belongs to ("" when none). And whether it is itself a community,
+// whose picture is asked for in another way.
 type groupFacts struct {
-	members int
-	admin   bool
-	parent  string
+	members   int
+	admin     bool
+	parent    string
+	community bool
 }
 
 // factsOf reads a group's facts off its info. own names the account by the user
 // part of each JID it goes by, number and LID. WhatsApp counts a big group's
 // members in its size and may list only some of them, its admins among them.
 func factsOf(info *types.GroupInfo, own ...string) groupFacts {
-	facts := groupFacts{members: max(info.ParticipantCount, len(info.Participants))}
+	facts := groupFacts{members: max(info.ParticipantCount, len(info.Participants)), community: info.IsParent}
 	for _, p := range info.Participants {
 		if (p.IsAdmin || p.IsSuperAdmin) && isOwn(p, own) {
 			facts.admin = true

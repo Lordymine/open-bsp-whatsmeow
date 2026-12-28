@@ -18,8 +18,8 @@ import (
 const (
 	contractHeader = "Bridge-Contract"
 	// What every response says: the highest contract the bridge serves.
-	contractServed = "2.1"
-	bridgeVersion  = "0.5.0"
+	contractServed = "2.2"
+	bridgeVersion  = "0.6.0"
 )
 
 // contractsServed are the majors a request may name.
@@ -220,8 +220,9 @@ func (s *Server) capabilities() map[string]any {
 		"pairing":  map[string]any{"methods": []string{"qr", "phone"}, "steps": []string{}},
 		"window":   map[string]any{"default_hours": int(DELIVERY_WINDOW.Hours()), "max_hours": int(WINDOW_MAX.Hours())},
 		"filter":   map[string]any{"watch_only": []string{"broadcast", "min_members"}},
-		"chats":    map[string]any{"list": "seen", "join": []string{}},
-		"history":  map[string]any{"at_pairing": true, "read": nil, "request": "before_message"},
+		"chats": map[string]any{"list": "seen", "join": []string{},
+			"create": []string{chatGroup.String(), chatChannel.String()}, "picture": true},
+		"history": map[string]any{"at_pairing": true, "read": nil, "request": "before_message"},
 		"members": map[string]any{"roles": []string{"creator", "admin", "member"},
 			"joined_at": false, "invited_by": false, "paged": false},
 		"people":     map[string]any{"kinds": []string{"phone", "lid"}, "about": true, "picture_visibility": false},

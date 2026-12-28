@@ -171,7 +171,7 @@ The bridge sends every field below on `rooms`.
 |---|---|---|---|
 | `name`: the room's name now; alone, a group's subject first seen | `GroupInfo`, history, every line | used: `conversations.name` | used: name cache, the conversation's name |
 | `renamed`, `was` | `GroupInfo` | ignored: `name` says the new one | stored |
-| `created`, `joined`, `left`, `promoted`, `demoted`, `by`, `reason` | `GroupInfo`, `JoinedGroup` | ignored | stored |
+| `created`, `joined`, `left`, `promoted`, `demoted`, `by`, `reason` | `GroupInfo`, `JoinedGroup`; `created` on a channel the account made, `NewsletterJoin` | ignored | stored |
 | `description`, `announce`, `locked`, `disappearing`, `approval` | `GroupInfo`; a direct chat's timer from its protocol message | ignored | stored (`settings`) |
 | `invite_link` | `GroupInfo` | ignored | stored: `invite_link: "reset"`, the link as `link` |
 | `deleted`, `suspended`, `unsuspended` | `GroupInfo` | ignored | stored (`state`) |
@@ -232,7 +232,7 @@ What the bridge takes from these events and does not send:
 |---|---|
 | `AppStateSyncError` | fetches the collection whole, at most once an hour; the snapshot posts no line |
 | `LabelEdit` | keeps the label's name for later `labels` |
-| `NewsletterJoin`, `NewsletterLeave` | keeps which channels the account runs |
+| `NewsletterJoin` of a channel the account did not make, `NewsletterLeave` | keeps which channels the account runs |
 | `OfflineSyncPreview`, `OfflineSyncCompleted` | holds all that the offline queue brings, messages and what acts on them, and sends it together: one batch, or as many as it takes |
 
 ## whatsmeow events the bridge does not take

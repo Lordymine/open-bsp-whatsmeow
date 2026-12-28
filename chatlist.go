@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 )
 
 // The chats of a session's account (API.md: Chats, Rooms), under
@@ -39,6 +41,7 @@ func (s *Server) chatRoutes(session *http.ServeMux) {
 	session.HandleFunc("POST /sessions/{session}/chats", s.auth2(s.handleChatCreate))
 	session.HandleFunc("POST /sessions/{session}/chats/join", s.auth2(s.handleChatJoin))
 	session.HandleFunc("GET /sessions/{session}/chats/{chat}", s.auth2(s.handleChat))
+	session.HandleFunc("GET /sessions/{session}/chats/{chat}/picture", s.auth2(s.handleChatPicture))
 	session.HandleFunc("PATCH /sessions/{session}/chats/{chat}", s.auth2(s.handleChatRename))
 	session.HandleFunc("DELETE /sessions/{session}/chats/{chat}", s.auth2(s.handleChatLeave))
 	session.HandleFunc("POST /sessions/{session}/chats/{chat}/members", s.auth2(s.handleChatAdd))
@@ -298,11 +301,11 @@ func (m *Manager) groupInfoOf(ctx context.Context, session *Session, jid types.J
 	return info, err
 }
 
-// notInGroup is WhatsApp saying the account is in no such group.
+// notInGroup is WhatsApp saying the account is in no such group, or that there is no such
+// channel.
 func notInGroup(err error) bool {
-	var iq *whatsmeow.IQError
-	return errors.Is(err, whatsmeow.ErrGroupNotFound) || errors.Is(err, whatsmeow.ErrNotInGroup) ||
-		(errors.As(err, &iq) && iq.Code == http.StatusNotFound)
+	code, _ := refusal(err)
+	return errors.Is(err, whatsmeow.ErrGroupNotFound) || errors.Is(err, whatsmeow.ErrNotInGroup) || code == http.StatusNotFound
 }
 
 // handleChat is GET /sessions/{session}/chats/{chat}: one chat's facts. A
@@ -392,14 +395,14 @@ func (s *Server) handleChatJoin(w http.ResponseWriter, r *http.Request) {
 // group; the account no admin there, or the group forbidding it; any other
 // refusal of WhatsApp's for good; else the link's, or one whose answer was lost.
 func roomFailed(w http.ResponseWriter, r *http.Request, chat string, err error) {
-	var iq *whatsmeow.IQError
+	code, _ := refusal(err)
 	switch {
 	case limitedAnswer(w, r, err):
 	case notInGroup(err):
 		apiError(w, r, http.StatusNotFound, "unknown_chat", "the account is in no group "+chat+": "+err.Error(), nil)
-	case errors.As(err, &iq) && (iq.Code == http.StatusUnauthorized || iq.Code == http.StatusForbidden):
+	case code == http.StatusUnauthorized || code == http.StatusForbidden:
 		apiError(w, r, http.StatusForbidden, "", groupErrorText(err), nil)
-	case errors.As(err, &iq) && iq.Code >= 400 && iq.Code < 500:
+	case code >= 400 && code < 500:
 		apiError(w, r, http.StatusUnprocessableEntity, "refused", err.Error(), nil)
 	default:
 		sendError(w, r, err)
@@ -426,11 +429,11 @@ func roomMembers(w http.ResponseWriter, r *http.Request, req groupRequest) ([]ty
 	return members, true
 }
 
-// roomName reads the name a write gives a group, or writes the refusal.
+// roomName reads the name a write gives a chat, or writes the refusal.
 func roomName(w http.ResponseWriter, r *http.Request, req groupRequest) (string, bool) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		apiError(w, r, http.StatusUnprocessableEntity, "invalid", "a group needs a name", nil)
+		apiError(w, r, http.StatusUnprocessableEntity, "invalid", "a group or a channel needs a name", nil)
 	}
 	return name, name != ""
 }
@@ -451,10 +454,16 @@ func (s *Server) roomOf(w http.ResponseWriter, r *http.Request) (*Session, types
 	return session, jid.ToNonAD(), true
 }
 
-// handleChatCreate is POST /sessions/{session}/chats {name, members}: a group
-// made under the name, with these people in it and the account. The answer is
-// the group, with not_added naming each seat WhatsApp would not fill; the group
-// exists either way.
+// madeChat is the answer to a chat made: its facts, and whom WhatsApp would not seat.
+type madeChat struct {
+	chatFacts
+	NotAdded []seatRefusal `json:"not_added"`
+}
+
+// handleChatCreate is POST /sessions/{session}/chats {kind, name, members}: a group
+// made under the name, with these people in it and the account, or a channel
+// (createChannel). The answer is the group, with not_added naming each seat
+// WhatsApp would not fill; the group exists either way.
 func (s *Server) handleChatCreate(w http.ResponseWriter, r *http.Request) {
 	session := s.readSession(w, r, true)
 	if session == nil {
@@ -464,8 +473,21 @@ func (s *Server) handleChatCreate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	channel := req.Kind == chatChannel.String()
+	if !channel && req.Kind != "" && req.Kind != chatGroup.String() {
+		apiError(w, r, http.StatusUnprocessableEntity, "invalid", "a chat is made a group or a channel (kind)", nil)
+		return
+	}
 	name, ok := roomName(w, r, req)
 	if !ok {
+		return
+	}
+	if channel {
+		if len(req.Members) > 0 {
+			apiError(w, r, http.StatusUnprocessableEntity, "invalid", "a channel is made with nobody in it: members are for a group", nil)
+			return
+		}
+		s.createChannel(w, r, session, name)
 		return
 	}
 	members, ok := roomMembers(w, r, req)
@@ -496,10 +518,40 @@ func (s *Server) handleChatCreate(w http.ResponseWriter, r *http.Request) {
 	if refused == nil {
 		refused = []seatRefusal{}
 	}
-	writeJSON(w, struct {
-		chatFacts
-		NotAdded []seatRefusal `json:"not_added"`
-	}{groupFactsOf(session, address, facts), refused})
+	writeJSON(w, madeChat{groupFactsOf(session, address, facts), refused})
+}
+
+// createChannel makes a channel with nobody in it but the account, whose channel it is.
+// WhatsApp's answer is heard as its event of it is (joinedChannel). An account that has
+// not accepted WhatsApp's terms of channels is refused by WhatsApp: accepting them is its
+// owner's to do, on the phone.
+func (s *Server) createChannel(w http.ResponseWriter, r *http.Request, session *Session, name string) {
+	var made *types.NewsletterMetadata
+	err := s.manager.changing(r.Context(), session, familyGroups, func() (err error) {
+		made, err = s.manager.wireOf(session).CreateNewsletter(r.Context(), whatsmeow.CreateNewsletterParams{Name: name})
+		if err == nil && (made == nil || made.ID.IsEmpty()) {
+			err = errors.New("it made the channel and did not name it")
+		}
+		if _, refused := refusal(err); err != nil && !refused && !mayHaveHappened(err) {
+			return &unconfirmed{cause: err} // an answer came, and it does not read
+		}
+		return err
+	})
+	if err != nil {
+		roomFailed(w, r, "", err)
+		return
+	}
+	// what it was made with, whether or not the answer repeats it
+	made.ViewerMeta = &types.NewsletterViewerMetadata{Role: types.NewsletterRoleOwner}
+	made.ThreadMeta.Name.Text = cmp.Or(made.ThreadMeta.Name.Text, name)
+	s.manager.heard(session, &events.NewsletterJoin{NewsletterMetadata: *made})
+	writeJSON(w, madeChat{chatFacts{
+		Address:   made.ID.ToNonAD().String(),
+		Kind:      chatChannel.String(),
+		Name:      made.ThreadMeta.Name.Text,
+		Admin:     new(true),
+		Broadcast: true,
+	}, []seatRefusal{}})
 }
 
 // handleChatRename is PATCH /sessions/{session}/chats/{chat} {name}.

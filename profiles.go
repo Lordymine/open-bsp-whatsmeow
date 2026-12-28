@@ -451,6 +451,29 @@ func (m *Manager) downloadThumbnail(ctx context.Context, session *Session, jid t
 	return downloadPicture(ctx, info.URL, carryBudget)
 }
 
+// readPicture fetches a picture's bytes, and answers them with their type and the room they
+// have in budget: off its link, or, where WhatsApp tells its path on the media servers
+// alone, as it does of a channel's, through the session's client.
+func (m *Manager) readPicture(ctx context.Context, session *Session, info *types.ProfilePictureInfo, budget *budget) ([]byte, string, *room, error) {
+	if info.URL != "" {
+		return downloadPicture(ctx, info.URL, budget)
+	}
+	data, held, err := download{
+		most: PICTURE_MAX,
+		hold: func(ctx context.Context, size int64) (*room, error) { return budget.hold(ctx, size, "") },
+		read: func(ctx context.Context) ([]byte, error) {
+			return m.wireOf(session).DownloadMediaWithOnlyPath(ctx, info.DirectPath)
+		},
+		touch: func() error { return nil }, // no try is counted: whoever asked asks again
+		let:   func() {},
+	}.run(ctx)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	held.keep(int64(len(data)))
+	return data, http.DetectContentType(data), held, nil
+}
+
 // downloadPicture fetches a picture's bytes off the link WhatsApp answered for it, at
 // most PICTURE_MAX, once its server answered and there is room for them in budget, and
 // answers them with their type and that room.

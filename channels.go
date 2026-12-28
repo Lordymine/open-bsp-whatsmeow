@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"time"
 
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -57,7 +58,8 @@ func readChannel(session *Session, jid types.JID, read channelReader) (c channel
 	if err != nil || meta == nil {
 		return channel{}, false
 	}
-	return session.noteChannel(address, meta), true
+	now, _ := session.noteChannel(address, meta)
+	return now, true
 }
 
 // channelFor is readChannel over the session's own connection.
@@ -93,16 +95,40 @@ func (m *Manager) channelPost(session *Session, evt *events.Message) *events.Mes
 }
 
 // noteChannel keeps what a channel's metadata says of the account's standing
-// in it, and answers it.
-func (s *Session) noteChannel(address string, meta *types.NewsletterMetadata) channel {
-	c := channelOf(meta)
+// in it, and answers it and what was known before.
+func (s *Session) noteChannel(address string, meta *types.NewsletterMetadata) (now, before channel) {
+	now = channelOf(meta)
 	s.channelsMu.Lock()
 	defer s.channelsMu.Unlock()
 	if s.channels == nil {
 		s.channels = make(map[string]channel)
 	}
-	s.channels[address] = c
-	return c
+	before = s.channels[address]
+	s.channels[address] = now
+	return now, before
+}
+
+// joinedChannel hears that the account came into a channel. Nobody comes into one as its
+// owner but by making it, which is said in a room line, as of a group made: its arrival is
+// a membership line, judged by the rule's mode and lists. WhatsApp tells of it in its
+// answer to the device that made it, and may in an event too, heard at once maybe: the
+// first says it, and the other finds a channel the account runs already.
+func (m *Manager) joinedChannel(session *Session, v *events.NewsletterJoin) error {
+	jid := v.ID.ToNonAD()
+	_, before := session.noteChannel(jid.String(), &v.NewsletterMetadata)
+	if before.runs || v.ViewerMeta == nil || v.ViewerMeta.Role != types.NewsletterRoleOwner {
+		return nil
+	}
+	at := changedAt(v.ThreadMeta.CreationTime.Time)
+	verdict, err := m.admit(session, sighting{chat: jid, line: lineMembership, at: at, name: v.ThreadMeta.Name.Text})
+	if err == nil && verdict.admits() {
+		err = m.postRoom(session, WebhookRoom{Address: jid.String(), Created: true,
+			By: &groupMember{Address: session.Address, Name: ownName(session)}, Timestamp: at.Format(time.RFC3339)})
+	}
+	if err != nil {
+		session.forgetChannel(jid.String()) // nothing is said yet
+	}
+	return err
 }
 
 func (s *Session) cachedChannel(address string) (channel, bool) {

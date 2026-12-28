@@ -125,6 +125,7 @@ func TestMayHaveHappened(t *testing.T) {
 		{&whatsmeow.IQError{Code: 500}, true},
 		{&whatsmeow.IQError{}, true},
 		{fmt.Errorf("%w 503", whatsmeow.ErrServerReturnedError), true},
+		{types.GraphQLErrors{{Extensions: types.GraphQLErrorExtensions{ErrorCode: 500}}}, true},
 		{waBinary.ErrorList{errors.New("no id")}, true},
 		{fmt.Errorf("failed to send message node: %w", context.Canceled), true},
 		{fmt.Errorf("failed to fetch app state after sending update: %w", errors.New("no key")), true},
@@ -135,6 +136,7 @@ func TestMayHaveHappened(t *testing.T) {
 		{fmt.Errorf("%w 479", whatsmeow.ErrServerReturnedError), false},
 		{whatsmeow.ErrIQRateOverLimit, false},
 		{whatsmeow.ErrIQForbidden, false},
+		{types.GraphQLErrors{{Extensions: types.GraphQLErrorExtensions{ErrorCode: 429}}}, false},
 		{whatsmeow.ErrUnknownServer, false},
 	} {
 		if got := mayHaveHappened(c.err); got != c.want {

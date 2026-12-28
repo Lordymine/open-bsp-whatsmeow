@@ -198,7 +198,7 @@ func (m *Manager) handle(session *Session, evt any) error {
 		}
 
 	case *events.NewsletterJoin:
-		session.noteChannel(v.ID.ToNonAD().String(), &v.NewsletterMetadata)
+		return m.joinedChannel(session, v)
 
 	case *events.NewsletterLeave:
 		session.forgetChannel(v.ID.ToNonAD().String())

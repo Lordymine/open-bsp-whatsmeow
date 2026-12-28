@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // What the bridge asks of WhatsApp on a consumer's behalf is limited per account
@@ -183,10 +184,26 @@ func (l *limits) cleared(account string, family callFamily) {
 	l.record(account, family).rung = 0
 }
 
+// refusal is the code WhatsApp refused a call with, ok when it did: a query's, or the
+// first error's where it answers in GraphQL, as it does of channels.
+func refusal(err error) (code int, ok bool) {
+	var (
+		iq  *whatsmeow.IQError
+		gql types.GraphQLError
+	)
+	switch {
+	case errors.As(err, &iq):
+		return iq.Code, true
+	case errors.As(err, &gql):
+		return gql.Extensions.ErrorCode, true
+	}
+	return 0, false
+}
+
 // isFlood is WhatsApp refusing a call for its rate.
 func isFlood(err error) bool {
-	var iq *whatsmeow.IQError
-	return errors.As(err, &iq) && (iq.Code == 419 || iq.Code == 429)
+	code, _ := refusal(err)
+	return code == 419 || code == 429
 }
 
 // rateLimited is a call refused for a rate: the bridge's own budget, or a flood

@@ -67,9 +67,8 @@ func mayHaveHappened(err error) bool {
 		// WhatsApp's own word on a message, its code last
 		return strings.HasPrefix(text[strings.LastIndexByte(text, ' ')+1:], "5")
 	}
-	var iq *whatsmeow.IQError
-	if errors.As(err, &iq) {
-		return iq.Code < http.StatusBadRequest || iq.Code >= http.StatusInternalServerError
+	if code, refused := refusal(err); refused {
+		return code < http.StatusBadRequest || code >= http.StatusInternalServerError
 	}
 	// an answer that came, and does not read
 	var (
