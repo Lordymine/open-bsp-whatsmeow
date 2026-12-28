@@ -926,12 +926,14 @@ func TestASessionOfContract1GoesToTheStream(t *testing.T) {
 		if got, want := b.patched(t, `{}`), "200 push "+takes.server.URL+" 3 48"; got != want {
 			t.Errorf("after a restart it answers %q, not %q", got, want)
 		}
-		takes.waits(t, []string{"next"}, []string{"disconnected"})
 		if err := b.deliver(b.Get(key), batchOf("later")); err != nil {
 			t.Fatal(err)
 		}
-		takes.waits(t, []string{"next"}, []string{"disconnected"}, []string{"later"})
 		owesNothing(t, b.Manager, key.String())
+		// the post that the stop cut is made again, so an item may be there twice
+		if got, want := slices.Compact(slices.Concat(takes.said(t)...)), []string{"next", "disconnected", "later"}; !slices.Equal(got, want) {
+			t.Errorf("the new address hears %v, not %v", got, want)
+		}
 		if got := hears(); !reflect.DeepEqual(got, want) {
 			t.Errorf("then the old address hears %v, not %v", got, want)
 		}
