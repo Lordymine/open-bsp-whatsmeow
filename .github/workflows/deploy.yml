@@ -1,0 +1,53 @@
+# Runs a release on the machine whatsmeow.openbsp.dev is on. A release that is out asks for
+# it, and by hand any other, an older one to go back to it:
+#
+#   gh workflow run deploy.yml -f tag=v0.5.0
+#
+# Either waits for the approval the `production` environment asks for. The key it holds
+# opens one thing on that machine, deploy/deploy.sh, which takes a version and no command.
+name: deploy
+run-name: deploy ${{ inputs.tag || github.event.workflow_run.head_branch }}
+
+on:
+  # Runs this file as main has it, whatever the released commit holds.
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release to run, such as v0.5.0
+        required: true
+
+permissions: {}
+
+jobs:
+  deploy:
+    # A release is a tag pushed here: a run a fork's pull request starts is none.
+    if: >-
+      github.repository == 'matiasbattocchia/open-bsp-whatsmeow' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: production
+      url: https://whatsmeow.openbsp.dev
+    steps:
+      - env:
+          TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+          VM_HOST_KEY: ${{ secrets.VM_HOST_KEY }}
+          VM_DEPLOY_KEY: ${{ secrets.VM_DEPLOY_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$VM_DEPLOY_KEY" > "$RUNNER_TEMP/key"
+          printf 'vm %s\n' "$VM_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          ssh -i "$RUNNER_TEMP/key" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=vm \
+            -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+            -o ConnectTimeout=20 -o ServerAliveInterval=15 \
+            "$VM_USER@$VM_HOST" "$TAG"

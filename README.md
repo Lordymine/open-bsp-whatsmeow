@@ -175,8 +175,8 @@ before going back. Texts, and the files v0.4.0 sent itself, are known to both.
 
 ## Deployment
 
-The reference deployment runs on Zeabur (project *OpenBSP*) at
-`https://whatsmeow.openbsp.dev`, built from this repo's Dockerfile; the
+The reference deployment runs a release's image on a small VM with Docker, at
+`https://whatsmeow.openbsp.dev` ([Deploying to a VM](#deploying-to-a-vm)); the
 OpenBSP edge functions reach it via the `WHATSAPP_WEB_URL` /
 `WHATSAPP_WEB_TOKEN` secrets. On hosted Supabase, point `DATABASE_URL` at
 Supavisor (transaction mode, port 6543).
@@ -215,6 +215,40 @@ services:
     # volumes: ["whatsmeow-data:/data"]
     ports: ["8081:8081"]
 ```
+
+### Deploying to a VM
+
+A release that is out runs on the VM once its `deploy` Action is approved
+(`.github/workflows/deploy.yml`). By hand, any release, an older one to go back:
+
+```bash
+gh workflow run deploy.yml -f tag=v0.5.0
+```
+
+The Action opens an SSH connection whose key can do one thing there: run
+`deploy/deploy.sh` with a version. It pulls the image, stops the bridge that runs,
+since two at once take each other's place in every session, and starts the new one.
+One that does not come up is taken away and the one before it runs again. The bridge
+is down for some seconds: WhatsApp keeps what arrives meanwhile, and OpenBSP sends
+again what it could not hand over.
+
+To set a VM up, with Docker on it:
+
+1. Write the bridge's settings in `/opt/whatsmeow/bridge.env`, `NAME=value` a line,
+   readable by root alone (`chmod 600`): `DATABASE_URL`, `BRIDGE_TOKEN`,
+   `OPENBSP_URL` and `PORT` (`8080`).
+2. Install the script: `sudo install -m 755 deploy.sh /opt/whatsmeow/deploy`. It runs
+   the bridge on `127.0.0.1:8080`; a tunnel or a proxy takes it from there.
+3. Make a key for it, `ssh-keygen -t ed25519 -N '' -f deploy_key`, and allow it that
+   script alone, in the `~/.ssh/authorized_keys` of a user who may `sudo`:
+
+   ```
+   restrict,command="sudo /opt/whatsmeow/deploy \"$SSH_ORIGINAL_COMMAND\"" ssh-ed25519 AAAA…
+   ```
+
+4. In the repo's `production` environment, ask for a reviewer, and set the secrets
+   `VM_HOST`, `VM_USER`, `VM_DEPLOY_KEY` (the private key) and `VM_HOST_KEY` (the
+   VM's `/etc/ssh/ssh_host_ed25519_key.pub`).
 
 ## HTTP API (server-to-server only, bearer `BRIDGE_TOKEN`)
 
