@@ -218,7 +218,8 @@ services:
 
 ### Deploying to a VM
 
-A release that is out runs on the VM once its `deploy` Action is approved
+A release runs on the VM by itself as soon as it is out, one with a suffix
+(`v0.6.0-rc1`) aside: the `deploy` Action sees to it
 (`.github/workflows/deploy.yml`). By hand, any release, an older one to go back:
 
 ```bash
@@ -246,9 +247,9 @@ To set a VM up, with Docker on it:
    restrict,command="sudo /opt/whatsmeow/deploy \"$SSH_ORIGINAL_COMMAND\"" ssh-ed25519 AAAA…
    ```
 
-4. In the repo's `production` environment, ask for a reviewer, and set the secrets
-   `VM_HOST`, `VM_USER`, `VM_DEPLOY_KEY` (the private key) and `VM_HOST_KEY` (the
-   VM's `/etc/ssh/ssh_host_ed25519_key.pub`).
+4. In the repo's `production` environment, allow the branch `main` alone, and set the
+   secrets `VM_HOST`, `VM_USER`, `VM_DEPLOY_KEY` (the private key) and `VM_HOST_KEY`
+   (the VM's `/etc/ssh/ssh_host_ed25519_key.pub`).
 
 ## HTTP API (server-to-server only, bearer `BRIDGE_TOKEN`)
 
