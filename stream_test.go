@@ -15,8 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 // pullHarness is a manager whose one session pulls: what it would post is kept in
@@ -523,6 +525,69 @@ func TestAMediumLargerThanAskedForIsRefusedWithItsSize(t *testing.T) {
 			t.Errorf("a medium of 4 bytes with max_bytes %s answers %d %s", asked, resp.StatusCode, data)
 		}
 	}
+}
+
+// A file's type and name are its sender's to write, and what no header carries goes in
+// none: the file is answered as bytes nobody knows, or with no name, one that v0.5.0 kept
+// too, while its message says both as they came. Catches an answer a consumer's client
+// refuses whole for one header, so that one stranger's document is asked for until the
+// window ends with everything after it waiting; and on Postgres a file lost to a NUL.
+func TestAFilesTypeAndNameNeverBreakItsAnswer(t *testing.T) {
+	const unknown = "application/octet-stream"
+	cases := []struct{ mimeType, name, typed, named string }{
+		{"audio/ogg; codecs=opus", "nota.ogg", "audio/ogg; codecs=opus", `attachment; filename=nota.ogg`},
+		{"application/pdf\x00", "a\x00.pdf", unknown, ""},
+		{"application/pdf; name=\"\x01\"", "año.pdf", unknown, `attachment; filename*=utf-8''a%C3%B1o.pdf`},
+		{"text/plain\r\nX-Stray: 1", "a\r\nX-Stray: 1.txt", unknown, ""},
+		{"text/pla\u00f1n", "a\x7f.txt", unknown, ""},
+		{"pdf", strings.Repeat("a", 255), unknown, "attachment; filename=" + strings.Repeat("a", 255)},
+		{"text/" + strings.Repeat("a", 251), strings.Repeat("a", 256), unknown, ""},
+		{"", "", unknown, ""},
+	}
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		m, server := compatServer(t, openStore(t, newStore()), &Config{})
+		device := linkedDevice(t, m.store, ownNumber, 1)
+		session := m.register(device, &SessionMapping{DeviceJID: device.ID.String(), OrganizationID: "org", Address: ownNumber, Delivery: deliveryPull})
+		m.wire = func(*Session) waWire { return &cdnWire{fakeWire: &fakeWire{}, size: 4} }
+
+		for i, c := range cases {
+			handled(t, m, session, messageFrom(anaJID, fmt.Sprintf("D%d", i), &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
+				Mimetype: proto.String(c.mimeType), FileName: proto.String(c.name), FileLength: proto.Uint64(4),
+			}}))
+		}
+		items := readStream(t, m.stream, session.key().String(), "", 0) // none acknowledged
+		if len(items) != len(cases) {
+			t.Fatalf("the stream holds %d items, want %d", len(items), len(cases))
+		}
+		for i, c := range cases {
+			var batch WebhookBatch
+			if err := json.Unmarshal(items[i].Body, &batch); err != nil || len(batch.Messages) != 1 {
+				t.Fatalf("the item is %s (%v), want one message", items[i].Body, err)
+			}
+			file := batch.Messages[0].Content.File
+			if file == nil || file.URI == "" || file.MimeType != c.mimeType || file.Name != c.name {
+				t.Errorf("a file of type %.40q named %.40q arrived as %.300s", c.mimeType, c.name, items[i].Body)
+				continue
+			}
+			answered := func(kept string) {
+				resp, data := contractCall(t, server, http.MethodGet, "/sessions/"+session.key().String()+"/"+file.URI, "2", "")
+				typed, named := resp.Header.Get("Content-Type"), resp.Header.Get("Content-Disposition")
+				if resp.StatusCode != http.StatusOK || len(data) != 4 || typed != c.typed || named != c.named || resp.Header.Get("X-Stray") != "" {
+					t.Errorf("a file of type %.40q named %.40q, kept %s, answers %d, %d bytes, %.60q %.60q",
+						c.mimeType, c.name, kept, resp.StatusCode, len(data), typed, named)
+				}
+			}
+			answered("now")
+			if strings.Contains(c.mimeType+c.name, "\x00") {
+				continue // v0.5.0 kept none on Postgres
+			}
+			if _, err := m.store.DB.Exec(`update bridge_stream_media set mime_type = $1, name = $2 where id = $3`,
+				c.mimeType, c.name, strings.TrimPrefix(file.URI, "media/")); err != nil {
+				t.Fatal(err)
+			}
+			answered("by v0.5.0")
+		}
+	})
 }
 
 // A pairing chooses how its traffic travels: pull names no webhook_url, and needs

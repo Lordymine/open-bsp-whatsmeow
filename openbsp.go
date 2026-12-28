@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -489,8 +490,8 @@ var quoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"")
 // connector webhook's /media route and returns the internal://media/... URI
 // to reference in a FilePart. The bridge holds no storage credentials; the
 // webhook (which has the service key) does the actual upload and enforces
-// the size cap. The part carries the medium's own type, so the receiver
-// names the bytes as what they are; a medium that says none goes as bytes.
+// the size cap. The part carries the medium's own type (headerType), so the
+// receiver names the bytes as what they are.
 func (o *OpenBSP) UploadMedia(session *Session, name, mimeType string, data []byte) (string, error) {
 	return o.upload(session.Address, name, mimeType, data, "")
 }
@@ -507,18 +508,11 @@ func (o *OpenBSP) upload(organizationAddress, name, mimeType string, data []byte
 	var around bytes.Buffer // the form but the bytes, which go between its two halves as they are
 	form := multipart.NewWriter(&around)
 
-	filename := name
-	if filename == "" {
-		filename = "file"
-	}
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
 	header := make(textproto.MIMEHeader)
 	header.Set("Content-Disposition", fmt.Sprintf(
-		`form-data; name="file"; filename="%s"`, quoteEscaper.Replace(filename),
+		`form-data; name="file"; filename="%s"`, quoteEscaper.Replace(cmp.Or(headerName(name), "file")),
 	))
-	header.Set("Content-Type", mimeType)
+	header.Set("Content-Type", headerType(mimeType))
 	if _, err := form.CreatePart(header); err != nil {
 		return "", err
 	}

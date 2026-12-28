@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
@@ -53,6 +55,34 @@ var HISTORY_MAX int64 = DEFAULT_HISTORY_MAX_MB << 20
 func importUpTo(mb int) {
 	HISTORY_MAX = int64(mb) << 20
 	historyLane = newLane(min(HISTORY_MEMORY, HISTORY_MAX))
+}
+
+// A file's type and name are its sender's words too, and an HTTP client may refuse a
+// whole answer for one header it cannot read. So a header carries them only as headerType
+// and headerName have them; the message itself says both as they were written.
+
+// HEADER_WORDS_MAX is the longest type or name a header carries, in bytes.
+const HEADER_WORDS_MAX = 255
+
+// headerType is a file's type for a header: the sender's where it is a media type in
+// printable ASCII and no longer than HEADER_WORDS_MAX, else that of bytes nobody knows.
+func headerType(mimeType string) string {
+	unprintable := func(r rune) bool { return r < ' ' || r > '~' }
+	if len(mimeType) <= HEADER_WORDS_MAX && !strings.ContainsFunc(mimeType, unprintable) {
+		if kind, _, err := mime.ParseMediaType(mimeType); err == nil && strings.Contains(kind, "/") {
+			return mimeType
+		}
+	}
+	return "application/octet-stream"
+}
+
+// headerName is a file's name for a header, "" where it has none or cannot go in one: it
+// has a control character, or is longer than HEADER_WORDS_MAX.
+func headerName(name string) string {
+	if strings.ContainsFunc(name, unicode.IsControl) || len(name) > HEADER_WORDS_MAX {
+		return ""
+	}
+	return name
 }
 
 // errOverLimit is a file larger than what was to be read of it.

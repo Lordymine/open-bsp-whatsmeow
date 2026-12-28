@@ -28,7 +28,10 @@ base address:
 - `POST /whatsapp-web-webhook/media`: a medium's bytes, posted before the batch
   that names them; answers the `uri` its file part carries. A profile picture
   goes with `folder=pictures`: a message holds a medium, a profile its picture,
-  and the receiver keeps each while its holder does.
+  and the receiver keeps each while its holder does. The part's type and
+  `filename` are headers, so they follow API.md's rule for them (Media):
+  `application/octet-stream` and `file` for what no header carries. The form's
+  `name` is the sender's as written.
 - `POST /whatsapp-web-management/sessions/events`: a session's lifecycle word,
   posted directly; `gap` and `history_done` go through the outbox, in their
   place among the batches.

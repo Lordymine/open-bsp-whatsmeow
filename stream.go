@@ -231,18 +231,17 @@ func (s *Stream) UploadPicture(session *Session, name, mimeType string, data []b
 	return s.keepMedium(session.key().String(), name, mimeType, data)
 }
 
+// keepMedium keeps a medium with its type and name as the headers it is answered with
+// carry them, which Postgres keeps too: it refuses a NUL.
 func (s *Stream) keepMedium(session, name, mimeType string, data []byte) (string, error) {
 	if len(data) > STREAM_MEDIA_MAX {
 		return "", fmt.Errorf("a medium of %d bytes is over the %d the stream keeps", len(data), STREAM_MEDIA_MAX)
-	}
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
 	}
 	id := randomID()
 	if _, err := s.db.Exec(`
 		insert into bridge_stream_media (id, address, mime_type, name, data, stored_at)
 		values ($1, $2, $3, $4, $5, $6)`,
-		id, session, mimeType, name, data, time.Now().UnixMilli(),
+		id, session, headerType(mimeType), headerName(name), data, time.Now().UnixMilli(),
 	); err != nil {
 		return "", err
 	}
@@ -468,7 +467,8 @@ func (s *Stream) Keys(ctx context.Context, address string) ([]string, error) {
 	return keys, rows.Err()
 }
 
-// StreamMedium is a medium's bytes as the stream keeps them.
+// StreamMedium is a medium's bytes as the stream keeps them, its type and name as a
+// header carries them.
 type StreamMedium struct {
 	MimeType string
 	Name     string
@@ -490,6 +490,8 @@ func (s *Stream) Medium(ctx context.Context, session, id string) (*StreamMedium,
 	if err != nil {
 		return nil, err
 	}
+	// v0.5.0 kept both as the sender wrote them
+	medium.MimeType, medium.Name = headerType(medium.MimeType), headerName(medium.Name)
 	return &medium, nil
 }
 

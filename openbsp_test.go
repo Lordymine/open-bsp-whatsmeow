@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -63,8 +64,16 @@ func TestUploadMediaLabelsThePartWithItsType(t *testing.T) {
 	if _, err := o.UploadMedia(&Session{Address: "549"}, `a "b".pdf`, "", []byte("%PDF")); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"audio/ogg; codecs=opus file OggS", `application/octet-stream a "b".pdf %PDF`}
-	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+	// a sender's line breaks would end the part's headers, and put words of theirs
+	// before the bytes
+	if _, err := o.UploadMedia(&Session{Address: "549"}, "a\r\n\r\nb.pdf", "image/jpeg\r\n\r\nstray", []byte("JPEG")); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"audio/ogg; codecs=opus file OggS", `application/octet-stream a "b".pdf %PDF`,
+		"application/octet-stream file JPEG",
+	}
+	if !slices.Equal(got, want) {
 		t.Fatalf("parts = %q, want %q", got, want)
 	}
 }
