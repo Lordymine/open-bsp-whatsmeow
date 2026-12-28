@@ -207,7 +207,7 @@ func (s *Server) handleHistoryRequest(w http.ResponseWriter, r *http.Request) {
 		s.manager.endRequest(req, doneSince)
 	} else if err := s.manager.ask(r.Context(), req); err != nil {
 		s.manager.dropRequest(req)
-		sendError(w, r, err)
+		sendError(w, r, s.manager.whose(session, err))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

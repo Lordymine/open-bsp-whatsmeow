@@ -230,7 +230,8 @@ func retryAfter(wait time.Duration) int {
 
 // limited makes call, n of the family's budget, under the session's account's
 // limit. A wait the bridge may sit out it sits out, once a flood that WhatsApp
-// starts included; a longer one is *rateLimited, and call is not made.
+// starts included; a longer one is *rateLimited, and call is not made. One WhatsApp did
+// not do says whose failure it was (whose).
 func (m *Manager) limited(ctx context.Context, session *Session, family callFamily, n int, call func() error) error {
 	account := session.Address
 	waited, tried := time.Duration(0), false
@@ -250,7 +251,7 @@ func (m *Manager) limited(ctx context.Context, session *Session, family callFami
 			if err == nil {
 				m.limits.cleared(account, family)
 			}
-			return err
+			return m.whose(session, err)
 		}
 		wait := m.limits.flood(account, family)
 		m.log.Warnf("WhatsApp rate-limits %s on %s for %s: %v", account, family, wait, err)

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -91,7 +93,7 @@ func TestEveryChangeCanBeUnconfirmed(t *testing.T) {
 		{&whatsmeow.DisconnectedError{Action: "info query"}, http.StatusGatewayTimeout, "unconfirmed"},
 		{&whatsmeow.IQError{Code: 503, Text: "service-unavailable"}, http.StatusGatewayTimeout, "unconfirmed"},
 		{&whatsmeow.ElementMissingError{Tag: "group", In: "response to create group query"}, http.StatusGatewayTimeout, "unconfirmed"},
-		{fmt.Errorf("failed to get device list: %w", whatsmeow.ErrIQTimedOut), http.StatusServiceUnavailable, "not_connected"},
+		{fmt.Errorf("failed to get device list: %w", whatsmeow.ErrIQTimedOut), http.StatusServiceUnavailable, "upstream"},
 		{whatsmeow.ErrIQNotAcceptable, http.StatusUnprocessableEntity, "refused"},
 	} {
 		failure = c.err
@@ -105,6 +107,69 @@ func TestEveryChangeCanBeUnconfirmed(t *testing.T) {
 				t.Errorf("%s that fails with %q says whether it was sent: %s", what, c.err, data)
 			}
 		}
+	}
+}
+
+// A call that WhatsApp fails on, or leaves unanswered, is 503 upstream while the session
+// has its link as the call ends, and not_connected once it has none, whatever was asked;
+// and a failure nobody asked WhatsApp for is neither. Catches one person's profile that
+// fails read as a number that is away, and a chat given up on for the bridge's own store.
+func TestACallWhatsAppFailsOnSaysWhetherTheLinkIsUp(t *testing.T) {
+	m, session, _, _, server, _ := historyHarness(t, "")
+	handled(t, m, session, textFrom("A1", "hola"))
+	var (
+		failure error
+		cut     bool // the link goes with the call
+	)
+	wire := &fakeWire{}
+	m.wire = func(*Session) waWire { return wire }
+	fails := func() error {
+		wire.down = cut
+		return failure
+	}
+	wire.onWhatsApp = func([]string) ([]types.IsOnWhatsAppResponse, error) { return nil, fails() }
+	wire.groupInfo = func(types.JID) (*types.GroupInfo, error) { return nil, fails() }
+	wire.joined = func() ([]*types.GroupInfo, error) { return nil, fails() }
+	wire.channel = func(types.JID) (*types.NewsletterMetadata, error) { return nil, fails() }
+	wire.send = func(types.JID, *waE2E.Message, whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+		return whatsmeow.SendResponse{}, fails()
+	}
+	base := "/sessions/" + session.key().String()
+	calls := map[string]struct{ method, path, body string }{
+		"a person":            {http.MethodGet, base + "/people/5491100000200", ""},
+		"a person's picture":  {http.MethodGet, base + "/people/5491100000200/picture", ""},
+		"the chats":           {http.MethodGet, base + "/chats", ""},
+		"a chat":              {http.MethodGet, base + "/chats/120363000000000001@g.us", ""},
+		"a chat's members":    {http.MethodGet, base + "/chats/120363000000000001@g.us/members", ""},
+		"a channel's picture": {http.MethodGet, base + "/chats/120363000000000002@newsletter/picture", ""},
+		"a history request":   {http.MethodPost, base + "/chats/" + anaJID.User + "/history", `{"count": 10}`},
+		"a send's look-up": {http.MethodPost, base + "/dispatch",
+			`{"type": "message", "record": {"conversation_address": "5491100000200", "content": {"type": "text", "text": "hola"}}}`},
+	}
+	for _, failure = range []error{
+		whatsmeow.ErrIQTimedOut,
+		&whatsmeow.IQError{Code: 503, Text: "service-unavailable"},
+		&whatsmeow.DisconnectedError{Action: "info query"},
+	} {
+		for want, gone := range map[string]bool{"upstream": false, "not_connected": true} {
+			for what, call := range calls {
+				wire.down, cut = false, gone
+				resp, data := contractCall(t, server, call.method, call.path, "2", call.body)
+				if code, _ := refusalOf(t, data); resp.StatusCode != http.StatusServiceUnavailable || code != want {
+					t.Errorf("%s that fails with %q, the link gone %v: %d %s, want 503 %s", what, failure, gone, resp.StatusCode, data, want)
+				}
+			}
+		}
+	}
+
+	answer := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set(contractHeader, "2")
+	withContract(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sendError(w, r, &net.OpError{Op: "dial", Err: errors.New("connection refused")})
+	})).ServeHTTP(answer, r)
+	if code, _ := refusalOf(t, answer.Body.Bytes()); answer.Code != http.StatusServiceUnavailable || code != "unavailable" {
+		t.Errorf("a store out of reach: %d %s, want 503 unavailable", answer.Code, answer.Body)
 	}
 }
 

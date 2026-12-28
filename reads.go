@@ -352,8 +352,8 @@ func (s *Server) servePicture(w http.ResponseWriter, r *http.Request, session *S
 	}
 	data, mimeType, held, err := s.manager.readPicture(r.Context(), session, info, readBudget)
 	defer held.leave()
-	if err != nil {
-		apiError(w, r, http.StatusServiceUnavailable, "", "picture: "+err.Error(), nil)
+	if err != nil { // its media server's: the wait for room ends with the reader's alone
+		apiError(w, r, http.StatusServiceUnavailable, s.manager.failedCode(session), "picture: "+err.Error(), nil)
 		return
 	}
 	w.Header().Set("Content-Type", mimeType)

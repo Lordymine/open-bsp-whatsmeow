@@ -188,9 +188,10 @@ func statusCode(status int) string {
 }
 
 // sendError answers a WhatsApp request that failed, by sendErrorStatus: what
-// clears on its own is the session's link, anything else WhatsApp's refusal. One
-// that may have happened is 504 under contract 2, and under contract 1, which has
-// no word for it, what its cause is.
+// clears on its own is the link's or WhatsApp's own failure (passing), and with
+// neither said the bridge's; anything else is WhatsApp's refusal. One that may have
+// happened is 504 under contract 2, and under contract 1, which has no word for it,
+// what its cause is.
 func sendError(w http.ResponseWriter, r *http.Request, err error) {
 	var lost *unconfirmed
 	if errors.As(err, &lost) {
@@ -203,7 +204,11 @@ func sendError(w http.ResponseWriter, r *http.Request, err error) {
 	status := sendErrorStatus(err)
 	code := "refused"
 	if status == http.StatusServiceUnavailable {
-		code = "not_connected"
+		code = "unavailable"
+		var failed *passing
+		if errors.As(err, &failed) {
+			code = failed.code
+		}
 	}
 	apiError(w, r, status, code, err.Error(), nil)
 }

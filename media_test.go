@@ -687,7 +687,8 @@ func TestAPictureIsReadToItsLimit(t *testing.T) {
 	}
 	_, session, server, _ := readServer(t, wire)
 	resp, data := contractCall(t, server, http.MethodGet, "/sessions/"+session.key().String()+"/people/5491100000200/picture", "", "")
-	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(data), "a picture of more than") {
+	if code, _ := refusalOf(t, data); resp.StatusCode != http.StatusServiceUnavailable || code != "upstream" ||
+		!strings.Contains(string(data), "a picture of more than") {
 		t.Errorf("a picture without end: %d, %d bytes", resp.StatusCode, len(data))
 	}
 }
