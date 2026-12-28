@@ -136,7 +136,7 @@ func writeAPIError(w http.ResponseWriter, asJSON bool, status int, code, message
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	_ = json.NewEncoder(plainWriter{w}).Encode(body)
 }
 
 // BODY_MAX is the largest body a call may bring, a rule that names every chat of a large

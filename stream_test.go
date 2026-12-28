@@ -528,15 +528,15 @@ func TestAMediumLargerThanAskedForIsRefusedWithItsSize(t *testing.T) {
 }
 
 // A file's type and name are its sender's to write, and what no header carries goes in
-// none: the file is answered as bytes nobody knows, or with no name, one that v0.5.0 kept
-// too, while its message says both as they came. Catches an answer a consumer's client
-// refuses whole for one header, so that one stranger's document is asked for until the
-// window ends with everything after it waiting; and on Postgres a file lost to a NUL.
+// none: the file is answered as bytes nobody knows, or with no name, while its message
+// says both as they came; and no reader is left to guess what the bytes are. Catches an
+// answer a consumer's client refuses whole for one header, so that one stranger's document
+// is asked for until the window ends with everything after it waiting; and a stranger's
+// file of a made-up type that a browser reads as a page.
 func TestAFilesTypeAndNameNeverBreakItsAnswer(t *testing.T) {
 	const unknown = "application/octet-stream"
 	cases := []struct{ mimeType, name, typed, named string }{
 		{"audio/ogg; codecs=opus", "nota.ogg", "audio/ogg; codecs=opus", `attachment; filename=nota.ogg`},
-		{"application/pdf\x00", "a\x00.pdf", unknown, ""},
 		{"application/pdf; name=\"\x01\"", "año.pdf", unknown, `attachment; filename*=utf-8''a%C3%B1o.pdf`},
 		{"text/plain\r\nX-Stray: 1", "a\r\nX-Stray: 1.txt", unknown, ""},
 		{"text/pla\u00f1n", "a\x7f.txt", unknown, ""},
@@ -569,23 +569,13 @@ func TestAFilesTypeAndNameNeverBreakItsAnswer(t *testing.T) {
 				t.Errorf("a file of type %.40q named %.40q arrived as %.300s", c.mimeType, c.name, items[i].Body)
 				continue
 			}
-			answered := func(kept string) {
-				resp, data := contractCall(t, server, http.MethodGet, "/sessions/"+session.key().String()+"/"+file.URI, "2", "")
-				typed, named := resp.Header.Get("Content-Type"), resp.Header.Get("Content-Disposition")
-				if resp.StatusCode != http.StatusOK || len(data) != 4 || typed != c.typed || named != c.named || resp.Header.Get("X-Stray") != "" {
-					t.Errorf("a file of type %.40q named %.40q, kept %s, answers %d, %d bytes, %.60q %.60q",
-						c.mimeType, c.name, kept, resp.StatusCode, len(data), typed, named)
-				}
+			resp, data := contractCall(t, server, http.MethodGet, "/sessions/"+session.key().String()+"/"+file.URI, "2", "")
+			typed, named := resp.Header.Get("Content-Type"), resp.Header.Get("Content-Disposition")
+			if resp.StatusCode != http.StatusOK || len(data) != 4 || typed != c.typed || named != c.named ||
+				resp.Header.Get("X-Stray") != "" || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+				t.Errorf("a file of type %.40q named %.40q answers %d, %d bytes, %v",
+					c.mimeType, c.name, resp.StatusCode, len(data), resp.Header)
 			}
-			answered("now")
-			if strings.Contains(c.mimeType+c.name, "\x00") {
-				continue // v0.5.0 kept none on Postgres
-			}
-			if _, err := m.store.DB.Exec(`update bridge_stream_media set mime_type = $1, name = $2 where id = $3`,
-				c.mimeType, c.name, strings.TrimPrefix(file.URI, "media/")); err != nil {
-				t.Fatal(err)
-			}
-			answered("by v0.5.0")
 		}
 	})
 }

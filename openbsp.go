@@ -463,7 +463,7 @@ func (o *OpenBSP) post(path string, body any) error {
 }
 
 func (o *OpenBSP) postJSON(path string, payload []byte) error {
-	req, err := http.NewRequest(http.MethodPost, o.baseURL+path, bytes.NewReader(payload))
+	req, err := http.NewRequest(http.MethodPost, o.baseURL+path, bytes.NewReader(plainJSON(payload)))
 	if err != nil {
 		return err
 	}

@@ -1529,6 +1529,7 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", medium.MimeType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if medium.Name != "" {
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": medium.Name}))
 	}
@@ -1889,5 +1890,5 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(v)
+	_ = json.NewEncoder(plainWriter{w}).Encode(v)
 }

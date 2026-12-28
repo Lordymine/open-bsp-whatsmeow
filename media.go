@@ -344,7 +344,7 @@ func (m *Manager) carryMedium(session *Session, id string, media *inboundMedia) 
 		if receiver.Base() != "" {
 			held.keep(int64(len(data))) // posted as it is, with no copy (OpenBSP.upload)
 		}
-		if uri, err = receiver.UploadMedia(session, media.name, media.mime, data); err != nil {
+		if uri, err = receiver.UploadMedia(session, plainText(media.name), plainText(media.mime), data); err != nil {
 			err = fmt.Errorf("store media: %w", err)
 		}
 	}

@@ -3,13 +3,14 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5/stdlib"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	_ "modernc.org/sqlite"
@@ -75,11 +76,11 @@ func postgresPool(databaseURL string) (*sql.DB, error) {
 	if !strings.Contains(dsn, "default_query_exec_mode") {
 		appendParam("default_query_exec_mode=simple_protocol")
 	}
-	db, err := sql.Open("pgx", dsn)
+	connector, err := stdlib.GetDefaultDriver().(driver.DriverContext).OpenConnector(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
-	return db, nil
+	return sql.OpenDB(plainPostgres{connector}), nil
 }
 
 func openPostgres(ctx context.Context, databaseURL string, log waLog.Logger) (*Store, error) {
