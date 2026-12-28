@@ -428,8 +428,9 @@ To set a VM up, with Docker on it:
 1. Write the bridge's settings in `/opt/whatsmeow/bridge.env`, `NAME=value` a line,
    readable by root alone (`chmod 600`): `DATABASE_URL`, `BRIDGE_TOKEN`,
    `OPENBSP_URL` and `PORT` (`8080`).
-2. Install the script: `sudo install -m 755 deploy.sh /opt/whatsmeow/deploy`. It runs
-   the bridge on `127.0.0.1:8080`; a tunnel or a proxy takes it from there.
+2. Install the script: `sudo install -m 755 deploy.sh /opt/whatsmeow/deploy`, and again
+   when it changes, since no release does. It runs the bridge on `127.0.0.1:8080`; a
+   tunnel or a proxy takes it from there.
 3. Make a key for it, `ssh-keygen -t ed25519 -N '' -f deploy_key`, and allow it that
    script alone, in the `~/.ssh/authorized_keys` of a user who may `sudo`:
 
@@ -440,6 +441,44 @@ To set a VM up, with Docker on it:
 4. In the repo's `production` environment, allow the branch `main` alone, and set the
    secrets `VM_HOST`, `VM_USER`, `VM_DEPLOY_KEY` (the private key) and `VM_HOST_KEY`
    (the VM's `/etc/ssh/ssh_host_ed25519_key.pub`).
+
+To [seal](#sealing) the sessions' keys there, turn it on **with the release that already
+runs, never together with a new one**. When a new one fails, the script runs the
+container before it again, and one that has no sealer finds every session locked.
+
+1. Make a key that root alone reads, and keep a copy off the machine: without it every
+   number has to be paired again.
+
+   ```bash
+   sudo sh -c 'umask 377 && openssl rand -base64 32 > /opt/whatsmeow/sealer.key'
+   ```
+
+2. Add `SEALER=file` and `SEALER_KEY_FILE=/opt/whatsmeow/sealer.key` to the settings. The
+   script gives the container that file, read-only and at the same path, and changes
+   nothing when it is not there.
+3. The script leaves a release that already runs as it is, so its container is set aside
+   first:
+
+   ```bash
+   sudo docker stop -t 30 whatsmeow-bridge
+   sudo docker rename whatsmeow-bridge whatsmeow-bridge-clear
+   sudo /opt/whatsmeow/deploy v0.5.0
+   ```
+
+   The log says `Sealed the keys of` once for each session. One it could not seal works
+   in the clear, and the next start tries again. Once all are sealed, remove the
+   container set aside, which would find them locked: `sudo docker rm
+   whatsmeow-bridge-clear`.
+
+To go back, or when that start failed, in the middle of sealing too: with the bridge
+stopped, write the keys back in the clear, take the two settings out, and start the
+container set aside under its old name.
+
+```bash
+sudo docker run --rm --env-file /opt/whatsmeow/bridge.env \
+  --mount type=bind,src=/opt/whatsmeow/sealer.key,dst=/opt/whatsmeow/sealer.key,readonly \
+  ghcr.io/matiasbattocchia/open-bsp-whatsmeow:v0.5.0 unseal
+```
 
 ## HTTP API (server-to-server only, bearer `BRIDGE_TOKEN`)
 

@@ -59,6 +59,19 @@ sessions() {
     "$(grep -o '"connected":' <<<"$list" | wc -l)"
 }
 
+# What the container is given: the settings, and the sealer's key when they name a file for
+# it, which the bridge reads where the machine has it. Nothing stops for one that is not
+# there: a bridge without it opens no session whose keys are sealed.
+given=(--env-file "$settings")
+key=$(setting SEALER_KEY_FILE) || true
+if [ -n "$key" ]; then
+  if [ ! -f "$key" ]; then
+    say "The file that SEALER_KEY_FILE names is not on the machine: nothing changed."
+    exit 1
+  fi
+  given+=(--mount "type=bind,src=$key,dst=$key,readonly")
+fi
+
 # Pulled while the old one still runs: nothing stops for a release that is not there.
 if ! docker pull -q "$repo:$tag" >/dev/null; then
   say "$tag has no image: nothing changed."
@@ -80,7 +93,7 @@ if [ -n "$before" ]; then
   docker rename "$name" "$name-previous"
 fi
 
-if docker run -d --name "$name" --restart unless-stopped --env-file "$settings" \
+if docker run -d --name "$name" --restart unless-stopped "${given[@]}" \
   -p "127.0.0.1:$port:$(setting PORT)" --log-opt max-size=50m --log-opt max-file=3 \
   "$repo:$tag" >/dev/null && comes_up; then
   say "$tag runs."
