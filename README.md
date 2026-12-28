@@ -211,8 +211,8 @@ is paired again, and v0.6.0 takes the store up again later. Meanwhile:
 - **A number that was moved stays moved**, to its stream and to the address it named
   last. What its old address was still owed is posted there.
 - **A post holds 20 items** whatever the session's `limit` says, which v0.6.0 finds as it
-  was. A consumer that asked for fewer because it can take no more is better off pulling
-  meanwhile.
+  was, for a number paired again there too. A consumer that asked for fewer because it can
+  take no more is better off pulling meanwhile.
 - **A number paired there says `paired_at: null`**, in v0.6.0 too.
 - **On Postgres nothing keeps two processes apart**: stop v0.6.0 first.
 
