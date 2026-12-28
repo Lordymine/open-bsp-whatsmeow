@@ -1496,9 +1496,12 @@ Postgres it answers `503 standby` to everything. A deploy therefore stops the ol
 process before the new one serves; the consumer's calls fail for a few seconds, then it
 hears the `disconnected` the old one wrote as it stopped, and `connected`. On Postgres a
 process that ended without letting the store go (it was killed, or its connection
-dropped) is given 10 seconds more, since it may be running still: it takes at most 6 to
+dropped) is given 10 seconds more, since it may be running still: it takes at most 9 to
 notice, and stops. One that was frozen for longer than that (its machine paused, its
-container stopped) stops the moment it wakes, without asking.
+container stopped) stops the moment it wakes, without asking. A connection may be cut
+with Postgres hearing nothing of it: the bridge has it end the session, and the lock with
+it, after 30 seconds of silence. A Postgres older than 14 cannot, and there the lock lasts
+as long as the server's TCP does, two hours unless somebody set less.
 
 On Postgres the lock belongs to one server session. A pooler in transaction mode gives
 each statement whichever session is free, so there the lock keeps nobody out, and can
@@ -1579,7 +1582,7 @@ delivered, and `timestamp`, when it was said.
 |---|---|---|---|
 | `connected` | `device` on a pairing, none on a reconnect | yes (`device_jid` too, contract 1) | yes |
 | `disconnected` | `cause` when it is not a dropped link: `keys_unavailable` | The socket dropped, and whatsmeow redials; or the bridge stopped, heard once it is back | The connection dropped, and gotd redials; or the bridge stopped, heard once it is back |
-| `logged_out` | `cause`; `reason`, the platform's own code, if it said one | `unlinked` (from the phone, or its device is gone from the store), `replaced` (the owner paired the account again, and the new pairing, delivered elsewhere from or to contract 1's push, speaks for it) | `revoked` (`AUTH_KEY_UNREGISTERED`, `SESSION_REVOKED`), `expired` (`SESSION_EXPIRED`), `duplicated` (`AUTH_KEY_DUPLICATED`), `deleted` (`USER_DEACTIVATED`), `unlinked` (its keys are gone from the store, or are another account's than its import said) |
+| `logged_out` | `cause`; `reason`, the platform's own code, if it said one | `unlinked` (from the phone, or its device is gone from the store), `replaced` (the owner paired the account again, delivered elsewhere, from or to contract 1's push: the new pairing speaks for it) | `revoked` (`AUTH_KEY_UNREGISTERED`, `SESSION_REVOKED`), `expired` (`SESSION_EXPIRED`), `duplicated` (`AUTH_KEY_DUPLICATED`), `deleted` (`USER_DEACTIVATED`), `unlinked` (its keys are gone from the store, or are another account's than its import said) |
 | `temporary_ban` | `code`, `expire` (seconds) | yes | none |
 | `banned` | | none | `USER_DEACTIVATED_BAN` |
 | `restricted` | | none | `FROZEN_METHOD_INVALID`: reads work, sends do not |

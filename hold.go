@@ -100,13 +100,19 @@ func holdFile(ctx context.Context, path string, log waLog.Logger) (release func(
 // Postgres lets a lock go the moment the connection holding it dies, which its holder
 // only learns by asking. So each asks every HOLD_CHECK, takes no answer within
 // HOLD_ANSWER for a no, and stops at once; and whoever takes a store that was not
-// let go on purpose waits HOLD_GRACE before it dials anybody, longer than both, for
-// the last holder to have stopped. A holder that stood still itself stops as it wakes
-// (watchHold).
+// let go on purpose waits HOLD_GRACE before it dials anybody, for the last holder to have
+// stopped: however slow the answers, a holder with no yes to what it asked in HOLD_GRACE
+// less HOLD_CHECK holds nothing (watchHold). One that stood still itself stops as it wakes.
+//
+// Postgres does not hear of a connection that is cut without a word, and would keep its lock
+// for as long as TCP keeps the connection: two hours, where nobody set less. So it is asked
+// to end the hold's session after HOLD_IDLE with nothing said, and no process that has one
+// is silent for as long.
 var (
 	HOLD_CHECK  = time.Second
 	HOLD_ANSWER = 5 * time.Second
 	HOLD_GRACE  = 10 * time.Second
+	HOLD_IDLE   = 30 * time.Second
 )
 
 // holdAdvisory holds the Postgres store: a session-level advisory lock, keyed by
@@ -126,29 +132,35 @@ func holdAdvisory(ctx context.Context, databaseURL string, log waLog.Logger, los
 		db.Close()
 		return nil, err
 	}
-	var holder int // the server's session the lock is of
-	err = refusePooled(ctx, db, conn)
-	if err == nil {
-		err = waitForHold(ctx, log, func() (held bool, err error) {
-			err = conn.QueryRowContext(ctx, `
-				select pg_try_advisory_lock(hashtext('open-bsp-whatsmeow'), hashtext(current_setting('search_path'))),
-					pg_backend_pid()`).Scan(&held, &holder)
-			return held, err
-		})
-	}
-	if err != nil {
+	if err := refusePooled(ctx, db, conn); err != nil {
 		conn.Close()
 		db.Close()
 		return nil, err
 	}
-	letGo := func() {
-		_, _ = conn.ExecContext(context.Background(),
-			`select pg_advisory_unlock(hashtext('open-bsp-whatsmeow'), hashtext(current_setting('search_path')))`)
+	// The session may be a pooler's, which lends it to somebody else next: it is left with
+	// neither the lock nor the timeout.
+	hold := holding{conn: conn, answer: answer}
+	letGo := func(first ...string) {
+		for _, statement := range append(first, `discard all`) {
+			_ = hold.exec(context.Background(), statement) // once one has no answer, the rest fail at once
+		}
 		conn.Close()
 		db.Close()
 	}
-
-	if err := markHeld(ctx, conn, log, grace); err != nil {
+	if err := hold.exec(ctx, fmt.Sprintf(`set idle_session_timeout = %d`, HOLD_IDLE.Milliseconds())); err != nil {
+		log.Warnf("A holder whose connection is cut may keep the store from everybody for hours: Postgres ends a silent session since version 14 (%v)", err)
+	}
+	var holder int // the server's session the lock is of
+	err = waitForHold(ctx, log, func() (held bool, err error) {
+		err = hold.ask(ctx, `
+			select pg_try_advisory_lock(hashtext('open-bsp-whatsmeow'), hashtext(current_setting('search_path'))),
+				pg_backend_pid()`, &held, &holder)
+		return held, err
+	})
+	if err == nil {
+		err = markHeld(ctx, hold, log, grace)
+	}
+	if err != nil {
 		letGo()
 		return nil, err
 	}
@@ -156,9 +168,11 @@ func holdAdvisory(ctx context.Context, databaseURL string, log waLog.Logger, los
 	done, checking := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(checking)
-		if err := watchHold(done, every, grace-every, time.Now, func() error {
-			check, cancel := context.WithTimeout(context.Background(), answer)
+		if err := watchHold(done, every, grace-every, time.Now, func(by time.Time) error {
+			inTime, cancel := context.WithDeadline(context.Background(), by)
 			defer cancel()
+			check, enough := context.WithTimeout(inTime, answer)
+			defer enough()
 			session, err := serverSession(check, conn)
 			if err == nil && session != holder {
 				err = errors.New("another session of the server's answers its connection")
@@ -172,9 +186,29 @@ func holdAdvisory(ctx context.Context, databaseURL string, log waLog.Logger, los
 	return func() {
 		close(done)
 		<-checking
-		_, _ = conn.ExecContext(context.Background(), `update bridge_hold set released = true`)
-		letGo()
+		letGo(`update bridge_hold set released = true`)
 	}, nil
+}
+
+// holding is the connection a store is held on, or waited for. What it is told has answer to
+// be answered in: a process that waits may have its own connection cut, and ends, to be
+// started again, rather than wait for TCP to say so.
+type holding struct {
+	conn   *sql.Conn
+	answer time.Duration
+}
+
+func (h holding) exec(ctx context.Context, statement string) error {
+	ctx, enough := context.WithTimeout(ctx, h.answer)
+	defer enough()
+	_, err := h.conn.ExecContext(ctx, statement)
+	return err
+}
+
+func (h holding) ask(ctx context.Context, query string, into ...any) error {
+	ctx, enough := context.WithTimeout(ctx, h.answer)
+	defer enough()
+	return h.conn.QueryRowContext(ctx, query).Scan(into...)
 }
 
 // errPooled is why a store behind a pooler in transaction mode is refused.
@@ -223,17 +257,17 @@ func serverSession(ctx context.Context, conn *sql.Conn) (pid int, err error) {
 
 // markHeld writes in the store that this process holds it, once the last one that did has
 // stopped: at once when it let the store go itself, and after grace when it did not.
-func markHeld(ctx context.Context, conn *sql.Conn, log waLog.Logger, grace time.Duration) error {
+func markHeld(ctx context.Context, hold holding, log waLog.Logger, grace time.Duration) error {
 	for _, statement := range []string{
 		"create schema if not exists " + schemaName,
 		"create table if not exists bridge_hold (one integer primary key, released boolean not null)",
 	} {
-		if _, err := conn.ExecContext(ctx, statement); err != nil {
+		if err := hold.exec(ctx, statement); err != nil {
 			return err
 		}
 	}
 	released := true
-	err := conn.QueryRowContext(ctx, `select released from bridge_hold`).Scan(&released)
+	err := hold.ask(ctx, `select released from bridge_hold`, &released)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -246,9 +280,8 @@ func markHeld(ctx context.Context, conn *sql.Conn, log waLog.Logger, grace time.
 		}
 	}
 	// which asks once more whether the hold is still there
-	_, err = conn.ExecContext(ctx, `
+	return hold.exec(ctx, `
 		insert into bridge_hold (one, released) values (1, false) on conflict (one) do update set released = false`)
-	return err
 }
 
 // watchHold asks every so often whether the store is held still, and returns why it is not,
@@ -256,9 +289,17 @@ func markHeld(ctx context.Context, conn *sql.Conn, log waLog.Logger, grace time.
 // store after it waits: its machine paused, its container frozen. It has asked nothing
 // meanwhile, and wakes with every client it had. So one that wakes most or later after the
 // last time it asked and was told yes holds nothing, and does not ask: each second it did
-// would be one of two clients on one session.
-func watchHold(done <-chan struct{}, every, most time.Duration, now func() time.Time, ask func() error) error {
+// would be one of two clients on one session. Nor does an answer that comes as late count,
+// and ask is told by when it is to have one.
+func watchHold(done <-chan struct{}, every, most time.Duration, now func() time.Time, ask func(by time.Time) error) error {
 	last := now()
+	stoodStill := func(at time.Time) error {
+		// By either clock: a paused machine's own may have stood still with it.
+		if away := max(at.Sub(last), at.Round(0).Sub(last.Round(0))); away >= most {
+			return fmt.Errorf("the process stood still for %s", away)
+		}
+		return nil
+	}
 	for {
 		select {
 		case <-done:
@@ -266,11 +307,13 @@ func watchHold(done <-chan struct{}, every, most time.Duration, now func() time.
 		case <-time.After(every):
 		}
 		asked := now()
-		// By either clock: a paused machine's own may have stood still with it.
-		if away := max(asked.Sub(last), asked.Round(0).Sub(last.Round(0))); away >= most {
-			return fmt.Errorf("the process stood still for %s", away)
+		if err := stoodStill(asked); err != nil {
+			return err
 		}
-		if err := ask(); err != nil {
+		if err := ask(last.Add(most)); err != nil {
+			return err
+		}
+		if err := stoodStill(now()); err != nil {
 			return err
 		}
 		last = asked

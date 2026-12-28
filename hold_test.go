@@ -182,40 +182,179 @@ func TestAStoreWithNoLockStartsAllTheSame(t *testing.T) {
 }
 
 // A process that stood still for as long as the next holder waits, by its own clock or by
-// the wall's, knows as it wakes that it holds nothing, and does not ask first. One asked in
-// time goes on until it is told no. Catches a process thawed beside the one that took its
-// place, on the same sessions for as long as an answer takes.
+// the wall's, knows as it wakes that it holds nothing, and does not ask first; nor does it
+// believe the yes it was waiting for. One asked in time goes on until it is told no. Catches
+// a process thawed beside the one that took its place, on the same sessions for as long as
+// an answer takes.
 func TestAHolderThatStoodStillHoldsNothing(t *testing.T) {
-	const every = time.Millisecond
+	const every, most = time.Millisecond, 9 * time.Second
 	begun := time.Now()
 	for name, stood := range map[string]func(time.Duration) time.Time{
 		"frozen": begun.Add,
 		"paused": func(away time.Duration) time.Time { return begun.Round(0).Add(away) }, // whose own clock stood still too
 	} {
-		asked, seconds := 0, 0
-		clock := func() time.Time {
-			if seconds++; asked == 3 {
-				seconds += 9
+		// The clock is read once at first, and as each answer is asked for and comes.
+		for when, reading := range map[string]int{"as it waits for the third answer": 7, "before the fourth is asked for": 8} {
+			asked, read, seconds := 0, 0, 0
+			clock := func() time.Time {
+				seconds++
+				if read++; read == reading {
+					seconds += 9
+				}
+				return stood(time.Duration(seconds) * time.Second)
 			}
-			return stood(time.Duration(seconds) * time.Second)
-		}
-		err := watchHold(nil, every, 9*time.Second, clock, func() error {
-			if asked++; asked > 10 {
-				return errors.New("it goes on asking")
+			err := watchHold(nil, every, most, clock, func(time.Time) error {
+				if asked++; asked > 10 {
+					return errors.New("it goes on asking")
+				}
+				return nil
+			})
+			if err == nil || asked != 3 || read != reading {
+				t.Errorf("%s %s: it asks %d times, reads the clock %d, and says %v", name, when, asked, read, err)
 			}
-			return nil
-		})
-		if err == nil || asked != 3 {
-			t.Errorf("%s: it asks %d times, and says %v", name, asked, err)
 		}
 	}
-	if err := watchHold(nil, every, 9*time.Second, time.Now, func() error { return errors.New("no") }); err == nil {
+	// Slow answers leave the next one no more time than the store is its own.
+	var asks []time.Time
+	if err := watchHold(nil, every, most, time.Now, func(by time.Time) error {
+		if n := len(asks); n > 0 && by.After(asks[n-1].Add(most)) {
+			t.Errorf("answer %d may come %s after the last was asked for", n+1, by.Sub(asks[n-1]))
+		}
+		if asks = append(asks, time.Now()); len(asks) == 4 {
+			return errors.New("no")
+		}
+		time.Sleep(20 * time.Millisecond)
+		return nil
+	}); err == nil || len(asks) != 4 {
 		t.Error("told no, it holds the store still")
 	}
 	done := make(chan struct{})
 	close(done)
-	if err := watchHold(done, time.Hour, 9*time.Second, time.Now, nil); err != nil {
+	if err := watchHold(done, time.Hour, most, time.Now, nil); err != nil {
 		t.Error(err)
+	}
+}
+
+// lineTo is the Postgres at dsn through a line that can be cut, after which it carries
+// nothing, and neither end hears of it.
+func lineTo(t *testing.T, dsn string) (through string, cut func()) {
+	t.Helper()
+	to, err := pgconn.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	network, address := pgconn.NetworkAddress(to.Host, to.Port)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var isCut atomic.Bool
+	over, end := context.WithCancel(context.Background())
+	t.Cleanup(func() { listener.Close(); end() })
+	carry := func(to, from net.Conn) {
+		context.AfterFunc(over, func() { from.Close() })
+		piece := make([]byte, 32<<10)
+		for {
+			n, err := from.Read(piece)
+			if isCut.Load() {
+				return
+			}
+			if err != nil {
+				to.Close()
+				return
+			}
+			_, _ = to.Write(piece[:n])
+		}
+	}
+	go func() {
+		for {
+			near, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			far, err := net.Dial(network, address)
+			if err != nil {
+				near.Close()
+				continue
+			}
+			go carry(near, far)
+			go carry(far, near)
+		}
+	}()
+	return fmt.Sprintf("postgres://%s@%s/%s?sslmode=disable", to.User, listener.Addr(), to.Database), func() { isCut.Store(true) }
+}
+
+// The line between the process that holds the store and Postgres is cut, and neither hears
+// of it. The holder stops, or ends if it was asked to, and only then has another the store,
+// once Postgres has heard nothing for HOLD_IDLE. One that waited on that line ends too.
+// Catches sessions nobody serves until the server's TCP gives up, two hours later, and a
+// process that never ends.
+func TestAHolderCutOffIsReplaced(t *testing.T) {
+	server := os.Getenv(testPostgresEnv)
+	if server == "" {
+		t.Skip(testPostgresEnv + " is unset")
+	}
+	if HOLD_IDLE <= HOLD_GRACE || HOLD_IDLE <= HOLD_RETRY {
+		t.Errorf("Postgres ends the session of a process silent for %s, and one that waits is for %s", HOLD_IDLE, max(HOLD_GRACE, HOLD_RETRY))
+	}
+	holdsOften(t)
+	check, answer, grace, idle := HOLD_CHECK, HOLD_ANSWER, HOLD_GRACE, HOLD_IDLE
+	t.Cleanup(func() { HOLD_CHECK, HOLD_ANSWER, HOLD_GRACE, HOLD_IDLE = check, answer, grace, idle })
+	HOLD_CHECK, HOLD_ANSWER, HOLD_GRACE, HOLD_IDLE = 100*time.Millisecond, 500*time.Millisecond, time.Second, 2*time.Second
+	for _, asked := range []bool{false, true} {
+		url := freshDatabase(t, server)
+		through, cut := lineTo(t, url)
+		lost := make(chan struct{})
+		first, err := holdStore(context.Background(), through, waLog.Noop, func() { close(lost) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		held := make(chan func(), 1)
+		go func() {
+			second, err := holdStore(context.Background(), url, waLog.Noop, func() { t.Error("the second's hold is lost") })
+			if err != nil {
+				t.Error(err)
+				second = func() {}
+			}
+			held <- second
+		}()
+		waited := make(chan error, 1)
+		go func() {
+			_, err := holdStore(context.Background(), through, waLog.Noop, func() {})
+			waited <- err
+		}()
+		time.Sleep(200 * time.Millisecond)
+		cut()
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			if !asked {
+				<-lost
+			}
+			first()
+		}()
+		select {
+		case <-ended:
+		case second := <-held:
+			second()
+			t.Fatal("a second process holds the store before the first has stopped")
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the first goes on (asked to stop: %t)", asked)
+		}
+		select {
+		case err := <-waited:
+			if err == nil {
+				t.Error("one that waited on the line that was cut holds the store")
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("one that waited on the line that was cut waits for ever")
+		}
+		select {
+		case second := <-held:
+			second()
+		case <-time.After(10 * time.Second):
+			t.Fatal("nobody holds the store")
+		}
 	}
 }
 
@@ -395,9 +534,10 @@ func (p *pooler) serve(client net.Conn) {
 
 // A lock taken through a pooler in transaction mode is the pooler's. The bridge says so and
 // does not start: however the pooler lends its sessions, whether or not another process holds
-// the store, and leaving no lock there. In session mode it holds the store as with no pooler.
-// Catches a bridge that runs there beside another, and one that waits for ever, in standby,
-// for a lock its own last run left with the pooler.
+// the store, and leaving no lock there. In session mode it holds the store as with no pooler,
+// and the session goes back as it was lent. Catches a bridge that runs there beside another,
+// one that waits for ever, in standby, for a lock its own last run left with the pooler, and
+// somebody else's session ended after it.
 func TestAPoolerInTransactionModeIsRefused(t *testing.T) {
 	server := os.Getenv(testPostgresEnv)
 	if server == "" {
@@ -442,6 +582,22 @@ func TestAPoolerInTransactionModeIsRefused(t *testing.T) {
 	}
 	refused("another process holding it")
 	release()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		p.mu.Lock()
+		back := len(p.idle)
+		p.mu.Unlock()
+		if back == 3 {
+			break
+		}
+	}
+	for range 3 {
+		session := p.lend()
+		said, err := session.Exec(context.Background(), `select current_setting('idle_session_timeout'), count(*) from pg_locks
+			where locktype = 'advisory' and pid = pg_backend_pid()`).ReadAll()
+		if err != nil || string(said[0].Rows[0][0]) != "0" || string(said[0].Rows[0][1]) != "0" {
+			t.Errorf("the pooler has a session back with %q: %v", said[0].Rows, err)
+		}
+	}
 }
 
 // The connection the store is held on is asked whose session it is, and not only whether it
