@@ -1538,8 +1538,10 @@ var errSessionGone = errors.New("the session is gone")
 // A session that contract 1's push has delivered goes to the stream once it asks for
 // anything of its delivery, between two of its items. What it was owed as before goes to
 // the address it had, what is held of WhatsApp's queue so far among it: the files its
-// messages name are there.
+// messages name are there. A file going to an address that hangs may take longer than the
+// caller waits, on every try, so the change is made though the caller is gone.
 func (m *Manager) Update(ctx context.Context, session *Session, window *int, ask deliveryAsk) error {
+	ctx = context.WithoutCancel(ctx)
 	asks := ask != deliveryAsk{}
 	if asks && !session.delivery().streamed() {
 		session.handing.Lock()

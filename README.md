@@ -190,7 +190,8 @@ be posted.
 to, or with `delivery: "pull"`. What it was owed until then still goes to the old
 address, as contract 1 posts it, and neither address hears that the number came or went.
 The answer comes once the message being handed over is written, so a large file on its
-way to the old address holds it back; a call given up on may be made again.
+way to the old address holds it back. A number whose call was given up on moves all the
+same, and the call may be made again.
 
 **A session says when it was paired**, in `paired_at`, and `null` when a version before
 this one paired it.

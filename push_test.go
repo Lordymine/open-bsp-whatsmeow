@@ -940,6 +940,32 @@ func TestASessionOfContract1GoesToTheStream(t *testing.T) {
 	})
 }
 
+// A consumer that gives up on its move, which waits for a file on its way to the old
+// address, finds the number moved once that file is through. Catches a number that never
+// leaves an address that hangs, however often its consumer asks.
+func TestAMoveItsConsumerGivesUpOnIsMade(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		old := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		defer old.Close()
+		b := newRestartable(t, newStore())
+		session := b.pair(t, "", `{"organization_id": "acme", "webhook_url": "`+old.URL+`"}`)
+
+		ctx, giveUp := context.WithCancel(context.Background())
+		session.handing.RLock() // as a message is while its file goes there
+		moved := make(chan error, 1)
+		go func() { moved <- b.Update(ctx, session, nil, deliveryAsk{Delivery: deliveryPull}) }()
+		giveUp()
+		session.handing.RUnlock()
+		if err := <-moved; err != nil {
+			t.Error(err)
+		}
+		b.again()
+		if got, want := b.patched(t, `{}`), "200 pull  0 12"; got != want {
+			t.Errorf("after a restart it answers %q, not %q", got, want)
+		}
+	})
+}
+
 // Contract 2's push needs the address itself: the bridge's own base is contract 1's,
 // and what is no http address would never be posted to. A limit is a post's, and each pull
 // names its own.
