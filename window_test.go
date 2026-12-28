@@ -197,8 +197,9 @@ func TestAPushSessionsReceiverHearsTheGap(t *testing.T) {
 }
 
 // A window is asked within the bridge's bounds, at pairing or later, and kept in
-// the session's mapping, which is what survives a restart. Catches a window past
-// WINDOW_MAX taken, and one changed only in memory.
+// the session's mapping, which is what survives a restart. A session the bridge does not
+// have is named in its refusal. Catches a window past WINDOW_MAX taken, and one changed
+// only in memory.
 func TestAWindowIsAskedWithinTheBridgesBounds(t *testing.T) {
 	ctx := context.Background()
 	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
@@ -239,6 +240,12 @@ func TestAWindowIsAskedWithinTheBridgesBounds(t *testing.T) {
 	}
 	if code, answer := status(http.MethodPatch, `{"window_hours": 0}`); code != http.StatusOK || answer.WindowHours != 12 {
 		t.Errorf("PATCH 0, the bridge's: %d %+v", code, answer)
+	}
+
+	resp, data = contractCall(t, server, http.MethodPatch, "/sessions/5491100000101@acme", "2", `{"window_hours": 24}`)
+	if code, _ := refusalOf(t, data); resp.StatusCode != http.StatusNotFound || code != "unknown_session" ||
+		!strings.Contains(string(data), "unknown session 5491100000101@acme") {
+		t.Errorf("PATCH of a session the bridge does not have: %d %s", resp.StatusCode, data)
 	}
 }
 

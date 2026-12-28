@@ -1581,12 +1581,13 @@ func (s *Server) handleSessionUpdate(w http.ResponseWriter, r *http.Request) {
 		badBody(w, r, err)
 		return
 	}
-	session, ok := s.resolve(w, r, r.PathValue("session"))
+	ref := r.PathValue("session")
+	session, ok := s.resolve(w, r, ref)
 	if !ok {
 		return
 	}
 	if session == nil {
-		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session", nil)
+		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+ref, nil)
 		return
 	}
 	if req.WindowHours != nil {
@@ -1601,7 +1602,7 @@ func (s *Server) handleSessionUpdate(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
 		return
 	case errors.Is(err, errSessionGone):
-		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session", nil)
+		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+ref, nil)
 		return
 	case err != nil:
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
