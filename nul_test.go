@@ -114,6 +114,42 @@ func TestANULReachesNoConsumerAndLosesNothing(t *testing.T) {
 	})
 }
 
+// A consumer presses a bot's button by the words it was given for it, its title or its id,
+// on the message as it was named to it, and the bot hears its own, NULs and all. Catches a
+// button nobody can press, and one the bot does not know.
+func TestAButtonWithANULIsPressedByItsPlainWords(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		m, _ := compatServer(t, openStore(t, newStore()), &Config{})
+		device := linkedDevice(t, m.store, ownNumber, 1)
+		session := m.register(device, &SessionMapping{DeviceJID: device.ID.String(), OrganizationID: "org", Address: ownNumber, Delivery: deliveryPull})
+		offered := messageFrom(anaJID, "B\x001", &waE2E.Message{ButtonsMessage: &waE2E.ButtonsMessage{
+			ContentText: proto.String("¿Seguimos?"),
+			Buttons: []*waE2E.ButtonsMessage_Button{{
+				ButtonID:   proto.String("s\x00i"),
+				ButtonText: &waE2E.ButtonsMessage_Button_ButtonText{DisplayText: proto.String("Cla\x00ro")},
+			}},
+		}})
+		var given WebhookMessage
+		if lines := linesOf(t, m, session, "messages", offered); len(lines) != 1 || json.Unmarshal(plainJSON([]byte(lines[0])), &given) != nil {
+			t.Fatalf("the buttons left %q", lines)
+		}
+		re := given.ExternalID
+		for _, said := range []string{"claro", "si"} {
+			press, _, err := pressFor(m.store, session, MessageContent{Type: "text", Text: said, ReMessageID: re})
+			if err != nil {
+				t.Errorf("%q: %v", said, err)
+			}
+			pressed := press.GetButtonsResponseMessage()
+			if pressed.GetSelectedButtonID() != "s\x00i" || pressed.GetSelectedDisplayText() != "Cla\x00ro" {
+				t.Errorf("%q on %s presses %v", said, re, press)
+			}
+		}
+		if _, _, err := pressFor(m.store, session, MessageContent{Type: "text", Text: "no", ReMessageID: re}); err == nil || !strings.Contains(err.Error(), `"Claro"`) {
+			t.Errorf("one that names no button hears %v", err)
+		}
+	})
+}
+
 // What is posted, and what refuses, says no NUL either, and what somebody typed that only
 // looks like one is theirs. Catches a consumer on Postgres refusing a batch, and the
 // session's traffic behind it, for ever.

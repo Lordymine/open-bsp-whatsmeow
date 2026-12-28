@@ -241,7 +241,8 @@ func responseText(msg *waE2E.Message) (text string, ctx *waE2E.ContextInfo) {
 }
 
 // rememberInteractive keeps the choices a message carries, if it carries any,
-// under the message's external id — the id an answer will reply to.
+// under the message's external id as a consumer is given it — the id an answer will
+// reply to.
 func (m *Manager) rememberInteractive(externalID string, content *MessageContent) {
 	choices := content.Data
 	if content.Interactive != nil {
@@ -249,14 +250,15 @@ func (m *Manager) rememberInteractive(externalID string, content *MessageContent
 	} else if content.Type != "data" || content.Kind != "interactive" {
 		return
 	}
-	if err := m.store.SaveInteractive(context.Background(), externalID, choices); err != nil {
+	if err := m.store.SaveInteractive(context.Background(), plainText(externalID), choices); err != nil {
 		m.log.Errorf("Save interactive %s failed: %v", externalID, err)
 	}
 }
 
 // pressFor is the answer a text makes to the interactive message it replies to,
-// when it names one of that message's options; nil when the text replies to no
-// interactive message the bridge kept, or to one with nothing to press. Naming
+// when it names one of that message's options, in the words a consumer is given for
+// it (plainText): the press says it in the bot's own. Nil when the text replies to
+// no interactive message the bridge kept, or to one with nothing to press. Naming
 // none of the options of one that has some is a refusal that lists them.
 func pressFor(store *Store, session *Session, content MessageContent) (*waE2E.Message, int, error) {
 	// a forward is a copy of another message, and answers nothing
@@ -274,7 +276,8 @@ func pressFor(store *Store, session *Session, content MessageContent) (*waE2E.Me
 	var picked *InteractiveOption
 	for i := range data.Options {
 		o := &data.Options[i]
-		if strings.EqualFold(said, strings.TrimSpace(o.Title)) || (o.ID != "" && said == o.ID) {
+		title, id := plainText(o.Title), plainText(o.ID)
+		if strings.EqualFold(said, strings.TrimSpace(title)) || (id != "" && said == id) {
 			picked = o
 			break
 		}
@@ -282,7 +285,7 @@ func pressFor(store *Store, session *Session, content MessageContent) (*waE2E.Me
 	if picked == nil {
 		titles := make([]string, 0, len(data.Options))
 		for _, o := range data.Options {
-			titles = append(titles, fmt.Sprintf("%q", o.Title))
+			titles = append(titles, fmt.Sprintf("%q", plainText(o.Title)))
 		}
 		return nil, http.StatusUnprocessableEntity, fmt.Errorf(
 			"%q is none of that message's options — answer with one of %s, "+
