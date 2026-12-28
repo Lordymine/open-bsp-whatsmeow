@@ -434,21 +434,36 @@ func TestAStartDialsEachSessionAfterItsOwnJitter(t *testing.T) {
 	}
 	m := NewManager(st, NewOpenBSP(&Config{BridgeToken: "t"}), waLog.Noop)
 	t.Cleanup(m.outbox.Close)
-	var dials, draws atomic.Int32
-	m.connect = func(*Session) error { dials.Add(1); return nil }
-	m.jitter = func() time.Duration { return time.Duration(draws.Add(1)) * 20 * time.Millisecond }
-	if err := m.Start(context.Background()); err != nil {
+	var due []time.Time // when each wait drawn is over
+	m.jitter = func() time.Duration {
+		wait := time.Duration(len(due)+1) * 20 * time.Millisecond
+		due = append(due, time.Now().Add(wait))
+		return wait
+	}
+	dialled, answered := make(chan time.Time, 2), make(chan struct{})
+	m.connect = func(*Session) error { dialled <- time.Now(); <-answered; return nil }
+	var err error
+	started := doing(func() { err = m.Start(context.Background()) })
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Error("the start waits for a session it dials")
+	}
+	close(answered)
+	if <-started; err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if n := dials.Load(); n != 0 {
-		t.Fatalf("%d session(s) dialled as the start ran, before any jitter", n)
+	if len(due) != 2 {
+		t.Fatalf("%d wait(s) drawn for 2 sessions", len(due))
 	}
-	if n := draws.Load(); n != 2 {
-		t.Errorf("%d wait(s) drawn for 2 sessions", n)
-	}
-	for deadline := time.Now().Add(5 * time.Second); dials.Load() < 2; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d of 2 sessions dialled once their waits passed", dials.Load())
+	for n, over := range due {
+		select {
+		case at := <-dialled:
+			if at.Before(over) {
+				t.Errorf("a session is dialled %s before its wait is over", over.Sub(at))
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%d of 2 sessions dialled once their waits passed", n)
 		}
 	}
 

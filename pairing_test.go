@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -589,15 +590,27 @@ func TestASessionsLastWordComesBeforeThePairingThatFollowsIt(t *testing.T) {
 // connected.
 func TestASessionReplacedAsItEndsSaysNothing(t *testing.T) {
 	m, held := pullHarness(t)
-	m.ackedRetry = []time.Duration{200 * time.Millisecond, 200 * time.Millisecond, 200 * time.Millisecond}
+	m.ackedRetry = slices.Repeat([]time.Duration{20 * time.Millisecond}, 500)
 	old := heldSession(t, m, "org", held.Address, 1)
+	pairing := func() bool { // has the number's turn, which the logout then waits for
+		lock, ok := m.turns.Load(old.key())
+		if !ok || lock.(*sync.Mutex).TryLock() {
+			if ok {
+				lock.(*sync.Mutex).Unlock()
+			}
+			return false
+		}
+		return true
+	}
 	if _, err := m.store.DB.Exec(`create trigger refuse before insert on bridge_sessions
 		begin select raise(abort, 'refused'); end`); err != nil {
 		t.Fatal(err)
 	}
 	var both sync.WaitGroup
 	both.Go(func() { pairs(t, m, "org", held.Address, 2, deliveryPull, m.stream) }) // being saved
-	time.Sleep(50 * time.Millisecond)
+	for deadline := time.Now().Add(30 * time.Second); !pairing() && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 	both.Go(func() { m.handleEvent(old, &events.LoggedOut{Reason: events.ConnectFailureLoggedOut}) })
 	time.Sleep(50 * time.Millisecond)
 	if _, err := m.store.DB.Exec(`drop trigger refuse`); err != nil {

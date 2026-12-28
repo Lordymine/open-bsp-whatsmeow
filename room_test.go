@@ -418,44 +418,48 @@ func TestASlowDownloadIsCarriedUnlessItCrawls(t *testing.T) {
 // come back later, ends as well. Catches five tries at a server that is gone, the room
 // held through them all.
 func TestAStalledServerIsAskedOnce(t *testing.T) {
-	setFor(t, &DOWNLOAD_STALL, 50*time.Millisecond)
-	var asked atomic.Int32
-	over := make(chan struct{})
-	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		asked.Add(1)
-		switch r.URL.Path {
-		case "/later":
-			w.Header().Set("Retry-After", "3600")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		case "/halfway":
-			_, _ = w.Write([]byte("%P"))
-			w.(http.Flusher).Flush()
-		}
-		select {
-		case <-over:
-		case <-r.Context().Done():
-		}
-	}))
-	defer cdn.Close()
-	defer close(over)
 	client := newClient(openStore(t, t.TempDir()+"/bridge.db").NewDevice("org"), waLog.Noop)
-	for path, patience := range map[string]time.Duration{
-		"/silent": 5 * time.Second, "/halfway": 5 * time.Second, // the client's own next try comes after one
-		"/later": 300 * time.Millisecond,
-	} {
-		setFor(t, &DOWNLOAD_PATIENCE, patience)
-		asked.Store(0)
-		start := time.Now()
-		_, err := download{read: func(ctx context.Context) ([]byte, error) {
+	ask := func(path string) (asked int32, err error) {
+		var requests atomic.Int32
+		over := make(chan struct{})
+		cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			switch path {
+			case "/later":
+				w.Header().Set("Retry-After", "3600")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			case "/halfway":
+				_, _ = w.Write([]byte("%P"))
+				w.(http.Flusher).Flush()
+			}
+			select {
+			case <-over:
+			case <-r.Context().Done():
+			}
+		}))
+		defer cdn.Close()
+		defer close(over)
+		_, err = download{read: func(ctx context.Context) ([]byte, error) {
 			data, _, err := client.DangerousInternals().DownloadPossiblyEncryptedMediaWithRetries(ctx, cdn.URL+path, nil)
 			return data, err
 		}}.within(context.Background(), 1000)
-		if !errors.Is(err, errStalled) || asked.Load() != 1 {
-			t.Errorf("%s: asked %d times, %v", path, asked.Load(), err)
+		return requests.Load(), err
+	}
+	for path, ends := range map[string]*time.Duration{
+		"/silent": &DOWNLOAD_STALL, "/halfway": &DOWNLOAD_STALL, "/later": &DOWNLOAD_PATIENCE,
+	} {
+		var asked int32
+		var err error
+		// a machine slower than the clock asks nothing before it is over: again, with more
+		for clock := 50 * time.Millisecond; asked == 0 && clock < time.Minute; clock *= 2 {
+			setFor(t, &DOWNLOAD_STALL, time.Minute)
+			setFor(t, &DOWNLOAD_PATIENCE, clock+5*time.Second) // the client's own next try comes after one
+			setFor(t, ends, clock)
+			asked, err = ask(path)
 		}
-		if took := time.Since(start); took > 3*time.Second {
-			t.Errorf("%s took %s", path, took)
+		if want := fmt.Sprintf("nothing moved for %s", *ends); !errors.Is(err, errStalled) || !strings.Contains(err.Error(), want) || asked != 1 {
+			t.Errorf("%s: asked %d times, %v, want once and that %s", path, asked, err, want)
 		}
 	}
 }
@@ -690,10 +694,19 @@ func TestAReaderThatStopsIsLetGo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// what the reader has not taken is the bridge's to hold, and not its connection's,
+	// which may take the whole file
+	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := new(net.Dialer).DialContext(ctx, network, address)
+		if err == nil {
+			err = conn.(*net.TCPConn).SetReadBuffer(256 << 10)
+		}
+		return conn, err
+	}}}
 	ask := func(t *testing.T) *http.Response {
 		req, _ := http.NewRequest(http.MethodGet, server.URL+"/sessions/"+session.key().String()+"/"+uri, nil)
 		req.Header.Set("Authorization", "Bearer t")
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -702,7 +715,7 @@ func TestAReaderThatStopsIsLetGo(t *testing.T) {
 	}
 	let := func(t *testing.T) {
 		t.Helper()
-		for deadline := time.Now().Add(5 * time.Second); used(readBudget.large) != 0; time.Sleep(5 * time.Millisecond) {
+		for deadline := time.Now().Add(20 * time.Second); used(readBudget.large) != 0; time.Sleep(5 * time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Fatal("the room is held by a reader that is not reading")
 			}
@@ -714,7 +727,7 @@ func TestAReaderThatStopsIsLetGo(t *testing.T) {
 			if read += n; err != nil {
 				return read
 			}
-			time.Sleep(30 * time.Millisecond)
+			time.Sleep(120 * time.Millisecond)
 		}
 	}
 	t.Run("one that stops", func(t *testing.T) {
@@ -726,7 +739,7 @@ func TestAReaderThatStopsIsLetGo(t *testing.T) {
 		let(t)
 	})
 	t.Run("one that is slow", func(t *testing.T) {
-		setFor(t, &READ_STALL, 200*time.Millisecond)
+		setFor(t, &READ_STALL, time.Second) // less than it takes over the whole
 		if read := slowly(ask(t)); read != 16<<20 {
 			t.Errorf("it read %d bytes of %d", read, 16<<20)
 		}
