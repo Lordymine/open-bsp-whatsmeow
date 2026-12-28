@@ -286,9 +286,9 @@ func lineTo(t *testing.T, dsn string) (through string, cut func()) {
 
 // The line between the process that holds the store and Postgres is cut, and neither hears
 // of it. The holder stops, or ends if it was asked to, and only then has another the store,
-// once Postgres has heard nothing for HOLD_IDLE. One that waited on that line ends too.
-// Catches sessions nobody serves until the server's TCP gives up, two hours later, and a
-// process that never ends.
+// once Postgres has heard nothing for HOLD_IDLE, and opens it, whatever the first was
+// writing. One that waited on that line ends too. Catches sessions nobody serves until the
+// server's TCP gives up, two hours later, and a process that never ends.
 func TestAHolderCutOffIsReplaced(t *testing.T) {
 	server := os.Getenv(testPostgresEnv)
 	if server == "" {
@@ -324,6 +324,13 @@ func TestAHolderCutOffIsReplaced(t *testing.T) {
 			waited <- err
 		}()
 		time.Sleep(200 * time.Millisecond)
+		batch, err := openStore(t, through).DB.Begin() // it is writing one as the line is cut
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := batch.Exec(`insert into bridge_stream (address, kind, payload, queued_at) values ('s', 'word', '{}', 1)`); err != nil {
+			t.Fatal(err)
+		}
 		cut()
 		ended := make(chan struct{})
 		go func() {
@@ -351,6 +358,13 @@ func TestAHolderCutOffIsReplaced(t *testing.T) {
 		}
 		select {
 		case second := <-held:
+			within, enough := context.WithTimeout(context.Background(), 10*time.Second)
+			if store, err := OpenStore(within, url, waLog.Noop); err != nil {
+				t.Errorf("the second holds the store and does not open it: %v", err)
+			} else {
+				store.DB.Close()
+			}
+			enough()
 			second()
 		case <-time.After(10 * time.Second):
 			t.Fatal("nobody holds the store")

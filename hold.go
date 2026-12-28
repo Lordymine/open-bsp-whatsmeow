@@ -278,6 +278,15 @@ func markHeld(ctx context.Context, hold holding, log waLog.Logger, grace time.Du
 			return ctx.Err()
 		case <-time.After(grace):
 		}
+		// It has stopped. Where its connections were cut without a word, a transaction it was
+		// in the middle of is open still, and OpenStore would wait for it as long as TCP.
+		if err := hold.exec(ctx, `
+			select pg_terminate_backend(pid) from pg_stat_activity
+			where state = 'idle in transaction' and usename = current_user and datname = current_database() and pid in (
+				select pg_locks.pid from pg_locks join pg_class on pg_class.oid = relation
+				join pg_namespace on pg_namespace.oid = relnamespace where nspname = current_schema())`); err != nil {
+			log.Warnf("A transaction the last holder left open may keep the store waiting: %v", err)
+		}
 	}
 	// which asks once more whether the hold is still there
 	return hold.exec(ctx, `
