@@ -966,6 +966,34 @@ func TestAMoveItsConsumerGivesUpOnIsMade(t *testing.T) {
 	})
 }
 
+// A logout its caller gives up on, which waits for a word its receiver hangs on, forgets the
+// session once the word is through: WhatsApp has logged it out by then. Catches the next
+// start saying logged_out of a number its owner logged out.
+func TestALogoutItsCallerGivesUpOnIsMade(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		b := newRestartable(t, newStore())
+		session := heldSession(t, b.Manager, "acme", ownNumber, 3)
+		asked := logsOut(b.Manager)
+
+		ctx, giveUp := context.WithCancel(context.Background())
+		answered := b.turn(session.key()) // as a word has while it is posted
+		loggedOut := make(chan error, 1)
+		go func() { loggedOut <- b.Logout(ctx, session) }()
+		for len(asked()) == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		giveUp()
+		answered()
+		if err := <-loggedOut; err != nil {
+			t.Error(err)
+		}
+		b.again()
+		if got := wordsOf(t, b.stream, session.key().String()); len(got) != 0 || b.Get(session.key()) != nil {
+			t.Errorf("after a restart the stream says %v of a session its owner logged out", got)
+		}
+	})
+}
+
 // Contract 2's push needs the address itself: the bridge's own base is contract 1's,
 // and what is no http address would never be posted to. A limit is a post's, and each pull
 // names its own.

@@ -1582,16 +1582,18 @@ func (m *Manager) Update(ctx context.Context, session *Session, window *int, ask
 	return nil
 }
 
-// Logout unpairs the session's device and removes it from the session store.
+// Logout unpairs the session's device and removes it from the session store. Once WhatsApp
+// has logged it out the session is forgotten though the caller is gone: the key's turn may
+// be a word's, whose receiver takes longer to answer than the caller waits.
 func (m *Manager) Logout(ctx context.Context, session *Session) error {
 	if session.locked.Load() {
 		return errKeysUnavailable // never logged out without its keys
 	}
-	if err := session.Client.Logout(ctx); err != nil {
+	if err := m.wireOf(session).Logout(ctx); err != nil {
 		return fmt.Errorf("logout: %w", err)
 	}
 
-	if err := m.forget(ctx, session); err != nil {
+	if err := m.forget(context.WithoutCancel(ctx), session); err != nil {
 		return fmt.Errorf("forget: %w", err)
 	}
 
