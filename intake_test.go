@@ -299,6 +299,47 @@ func TestWhatActsOnAQueuedMessageComesAfterIt(t *testing.T) {
 	}
 }
 
+// A queue that goes out as several batches is kept whole or not at all, in a stream and in
+// contract 1's outbox, so one released again says each thing once. Catches the first of
+// them kept when the second is not: it came twice, and the file of its second copy went
+// with the first.
+func TestAQueueInSeveralBatchesIsKeptWholeOrNotAtAll(t *testing.T) {
+	lines := BATCH_LINES
+	t.Cleanup(func() { BATCH_LINES = lines })
+	BATCH_LINES = 2
+	m, session, _ := intakeHarness(t)
+	session.beginDrain()
+	handled(t, m, session, textFrom("T1", "hola"), textFrom("T2", "hola"), textFrom("T3", "hola"))
+
+	accept := failInserts(t, m.store, ".T3")
+	if err := m.flushOffline(session); err == nil {
+		t.Fatal("released while the store refuses a part of it")
+	}
+	accept()
+	if err := m.flushOffline(session); err != nil {
+		t.Fatal(err)
+	}
+	if ids := streamIDs(t, m.stream, session.key().String()); len(ids) != 3 {
+		t.Errorf("the queue came out as %v, want each message once", ids)
+	}
+
+	receiver := newScriptedReceiver(t, 503)
+	session.Delivery, session.WebhookURL, session.receiver = deliveryPush, receiver.server.URL, m.openbsp.at(receiver.server.URL)
+	if _, err := m.store.DB.Exec(`create trigger refuse before insert on bridge_outbox
+		when new.payload like '%"c"%' begin select raise(abort, 'refused'); end`); err != nil {
+		t.Fatal(err)
+	}
+	batch := batchOf("a")
+	batch.Messages = append(batch.Messages, WebhookMessage{ExternalID: "b"}, WebhookMessage{ExternalID: "c"})
+	if err := m.outbox.Deliver(session, batch); err == nil {
+		t.Error("delivered, neither kept nor posted")
+	}
+	var owed int
+	if err := m.store.DB.QueryRow(`select count(*) from bridge_outbox`).Scan(&owed); err != nil || owed != 0 {
+		t.Errorf("%d batches are kept of one to be delivered again (%v)", owed, err)
+	}
+}
+
 // A queue v0.4.1 held as it stopped, its messages alone, is released by the bridge
 // that takes its store; and a row of this one's gives v0.4.1 its messages.
 func TestAQueueV041HeldIsReleased(t *testing.T) {

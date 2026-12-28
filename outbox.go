@@ -145,45 +145,68 @@ func (o *Outbox) Start(ctx context.Context) error {
 // with no retry. An error is the batch neither kept nor sent: the message it came
 // from is left for WhatsApp to send again (intake.go).
 //
-// One that says more than a batch carries (BATCH_LINES, BATCH_BYTES) is queued as
-// several, each half before the other, in the order a batch is read: a message is never
-// behind what acts on it. A line too large by itself is a batch of its own. When only
-// the first of them are kept the error says so all the same, and they come twice.
+// One that says more than a batch carries is queued as several (parts), all of them or
+// none: what is left to be delivered again is never half kept.
 func (o *Outbox) Deliver(session *Session, batch WebhookBatch) error {
 	key := session.key().String()
 	batch.Session = key
-	lines := batch.lines()
-	tooLarge := lines > BATCH_LINES
-	var payload []byte
-	if !tooLarge {
-		var err error
-		if payload, err = json.Marshal(batch); err != nil {
-			return err
-		}
-		tooLarge = len(payload) > BATCH_BYTES && lines > 1
-	}
-	if tooLarge {
-		if err := o.Deliver(session, batch.take(lines/2)); err != nil {
-			return err
-		}
-		return o.Deliver(session, batch)
+	parts, err := batch.parts()
+	if err != nil {
+		return err
 	}
 
 	if stream, ok := session.receiver.(*Stream); ok {
-		return stream.Append(key, itemBatch, payload)
+		return stream.Append(key, itemBatch, parts...)
 	}
 
-	if _, err := o.db.Exec(`
-		insert into bridge_outbox (address, webhook_url, payload, queued_at)
-		values ($1, $2, $3, $4)`,
-		key, session.WebhookURL, string(payload), time.Now().UnixMilli(),
-	); err != nil {
+	if err := o.queue(key, session.WebhookURL, parts); err != nil {
 		o.log.Errorf("Queue batch for %s failed, posting it now: %v", key, err)
-		return o.openbsp.at(session.WebhookURL).postJSON(webhookPath, payload)
+		for _, part := range parts {
+			if err := o.openbsp.at(session.WebhookURL).postJSON(webhookPath, part); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
 	o.wake(key)
 	return nil
+}
+
+func (o *Outbox) queue(session, webhookURL string, parts [][]byte) error {
+	tx, err := o.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, part := range parts {
+		if _, err := tx.Exec(`
+			insert into bridge_outbox (address, webhook_url, payload, queued_at)
+			values ($1, $2, $3, $4)`,
+			session, webhookURL, string(part), time.Now().UnixMilli()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// parts is b as JSON: whole, or when it says more than a batch carries (BATCH_LINES,
+// BATCH_BYTES) as several, each half before the other, in the order a batch is read: a
+// message is never behind what acts on it. A line too large by itself is one of its own.
+func (b WebhookBatch) parts() ([][]byte, error) {
+	lines := b.lines()
+	if lines <= BATCH_LINES {
+		whole, err := json.Marshal(b)
+		if err != nil || len(whole) <= BATCH_BYTES || lines <= 1 {
+			return [][]byte{whole}, err
+		}
+	}
+	first, err := b.take(lines / 2).parts()
+	if err != nil {
+		return nil, err
+	}
+	rest, err := b.parts()
+	return append(first, rest...), err
 }
 
 // QueueWord queues a word that must reach session's receiver as surely as its

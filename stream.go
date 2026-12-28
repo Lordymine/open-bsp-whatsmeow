@@ -156,12 +156,13 @@ func (s *Stream) wake(lane *streamLane) {
 // random, so no text a person wrote names one by chance.
 var streamMedium = regexp.MustCompile(`"media/([0-9a-f]{16})"`)
 
-// Append adds an item to the stream of session, a session key, and wakes whoever
-// waits on it. The media the payload names become the item's, and go when it does.
-func (s *Stream) Append(session, kind string, payload []byte) error {
+// Append adds an item for each payload to the stream of session, a session key, all of
+// them or none, and wakes whoever waits on it. The media a payload names become its
+// item's, and go when it does.
+func (s *Stream) Append(session, kind string, payloads ...[]byte) error {
 	lane := s.lane(session)
 	lane.write.Lock()
-	err := s.insert(session, kind, payload)
+	err := s.insert(session, kind, payloads)
 	lane.write.Unlock()
 	if err != nil {
 		return err
@@ -170,17 +171,19 @@ func (s *Stream) Append(session, kind string, payload []byte) error {
 	return nil
 }
 
-// insert writes the item and names its media in one transaction: a reader never
-// sees the item before its media are its own, or acknowledging it would leave
+// insert writes the items and names their media in one transaction: a reader never
+// sees an item before its media are its own, or acknowledging it would leave
 // them behind.
-func (s *Stream) insert(session, kind string, payload []byte) error {
+func (s *Stream) insert(session, kind string, payloads [][]byte) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := insertItem(tx, session, kind, payload); err != nil {
-		return err
+	for _, payload := range payloads {
+		if err := insertItem(tx, session, kind, payload); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
