@@ -18,8 +18,8 @@ import (
 // The owner is whose session the device was to be, whom its keys are sealed for. ending is
 // 1 once a start is logging it out.
 //
-// On Postgres a second process may start while the first one pairs, and finds the device
-// here before its session is saved. So either the row goes with the save (heldOn) or the
+// Beside a v0.5.0 that is still stopping, which holds no Postgres store (hold.go), a start
+// may find here a device that one is pairing, before its session is saved. So either the row goes with the save (heldOn) or the
 // start takes it (takeUnheld), whichever is first, and the other lets the device be.
 const createUnheld = `
 	create table if not exists bridge_unheld (

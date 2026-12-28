@@ -79,9 +79,14 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   the next start logs its device out, as it does any whose logout did not end.
 - **No Supabase credentials** — the bridge only holds the shared
   `BRIDGE_TOKEN` and talks to the three edge functions over HTTP.
-- **One replica by design** — a WhatsApp session is a single WebSocket. A second
-  process on a SQLite store waits, listening on nothing, until the first ends
-  (`<file>.lock` beside it, which stays).
+- **One replica by design** — a WhatsApp session is a single WebSocket, so before it
+  opens any the bridge takes an exclusive hold on its store and keeps it for its
+  life: a lock file beside SQLite (`<file>.lock`, which stays), a session's advisory
+  lock on Postgres. A second process waits until the first lets go, which it does as
+  it stops: on SQLite it listens on nothing meanwhile, and on Postgres it answers
+  `503 standby`, for 10 seconds more if the first was killed or lost its connection.
+  A bridge that loses its hold, as when Postgres fails over, ends at once with exit
+  code 1: have it restarted.
 - **Posts everything** — own sends echo back and are deduped by
   `external_id` upsert; phone-sent messages become outgoing rows.
 
@@ -89,7 +94,7 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 
 | Env             | Required | Description                                             |
 | --------------- | -------- | ------------------------------------------------------- |
-| `DATABASE_URL`  | yes      | Database DSN; the engine follows the scheme. `postgres://…` — `search_path=whatsmeow` and `default_query_exec_mode=simple_protocol` appended if absent (the latter is required behind transaction-mode poolers like Supavisor 6543). `file:…` / `sqlite:…` — embedded SQLite, no server to run; `foreign_keys`, `journal_mode=WAL` and `busy_timeout` pragmas appended if absent. Put the file on a persistent volume: it holds the session. The bridge keeps it, and what SQLite writes beside it, readable by its own user only, whatever the umask, one an earlier version made too |
+| `DATABASE_URL`  | yes      | Database DSN; the engine follows the scheme. `postgres://…` — `search_path=whatsmeow` and `default_query_exec_mode=simple_protocol` appended if absent; the hold on the store is a session's advisory lock, so connect directly or through a pooler in session mode, never transaction mode. `file:…` / `sqlite:…` — embedded SQLite, no server to run; `foreign_keys`, `journal_mode=WAL` and `busy_timeout` pragmas appended if absent. Put the file on a persistent volume: it holds the session. The bridge keeps it, and what SQLite writes beside it, readable by its own user only, whatever the umask, one an earlier version made too |
 | `OPENBSP_URL`   | no       | Where a session paired under contract 1 delivers when its pairing named no `webhook_url`, e.g. `http://kong:8000/functions/v1`. Unset ⇒ every such pairing must name one. Contract 2's push always names its own, and a pull pairing names none |
 | `BRIDGE_TOKEN`  | yes      | Shared bearer token (must match `WHATSAPP_WEB_TOKEN` in OpenBSP), both ways: the bridge posts with it, and every call to the bridge, the reads of a stream and its files included, carries it |
 | `LISTEN_ADDR`   | no       | Default `:$PORT` (PaaS convention) or `127.0.0.1:8081`. `unix:<path>` listens on a Unix socket that only the bridge's own user may open; a live bridge already on the path is refused |
@@ -162,6 +167,20 @@ they rely on the disk's own encryption.
   again is. Its device cannot be logged out without its keys, so the bridge
   forgets it alone, and the phone lists it until WhatsApp retires it or the
   person removes it.
+
+## Upgrading to v0.6.0
+
+v0.6.0 opens a v0.5.0 store as it is, sealed or not, and every session goes on from
+where it was.
+
+**On Postgres, look at `DATABASE_URL` first.** The bridge holds its store with a lock
+that belongs to one connection, so it has to connect directly, or through a pooler in
+session mode. Hosted Supabase's pooler has that on port 5432; this README named 6543
+before, which is transaction mode. Behind that one the lock may stay with the pooler
+after the bridge ends, and the next start waits for it, answering `503 standby`.
+
+v0.5.0 takes no such lock, so stop it before v0.6.0 starts: beside each other they take
+each other's place in every session, as two of v0.5.0 did.
 
 ## Upgrading to v0.5.0
 
@@ -301,7 +320,8 @@ The reference deployment runs on Zeabur (project *OpenBSP*) at
 `https://whatsmeow.openbsp.dev`, built from this repo's Dockerfile; the
 OpenBSP edge functions reach it via the `WHATSAPP_WEB_URL` /
 `WHATSAPP_WEB_TOKEN` secrets. On hosted Supabase, point `DATABASE_URL` at
-Supavisor (transaction mode, port 6543).
+Supavisor in session mode (port 5432), never in transaction mode (6543). The
+bridge keeps up to six connections.
 
 Each release carries a static binary per platform, `bridge-<os>-<arch>` for
 `linux` and `darwin` on `amd64` and `arm64`, with `SHA256SUMS` beside them. It

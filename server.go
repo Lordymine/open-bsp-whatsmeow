@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -40,6 +41,11 @@ type Server struct {
 	manager *Manager
 	log     waLog.Logger
 
+	// Whether another process holds the store (One process per store, API.md):
+	// until this one does, every call answers 503 standby, and manager is not
+	// there yet.
+	standby atomic.Bool
+
 	// The idempotency keys of the dispatches this process is sending
 	// (dispatches.go).
 	keys dispatchKeys
@@ -48,8 +54,18 @@ type Server struct {
 	stopping <-chan struct{}
 }
 
+// NewServer serves manager's sessions; with none yet it is in standby until hold.
 func NewServer(cfg *Config, manager *Manager, log waLog.Logger) *Server {
-	return &Server{cfg: cfg, manager: manager, log: log}
+	s := &Server{cfg: cfg, manager: manager, log: log}
+	s.standby.Store(manager == nil)
+	return s
+}
+
+// hold gives the server the sessions of a store this process holds: it serves them
+// from here on.
+func (s *Server) hold(manager *Manager) {
+	s.manager = manager
+	s.standby.Store(false)
 }
 
 // routes is the whole HTTP surface. A route under a session,
@@ -178,6 +194,11 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		if !bearerMatches(r.Header.Get("Authorization"), s.cfg.BridgeToken) {
 			apiError(w, r, http.StatusUnauthorized, "unauthorized", "unauthorized", nil)
+			return
+		}
+		if s.standby.Load() {
+			apiError(w, r, http.StatusServiceUnavailable, "standby",
+				"another process holds the store: this one serves once it holds it", nil)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, BODY_MAX)

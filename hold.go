@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"strings"
@@ -12,52 +14,38 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
-// A SQLite store is one process's, and its own user's. Two bridges on one would each
-// connect every session, and WhatsApp would have them take each other's place; and what
-// is in it is people's names and messages, whether or not its keys are sealed.
+// A store is one process's. Two bridges on one would each connect every session, and
+// WhatsApp would have them take each other's place. And a SQLite store is its own user's:
+// what is in it is people's names and messages, whether or not its keys are sealed.
 
 // HOLD_RETRY is how often a process in standby tries the hold again.
 var HOLD_RETRY = 2 * time.Second
 
-// holdStore has this process hold the SQLite store databaseURL names, before anything of
-// it is opened: an exclusive lock on a file beside it, `<path>.lock`, which the kernel
-// lets go when the process ends, however it ends. While another process holds it, one
-// that is still stopping, holdStore waits, saying so, until ctx ends: its error is then
-// ctx's, and no other. The lock file is never removed, since a process that waits may
-// have it open. A disk that has no locks does not keep the bridge from starting.
-//
-// Postgres has none: a lock there is a connection's, which a pooler in transaction mode
-// does not keep, and WhatsApp says who took a session's place (events.StreamReplaced).
-func holdStore(ctx context.Context, databaseURL string, log waLog.Logger) (release func(), err error) {
-	release = func() {}
-	if !isSQLite(databaseURL) {
-		return release, nil
+// holdStore has this process hold the store databaseURL names, before anything of it is
+// opened, until release. While another process holds it, one that is still stopping, it
+// waits, saying so, until ctx ends. lost is called if the hold goes while the process runs:
+// another may hold the store then, and nothing of this one may touch a session again.
+func holdStore(ctx context.Context, databaseURL string, log waLog.Logger, lost func()) (release func(), err error) {
+	if isSQLite(databaseURL) {
+		return holdFile(ctx, sqlitePath(databaseURL), log)
 	}
-	path := sqlitePath(databaseURL)
-	if path == "" {
-		return release, nil
-	}
-	file, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		log.Warnf("Lock the store failed, starting without: %v", err)
-		return release, nil
-	}
+	return holdAdvisory(ctx, databaseURL, log, lost)
+}
+
+// waitForHold tries take until it holds, or ctx ends. It says once that the process is in
+// standby, and again each minute it stays there.
+func waitForHold(ctx context.Context, log waLog.Logger, take func() (bool, error)) error {
 	var since, said time.Time
 	for {
-		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
+		held, err := take()
+		if err != nil {
+			return err
+		}
+		if held {
 			if !since.IsZero() {
 				log.Infof("Holding the store, after %s", time.Since(since).Round(time.Second))
 			}
-			return func() { file.Close() }, nil
-		}
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) {
-			log.Warnf("Lock the store failed, starting without: %v", err)
-			file.Close()
-			return release, nil
+			return nil
 		}
 		if since.IsZero() {
 			since = time.Now()
@@ -68,10 +56,172 @@ func holdStore(ctx context.Context, databaseURL string, log waLog.Logger) (relea
 		}
 		select {
 		case <-ctx.Done():
-			file.Close()
-			return release, ctx.Err()
+			return ctx.Err()
 		case <-time.After(HOLD_RETRY):
 		}
+	}
+}
+
+// holdFile holds the SQLite store at path: an exclusive lock on a file beside it,
+// `<path>.lock`, which the kernel lets go when the process ends, however it ends. The lock
+// file is never removed, since a process that waits may have it open. A disk that has no
+// locks does not keep the bridge from starting.
+func holdFile(ctx context.Context, path string, log waLog.Logger) (release func(), err error) {
+	release = func() {}
+	if path == "" {
+		return release, nil
+	}
+	file, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		log.Warnf("Lock the store failed, starting without: %v", err)
+		return release, nil
+	}
+	err = waitForHold(ctx, log, func() (bool, error) {
+		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		for errors.Is(err, syscall.EINTR) {
+			err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		}
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return false, nil
+		}
+		if err != nil {
+			log.Warnf("Lock the store failed, starting without: %v", err)
+		}
+		return true, nil
+	})
+	if err != nil {
+		file.Close()
+		return release, err
+	}
+	return func() { file.Close() }, nil
+}
+
+// Postgres lets a lock go the moment the connection holding it dies, which its holder
+// only learns by asking. So each asks every HOLD_CHECK, takes no answer within
+// HOLD_ANSWER for a no, and stops at once; and whoever takes a store that was not
+// let go on purpose waits HOLD_GRACE before it dials anybody, longer than both, for
+// the last holder to have stopped. A holder that stood still itself stops as it wakes
+// (watchHold).
+var (
+	HOLD_CHECK  = time.Second
+	HOLD_ANSWER = 5 * time.Second
+	HOLD_GRACE  = 10 * time.Second
+)
+
+// holdAdvisory holds the Postgres store: a session-level advisory lock, keyed by
+// the bridge's name and the search_path it runs on, on a connection kept for the
+// process's life. Postgres lets the lock go when that connection ends, so the
+// connection is checked, and lost is called the moment it fails. bridge_hold says
+// whether the last holder let go itself, its clients closed. A pooler in
+// transaction mode hands each statement to another server session, where no
+// session lock holds: the store needs a direct connection, or a pooler in
+// session mode.
+func holdAdvisory(ctx context.Context, databaseURL string, log waLog.Logger, lost func()) (release func(), err error) {
+	every, answer, grace := HOLD_CHECK, HOLD_ANSWER, HOLD_GRACE
+	db, err := postgresPool(databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	err = waitForHold(ctx, log, func() (held bool, err error) {
+		err = conn.QueryRowContext(ctx,
+			`select pg_try_advisory_lock(hashtext('open-bsp-whatsmeow'), hashtext(current_setting('search_path')))`).Scan(&held)
+		return held, err
+	})
+	if err != nil {
+		conn.Close()
+		db.Close()
+		return nil, err
+	}
+	letGo := func() {
+		_, _ = conn.ExecContext(context.Background(),
+			`select pg_advisory_unlock(hashtext('open-bsp-whatsmeow'), hashtext(current_setting('search_path')))`)
+		conn.Close()
+		db.Close()
+	}
+
+	if err := markHeld(ctx, conn, log, grace); err != nil {
+		letGo()
+		return nil, err
+	}
+
+	done, checking := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(checking)
+		if err := watchHold(done, every, grace-every, time.Now, func() error {
+			check, cancel := context.WithTimeout(context.Background(), answer)
+			defer cancel()
+			return conn.PingContext(check)
+		}); err != nil {
+			log.Errorf("The hold on the store is gone: %v", err)
+			lost()
+		}
+	}()
+	return func() {
+		close(done)
+		<-checking
+		_, _ = conn.ExecContext(context.Background(), `update bridge_hold set released = true`)
+		letGo()
+	}, nil
+}
+
+// markHeld writes in the store that this process holds it, once the last one that did has
+// stopped: at once when it let the store go itself, and after grace when it did not.
+func markHeld(ctx context.Context, conn *sql.Conn, log waLog.Logger, grace time.Duration) error {
+	for _, statement := range []string{
+		"create schema if not exists " + schemaName,
+		"create table if not exists bridge_hold (one integer primary key, released boolean not null)",
+	} {
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	released := true
+	err := conn.QueryRowContext(ctx, `select released from bridge_hold`).Scan(&released)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if !released {
+		log.Warnf("The store's last holder did not let it go: giving it %s to notice", grace)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(grace):
+		}
+	}
+	// which asks once more whether the hold is still there
+	_, err = conn.ExecContext(ctx, `
+		insert into bridge_hold (one, released) values (1, false) on conflict (one) do update set released = false`)
+	return err
+}
+
+// watchHold asks every so often whether the store is held still, and returns why it is not,
+// or nil once done. A process may be stopped as a whole, for longer than whoever takes the
+// store after it waits: its machine paused, its container frozen. It has asked nothing
+// meanwhile, and wakes with every client it had. So one that wakes most or later after the
+// last time it asked and was told yes holds nothing, and does not ask: each second it did
+// would be one of two clients on one session.
+func watchHold(done <-chan struct{}, every, most time.Duration, now func() time.Time, ask func() error) error {
+	last := now()
+	for {
+		select {
+		case <-done:
+			return nil
+		case <-time.After(every):
+		}
+		asked := now()
+		// By either clock: a paused machine's own may have stood still with it.
+		if away := max(asked.Sub(last), asked.Round(0).Sub(last.Round(0))); away >= most {
+			return fmt.Errorf("the process stood still for %s", away)
+		}
+		if err := ask(); err != nil {
+			return err
+		}
+		last = asked
 	}
 }
 

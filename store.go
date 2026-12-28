@@ -56,7 +56,8 @@ func OpenStore(ctx context.Context, databaseURL string, log waLog.Logger) (*Stor
 	return openPostgres(ctx, databaseURL, log)
 }
 
-func openPostgres(ctx context.Context, databaseURL string, log waLog.Logger) (*Store, error) {
+// postgresPool is the pool of connections to the Postgres store databaseURL names.
+func postgresPool(databaseURL string) (*sql.DB, error) {
 	dsn := databaseURL
 	appendParam := func(param string) {
 		sep := "?"
@@ -68,18 +69,23 @@ func openPostgres(ctx context.Context, databaseURL string, log waLog.Logger) (*S
 	if !strings.Contains(dsn, "search_path") {
 		appendParam("search_path=" + schemaName)
 	}
-	// Transaction-mode poolers (Supavisor/pgbouncer port 6543) route each
-	// transaction to a different backend, which breaks pgx's default
-	// prepared-statement cache ("prepared statement stmtcache_... does not
-	// exist/already exists"). Simple protocol works everywhere; override in
-	// the DSN if you are on a direct connection and want extended protocol.
+	// The simple protocol works everywhere, and keeps no prepared statement on a
+	// connection a pooler hands to somebody else after; override it in the DSN for
+	// the extended one.
 	if !strings.Contains(dsn, "default_query_exec_mode") {
 		appendParam("default_query_exec_mode=simple_protocol")
 	}
-
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
+	}
+	return db, nil
+}
+
+func openPostgres(ctx context.Context, databaseURL string, log waLog.Logger) (*Store, error) {
+	db, err := postgresPool(databaseURL)
+	if err != nil {
+		return nil, err
 	}
 
 	// One small bounded pool for everything; never connect-per-message.

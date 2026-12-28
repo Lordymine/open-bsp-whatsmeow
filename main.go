@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
@@ -62,36 +63,64 @@ func main() {
 	DELIVERY_WINDOW = time.Duration(cfg.WindowHours) * time.Hour
 	WINDOW_MAX = time.Duration(cfg.WindowMaxHours) * time.Hour
 
-	release, err := holdStore(stopped, cfg.DatabaseURL, log.Sub("store"))
-	if err != nil {
-		return // stopped before the store was this process's
+	if err := serve(stopped, stop, cfg, log); err != nil {
+		log.Errorf("Ended: %v", err)
+		os.Exit(1)
+	}
+}
+
+// serve is the bridge from its hold on the store to its stop, when stopped ends.
+//
+// Another process that holds a SQLite store is on this machine, most likely at the address
+// this one is to answer on: nothing is listened on until it ends. One that holds a Postgres
+// may be anywhere, and whoever replaces it may want to reach this one before they stop it,
+// so calls are answered 503 standby meanwhile.
+func serve(stopped context.Context, stop func(), cfg *Config, log waLog.Logger) error {
+	server, served := NewServer(cfg, nil, log.Sub("http")), make(chan error, 1)
+	listens := func() {
+		err := server.Serve(stopped)
+		stop() // a second signal ends the process at once, and a hold is waited for no more
+		if err != nil {
+			err = fmt.Errorf("serve: %w", err)
+		}
+		served <- err
+	}
+	beside := !isSQLite(cfg.DatabaseURL)
+	if beside {
+		go listens()
+	}
+	release, err := holdStore(stopped, cfg.DatabaseURL, log.Sub("store"), func() { os.Exit(1) })
+	if err != nil && stopped.Err() == nil {
+		return fmt.Errorf("hold the store: %w", err)
+	}
+	if err != nil { // stopped before the store was this process's
+		if beside {
+			return <-served
+		}
+		return nil
 	}
 	ctx := context.Background()
 
 	st, err := OpenStore(ctx, cfg.DatabaseURL, log.Sub("store"))
 	if err != nil {
-		log.Errorf("Store: %v", err)
-		os.Exit(1)
+		return fmt.Errorf("open the store: %w", err)
 	}
 	st.UseSealer(newSealer(cfg.Sealer))
 
 	manager := NewManager(st, NewOpenBSP(cfg), log)
 	if err := manager.Start(ctx); err != nil {
-		log.Errorf("Sessions: %v", err)
-		os.Exit(1)
+		return fmt.Errorf("start the sessions: %w", err)
+	}
+	server.hold(manager)
+	if !beside {
+		go listens()
 	}
 
-	err = NewServer(cfg, manager, log.Sub("http")).Serve(stopped)
-	if err != nil {
-		log.Errorf("HTTP server: %v", err)
-	}
-	stop() // a second signal ends the process at once
+	err = <-served
 	manager.Stop()
 	st.DB.Close()
 	release()
-	if err != nil {
-		os.Exit(1)
-	}
+	return err
 }
 
 func envOr(key, fallback string) string {

@@ -596,7 +596,7 @@ func runUnseal(ctx context.Context, log waLog.Logger) int {
 		log.Errorf("Unseal: %v", err)
 		return 1
 	}
-	release, err := holdStore(ctx, databaseURL, log.Sub("store"))
+	release, err := holdStore(ctx, databaseURL, log.Sub("store"), func() { os.Exit(1) })
 	if err != nil {
 		log.Errorf("Unseal: hold the store: %v", err)
 		return 1
