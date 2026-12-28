@@ -180,7 +180,9 @@ before, which is transaction mode, and behind it v0.6.0 does not start: it says 
 ends with exit code 1. Change the address before you upgrade. v0.5.0 runs on either.
 
 v0.5.0 takes no such lock, so stop it before v0.6.0 starts: beside each other they take
-each other's place in every session, as two of v0.5.0 did.
+each other's place in every session, as two of v0.5.0 did. And what v0.5.0 still writes
+for a session of contract 1 once v0.6.0 has started may wait for v0.6.0's next start to
+be posted.
 
 **A number paired under contract 1 moves to contract 2 with no pairing**: `PATCH
 /sessions/{session}` with `delivery: "push"` and the `webhook_url` its stream is posted
@@ -289,9 +291,15 @@ number is paired again, and v0.5.0 takes the store up again later. Meanwhile:
   under its new key, `<address>@<owner>` (the owner being the
   `organization_id` it was paired with), and adds its own tables; there is no
   step to run, and a consumer reads on from the cursor it holds. The move runs
-  once. v0.3.0 does not read the moved rows back, and what it writes after a
-  rollback stays under the bare number, where a later v0.4.0 only logs it, so
-  rolling back needs the copy of the store taken before the upgrade.
+  once.
+- **Going back to v0.3.0 takes a copy of the store for a session that pulls, and
+  for no other.** v0.3.0 does not read the moved items back, and those it writes
+  stay under the bare number, where a later version only logs them: what was owed
+  to a consumer that pulls comes back with the copy taken before the upgrade.
+  Where every session pushes under contract 1, start v0.3.0 on the store as it
+  is, once `bridge unseal` has run if it is sealed: it posts what is owed, as a
+  later version does with what v0.3.0 leaves. A copy put back would be worse
+  there, since it takes every session's Signal keys back to the day it was made.
 - **A v0.2.1 store opens the same way**, with no version between: its sessions go
   on with no pairing, and the batches it still owed are posted, those of a number
   that logged out too. Stop it once the sessions are connected and quiet: it held

@@ -419,8 +419,9 @@ func TestAV021StoreOpensAndWhatItOwedIsPosted(t *testing.T) {
 // A store upgraded, rolled back to v0.3.0 and upgraded again opens. Its rows are
 // keyed on the first open alone, a profile already under the key keeping that
 // row; what the rolled-back binary wrote under the number stays there, said once
-// in the log. Catches the rows keyed again on every start, whose profiles collide
-// with the keyed ones and keep the bridge from starting.
+// in the log but for the batches, which the start posts. Catches the rows keyed again
+// on every start, whose profiles collide with the keyed ones and keep the bridge from
+// starting.
 func TestAStoreRolledBackToV030AndUpgradedAgainOpens(t *testing.T) {
 	eachEngine(t, func(t *testing.T, newStore func() string) {
 		ctx := context.Background()
@@ -435,6 +436,7 @@ func TestAStoreRolledBackToV030AndUpgradedAgainOpens(t *testing.T) {
 			for _, statement := range []string{
 				`insert into bridge_profiles (account, peer, read_at) values ('` + number + `', '` + peer + `', 1)`,
 				`insert into bridge_stream (address, kind, payload, queued_at) values ('` + number + `', 'batch', '{}', 1)`,
+				`insert into bridge_outbox (address, webhook_url, payload, queued_at) values ('` + number + `', '', '{}', 1)`,
 			} {
 				if _, err := st.DB.ExecContext(ctx, statement); err != nil {
 					t.Fatal(err)
@@ -487,8 +489,8 @@ func TestAStoreRolledBackToV030AndUpgradedAgainOpens(t *testing.T) {
 			count(again, "bridge_stream", "address", number+"@acme") != 1 {
 			t.Errorf("upgraded again, what the rollback wrote under the number was filed under the session")
 		}
-		if len(warned) != 1 {
-			t.Errorf("what the rollback left was said %d time(s), want once: %q", len(warned), warned)
+		if len(warned) != 1 || !strings.Contains(warned[0], number+" (2)") {
+			t.Errorf("of what the rollback left, the item and the profile are to be said, once, and not the batch, which is posted: %q", warned)
 		}
 	})
 }

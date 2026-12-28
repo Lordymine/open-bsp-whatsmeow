@@ -456,13 +456,13 @@ func keySessionRows(ctx context.Context, db *sql.DB, log waLog.Logger) error {
 
 // sayUnkeyedRows logs, in one line, the rows under a number alone that a mapping
 // names, which a binary rolled back to v0.3.0 writes once the rows are keyed: no
-// session of the number reads them, and nothing files them.
+// session of the number reads them, and nothing files them. The outbox's are not among
+// them: each start posts what it owes, whatever it is under (Outbox.Start).
 func sayUnkeyedRows(ctx context.Context, db *sql.DB, log waLog.Logger) error {
 	rows, err := db.QueryContext(ctx, `
 		select address, count(*) from (
 			select address from bridge_stream
 			union all select address from bridge_stream_media
-			union all select address from bridge_outbox
 			union all select account from bridge_profiles
 		) unkeyed
 		where address in (select address from bridge_sessions)
@@ -486,8 +486,8 @@ func sayUnkeyedRows(ctx context.Context, db *sql.DB, log waLog.Logger) error {
 		return err
 	}
 	if len(found) > 0 {
-		log.Warnf("Rows under a session's number alone, which a binary rolled back to v0.3.0 writes, are read by no session: %s. "+
-			"Only the store's backup from before the upgrade keeps what the rollback wrote", strings.Join(found, ", "))
+		log.Warnf("Items, media and profiles under a session's number alone, which a binary rolled back to v0.3.0 writes, "+
+			"are read by no session: %s", strings.Join(found, ", "))
 	}
 	return nil
 }
