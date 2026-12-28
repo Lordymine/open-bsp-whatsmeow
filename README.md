@@ -259,6 +259,12 @@ number is paired again, and v0.5.0 takes the store up again later. Meanwhile:
   once. v0.3.0 does not read the moved rows back, and what it writes after a
   rollback stays under the bare number, where a later v0.4.0 only logs it, so
   rolling back needs the copy of the store taken before the upgrade.
+- **A v0.2.1 store opens the same way**, with no version between: its sessions go
+  on with no pairing, and the batches it still owed are posted, those of a number
+  that logged out too. It only pushes, so going back to it from v0.5.0 needs no
+  copy: it opens the store and posts what is owed. Go back once the sessions are
+  connected and quiet, since what was held of WhatsApp's queue waits for v0.5.0 to
+  be back, and run `bridge unseal` first if the store is sealed.
 - **Contract 1 consumers are unaffected.** A consumer that sends no
   `Bridge-Contract: 2`, such as OpenBSP or a v0.3.0 pull client, gets v0.3.0's
   routes, fields, plain-text errors and `503` for a rate limit, and the

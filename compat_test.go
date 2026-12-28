@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -378,6 +379,40 @@ func TestAV030StoreOpensAndItsConsumerReadsOn(t *testing.T) {
 	if err := again.DB.QueryRowContext(ctx, `
 		select count(*) from bridge_stream where address = '5491100000100@acme'`).Scan(&keyed); err != nil || keyed != 2 {
 		t.Errorf("reopened, acme's stream holds %d items, want its 2 unread (%v)", keyed, err)
+	}
+}
+
+// A v0.2.1 store, from before there was a stream, opens the same way, and goes back. Its
+// session is dialled again with no pairing, no device is logged out, one it kept no
+// mapping of among them, and what it owed is posted, a logged-out session's too. Catches
+// a change that takes such a store's devices for some to log out, or leaves its batches.
+func TestAV021StoreOpensAndWhatItOwedIsPosted(t *testing.T) {
+	fixture, err := os.ReadFile(filepath.Join("testdata", "v0.2.1.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "session.db")
+	if err := os.WriteFile(path, fixture, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := newScriptedReceiver(t)
+	st := openStore(t, path)
+	if _, err := st.DB.Exec(`update bridge_outbox set webhook_url = $1`, r.server.URL); err != nil {
+		t.Fatal(err)
+	}
+	st.DB.Close()
+
+	var asked func() []string
+	m, dials := startedBridge(t, path, nil, time.Hour, func(m *Manager) { asked = logsOut(m) })
+	posts := waitFor(t, m.store, r, 2)
+	slices.Sort(posts)
+	assertPosts(t, posts, "LEFT", "LINKED")
+	m.unlinking.Wait()
+	if m.Get(sessionKey{owner: "acme", address: "5491100000100"}) == nil || len(m.Sessions("")) != 1 || dials.Load() != 1 {
+		t.Errorf("the sessions came back as %v, dialled %d time(s)", m.Sessions(""), dials.Load())
+	}
+	if devices := rows(t, m, "whatsmeow_device"); len(asked()) != 0 || len(devices) != 2 {
+		t.Errorf("%v logged out, and %d device(s) kept of 2", asked(), len(devices))
 	}
 }
 
