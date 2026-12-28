@@ -89,7 +89,7 @@ func (m *Manager) handle(session *Session, evt any) error {
 		// The word and what it ends are one step for a pairing of the number again:
 		// it comes after both, or it replaced the session and neither is said.
 		defer m.turn(session.key())()
-		if session.retired.Load() {
+		if !m.holds(session) {
 			return nil
 		}
 		m.log.Warnf("Session %s logged out (reason %d)", session.Address, v.Reason)
@@ -125,16 +125,14 @@ func (m *Manager) handle(session *Session, evt any) error {
 		if v.Expire > 0 {
 			extra["expire"] = int(v.Expire.Seconds())
 		}
-		if err := session.delivery().receiver.PostSessionEvent(session.word("temporary_ban", extra)); err != nil {
-			m.log.Errorf("Notify temporary_ban for %s failed: %v", session.Address, err)
-		}
+		_ = m.postSessionEvent(session, "temporary_ban", extra)
 
 	case *events.ClientOutdated:
 		// WhatsApp refuses this whatsmeow: no dial takes until the bridge is upgraded.
 		m.failPending(session, pairRejected, "WhatsApp refuses this client: it is outdated")
 		m.log.Errorf("WhatsApp refused %s: the client is outdated", session.Address)
 		if session.Address != "" && session.outdated.CompareAndSwap(false, true) {
-			m.postSessionEvent(session, "client_outdated", nil)
+			_ = m.postSessionEvent(session, "client_outdated", nil)
 		}
 
 	case *events.StreamReplaced:
@@ -148,7 +146,7 @@ func (m *Manager) handle(session *Session, evt any) error {
 				if session.Client.IsConnected() {
 					return
 				}
-				m.postSessionEvent(session, "replaced", nil)
+				_ = m.postSessionEvent(session, "replaced", nil)
 			})
 		}
 
@@ -364,13 +362,23 @@ func meetAuthor(m *Manager, session *Session, info types.MessageInfo) {
 // REPLACED_GRACE is how long a process that lost its session to another
 // connection waits before saying so: longer than a deploy keeps the old container
 // beside the new one.
-const REPLACED_GRACE = 2 * time.Minute
+var REPLACED_GRACE = 2 * time.Minute
 
-// postSessionEvent tells the receiver's management function of a session's state.
-func (m *Manager) postSessionEvent(session *Session, event string, extra map[string]any) {
-	if err := session.delivery().receiver.PostSessionEvent(session.word(event, extra)); err != nil {
-		m.log.Errorf("Notify %s for %s failed: %v", event, session.Address, err)
+// postSessionEvent tells a session's consumer of its state, under either contract, and
+// only while the bridge holds the session: once its number was paired again, or logged
+// out, what a timer or a call to WhatsApp comes back with is not the account's state, and
+// it is errSessionGone. Both take the key's turn, so neither falls in between. The words
+// that begin and end a session are said by them, in the turn they have.
+func (m *Manager) postSessionEvent(session *Session, event string, extra map[string]any) error {
+	defer m.turn(session.key())()
+	if !m.holds(session) {
+		return errSessionGone
 	}
+	err := session.delivery().receiver.PostSessionEvent(session.word(event, extra))
+	if err != nil {
+		m.log.Errorf("Notify %s for %s failed: %v", event, session.key(), err)
+	}
+	return err
 }
 
 // canonicalUser resolves a JID to the canonical address used as

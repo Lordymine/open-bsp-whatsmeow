@@ -175,6 +175,7 @@ func (r *batchReceiver) sessionEvents(event string) []SessionEvent {
 // WhatsApp said it changed.
 func TestTheAccountsOwnProfileIsASessionEvent(t *testing.T) {
 	m, session, r := readingHarness(t)
+	m.sessions = map[sessionKey]*Session{session.key(): session}
 	self := types.NewJID(session.Address, types.DefaultUserServer)
 	var asked int
 	m.userInfo = func(_ context.Context, _ *Session, jids []types.JID) (map[types.JID]types.UserInfo, error) {

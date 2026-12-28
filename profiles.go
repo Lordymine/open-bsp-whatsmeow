@@ -383,10 +383,7 @@ func (m *Manager) readOwnProfile(session *Session, changed bool) {
 	now := time.Now()
 	profile := profileOf(info, now)
 	profile.Picture = m.pictureOf(ctx, session, self, info.PictureID)
-	if err := session.delivery().receiver.PostSessionEvent(
-		session.word("profile", map[string]any{"profile": profile}),
-	); err != nil {
-		m.log.Errorf("Notify profile for %s failed: %v", session.Address, err)
+	if m.postSessionEvent(session, "profile", map[string]any{"profile": profile}) != nil {
 		return
 	}
 	if err := m.store.SaveProfileRead(ctx, session.key().String(), session.Address, now, profile.PictureID, profile.Picture); err != nil {

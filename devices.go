@@ -519,7 +519,7 @@ func (m *Manager) resume(ctx context.Context, device *store.Device, mapping *Ses
 func (m *Manager) keysUnavailable(session *Session, err error) {
 	m.log.Errorf("Session %s is locked, its keys do not open: %v. Trying again every %s",
 		session.key(), err, m.keysEvery())
-	m.postSessionEvent(session, "disconnected", map[string]any{"cause": "keys_unavailable"})
+	_ = m.postSessionEvent(session, "disconnected", map[string]any{"cause": "keys_unavailable"})
 	go m.retryKeys(session)
 }
 

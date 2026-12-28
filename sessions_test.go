@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -203,6 +204,70 @@ func TestAPairingAgainKeepsTheHistoryTheOldOneHadYetToImport(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A session whose number was paired again, or logged out, says no more of its state, to a
+// stream or to contract 1's receiver: not that another connection took it over, which is
+// said two minutes later, nor what it was in the middle of saying. One the bridge holds
+// says it. Catches an account that is connected taken for one that is down, on the word of
+// the session before.
+func TestASessionThatIsGoneSaysNothing(t *testing.T) {
+	grace := REPLACED_GRACE
+	t.Cleanup(func() { REPLACED_GRACE = grace })
+	REPLACED_GRACE = 100 * time.Millisecond
+	for _, tc := range []struct {
+		name        string
+		goes        func(t *testing.T, m *Manager, old *Session)
+		pull, posts []string // what each contract's consumer hears of the number
+	}{
+		{"held", func(*testing.T, *Manager, *Session) {},
+			[]string{"disconnected/org", "replaced/org"}, []string{"disconnected", "replaced"}},
+		{"paired again", func(t *testing.T, m *Manager, old *Session) { pairs(t, m, "org", old.Address, 2, deliveryPull) },
+			[]string{"connected/org"}, []string{"logged_out"}},
+		{"logged out, and paired again", func(t *testing.T, m *Manager, old *Session) {
+			if err := m.forget(context.Background(), old); err != nil {
+				t.Fatal(err)
+			}
+			m.handleEvent(old, &events.LoggedOut{}) // the phone's word for it
+			pairs(t, m, "org", old.Address, 2, deliveryPull)
+		}, []string{"connected/org"}, nil},
+	} {
+		for _, delivered := range []string{deliveryPull, deliveryPush} {
+			t.Run(tc.name+", "+delivered, func(t *testing.T) {
+				var mu sync.Mutex
+				var posts []string
+				receiver := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+					var word SessionEvent
+					_ = json.NewDecoder(r.Body).Decode(&word)
+					mu.Lock()
+					defer mu.Unlock()
+					posts = append(posts, word.Event)
+				}))
+				defer receiver.Close()
+				m, held := pullHarness(t)
+				logsOut(m)
+				old := heldSession(t, m, "org", held.Address, 1)
+				old.deliverBy(m.deliveryOf(&SessionMapping{Delivery: delivered, WebhookURL: receiver.URL}))
+
+				m.handleEvent(old, &events.StreamReplaced{})
+				tc.goes(t, m, old)
+				m.postLinkState(old, "disconnected")
+				time.Sleep(3 * REPLACED_GRACE)
+
+				if delivered == deliveryPull {
+					if got := wordsOf(t, m.stream, old.key().String()); !reflect.DeepEqual(got, tc.pull) {
+						t.Errorf("the stream says %v, want %v", got, tc.pull)
+					}
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if !reflect.DeepEqual(posts, tc.posts) {
+					t.Errorf("the receiver hears %v, want %v", posts, tc.posts)
+				}
+			})
+		}
 	}
 }
 

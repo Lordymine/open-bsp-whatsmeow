@@ -1394,7 +1394,9 @@ func (m *Manager) replace(ctx context.Context, old, session *Session) {
 	if !old.sameConsumer(session) {
 		m.letHistoryGo(old)
 		sayUnwritten(old)
-		m.postSessionEvent(old, "logged_out", map[string]any{"cause": "replaced"})
+		if err := old.delivery().receiver.PostSessionEvent(old.word("logged_out", map[string]any{"cause": "replaced"})); err != nil {
+			m.log.Errorf("Notify logged_out for %s failed: %v", old.key(), err)
+		}
 	}
 	sayUnwritten(session)
 	if err := m.store.ForgetReplaced(ctx, old.key()); err != nil {
@@ -1456,9 +1458,7 @@ func (s *Session) sameConsumer(o *Session) bool {
 // postLinkState reports a paired session's socket coming or going.
 func (m *Manager) postLinkState(session *Session, state string) {
 	m.log.Infof("Session %s %s", session.key(), state)
-	if err := session.delivery().receiver.PostSessionEvent(session.word(state, nil)); err != nil {
-		m.log.Errorf("Notify %s for %s failed: %v", state, session.key(), err)
-	}
+	_ = m.postSessionEvent(session, state, nil)
 }
 
 // SessionStatus is GET /sessions/{session}: contract 2's shape, which keeps
