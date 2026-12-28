@@ -34,7 +34,9 @@ base address:
   `name` is the sender's as written.
 - `POST /whatsapp-web-management/sessions/events`: a session's lifecycle word,
   posted directly; `gap` and `history_done` go through the outbox, in their
-  place among the batches.
+  place among the batches. Answer a word before calling `DELETE` on its session:
+  the logout waits for the word, so a receiver that calls it first waits for
+  itself, until the post times out at 30 s.
 
 A word posted so has no `id` and no `timestamp`, which a stream's have. Everything
 below holds the same either way.
