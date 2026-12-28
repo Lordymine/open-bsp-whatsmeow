@@ -15,14 +15,15 @@ import (
 // Outbox is contract 1's push, how a batch reaches whatsapp-web-webhook (contract
 // 2's is the stream, posted: push.go). WhatsApp is told a message arrived once the
 // handler is done with it (intake.go), and never sends it again after: so the batch
-// is written to bridge_outbox first, the handler returns, and the post is the outbox's. A lane per session posts its rows oldest first and deletes
-// each one the receiver took or refused for good; anything that may clear on its
-// own is posted again on DELIVERY_BACKOFF. The rows live in the session store,
-// so a restart resumes where the last process stopped.
+// is written to bridge_outbox first, the handler returns, and the post is the outbox's.
+// A lane per session posts its rows oldest first and deletes each one the receiver took
+// or refused for good; anything that may clear on its own is posted again on
+// DELIVERY_BACKOFF. The rows live in the session store, so a restart resumes where the
+// last process stopped.
 //
-// A lane posts its oldest row that is due. One that failed waits out its own
-// backoff while the rows behind it go on, so a batch the receiver cannot take yet
-// holds up nothing. Arrival order is not the lane's to keep: each row carries its
+// One that failed waits out its own backoff, and then until every row that never did is
+// posted (due), so a batch the receiver cannot take yet holds up no other for longer than
+// one post of it takes. Arrival order is not the lane's to keep: each row carries its
 // own timestamps, and OpenBSP keeps a change that comes before its message (an
 // edit, a revoke, a receipt). The webhook upserts on external_id, so a batch posted
 // twice — a timeout the receiver went on to finish — is one batch.
@@ -253,8 +254,10 @@ type retry struct {
 	faultSince time.Time
 }
 
-// due is session's oldest row whose retry is not still waiting, or nil with how long
-// until the soonest one is (negative when the lane owes nothing).
+// due is the row session's lane posts next: the oldest that never failed, and with none
+// left the one whose retry has been due the longest. So a batch the receiver never takes
+// has its turn and no more, however long each post of it lasts. It is nil with how long
+// until the soonest retry when all of them wait (negative when the lane owes nothing).
 func (o *Outbox) due(session string, retries map[int64]*retry) (*outboxRow, time.Duration, error) {
 	rows, err := o.db.Query(`select id from bridge_outbox where address = $1 order by id`, session)
 	if err != nil {
@@ -275,19 +278,21 @@ func (o *Outbox) due(session string, retries map[int64]*retry) (*outboxRow, time
 	}
 
 	owed := make(map[int64]bool, len(ids))
-	pick, soonest := int64(-1), time.Duration(-1)
-	now := time.Now()
+	pick, retried := int64(-1), int64(-1)
 	for _, id := range ids {
 		owed[id] = true
-		r := retries[id]
-		if r == nil || !r.next.After(now) {
+		if r := retries[id]; r == nil {
 			if pick < 0 {
 				pick = id
 			}
-			continue
+		} else if retried < 0 || r.next.Before(retries[retried].next) {
+			retried = id
 		}
-		if wait := r.next.Sub(now); soonest < 0 || wait < soonest {
-			soonest = wait
+	}
+	soonest := time.Duration(-1)
+	if pick < 0 && retried >= 0 {
+		if soonest = time.Until(retries[retried].next); soonest <= 0 {
+			pick = retried
 		}
 	}
 	for id := range retries {

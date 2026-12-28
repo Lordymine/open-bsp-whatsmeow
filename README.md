@@ -37,9 +37,9 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
     anything out of it ([The stream](#the-stream)).
   - **Contract 1's push** (OpenBSP) keeps each batch in `bridge_outbox`. A lane
     per session posts them oldest first, one at a time, retrying an outage or a
-    5xx on a 1 s → 1 min ladder for the window, a 500 for 5 minutes, while those
-    behind it go on; a 4xx is the receiver's final answer and is dropped, except
-    408 and 429. A batch has 30 seconds to be answered, and says at most 500
+    5xx on a 1 s → 1 min ladder for the window, a 500 for 5 minutes, always after
+    those that have not failed; a 4xx is the receiver's final answer and is dropped,
+    except 408 and 429. A batch has 30 seconds to be answered, and says at most 500
     things (messages, names, each reader's receipt for each message) in 1 MB, so
     one the receiver never takes costs that and no more.
 - **Files fit in memory** — a file is held whole while it is handled, so the

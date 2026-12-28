@@ -151,6 +151,33 @@ func TestOutboxDeliversPastABatchItCannotPostYet(t *testing.T) {
 	}
 }
 
+// Batches the receiver never takes, each due again as soon as it failed, hold up no other:
+// neither one that has not been posted yet nor one that failed once. Catches a few of them
+// that take turns at the lane, as three that time out do, until the window drops the rest.
+func TestBatchesNeverTakenLetTheOthersThrough(t *testing.T) {
+	o, st := testOutbox(t)
+	DELIVERY_BACKOFF = []time.Duration{0}
+	r := newScriptedReceiver(t, http.StatusServiceUnavailable) // the first of the others, once
+	r.always = map[string]int{"never1": 546, "never2": 546, "never3": 546}
+	session := sessionFor(o, r)
+
+	for _, id := range []string{"never1", "never2", "never3", "once", "b", "c", "d"} {
+		if err := o.Deliver(session, batchOf(id)); err != nil {
+			t.Fatalf("Deliver %s: %v", id, err)
+		}
+	}
+
+	owed := 7
+	for deadline := time.Now().Add(5 * time.Second); owed > 3 && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if err := st.DB.QueryRow(`select count(*) from bridge_outbox`).Scan(&owed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if owed != 3 {
+		t.Errorf("%d batches are owed still, want the 3 the receiver never takes", owed)
+	}
+}
+
 // A refusal is the receiver's last word on that batch: it is dropped, and the lane
 // moves on to the next one instead of asking again.
 func TestOutboxDropsWhatTheReceiverRefuses(t *testing.T) {
