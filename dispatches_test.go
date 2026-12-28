@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -52,6 +53,78 @@ func sentBy(ids *[]types.MessageID, mu *sync.Mutex) func(types.JID, *waE2E.Messa
 		defer mu.Unlock()
 		*ids = append(*ids, extra.ID)
 		return whatsmeow.SendResponse{ID: extra.ID, Timestamp: time.Now()}, nil
+	}
+}
+
+// A send is answered with WhatsApp's own time for it, on either contract's route, and with
+// the same one when its key comes again. One WhatsApp gives no time for is answered with
+// none. Catches a message whose time nobody has, since it does not come back on the
+// stream, and one whose time is the bridge's.
+func TestASendIsAnsweredWithWhatsAppsTimeForIt(t *testing.T) {
+	at := time.Date(2026, 12, 28, 11, 3, 12, 0, time.FixedZone("", -3*60*60))
+	wire := &fakeWire{}
+	wire.send = func(_ types.JID, _ *waE2E.Message, extra whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+		return whatsmeow.SendResponse{ID: extra.ID, Timestamp: at}, nil
+	}
+	_, session, server, _ := readServer(t, wire)
+	path := "/sessions/" + session.key().String() + "/dispatch"
+	timeOf := func(data []byte) string {
+		var said struct{ Timestamp *json.RawMessage }
+		if err := json.Unmarshal(data, &said); err != nil || !strings.Contains(string(data), `"status":"sent"`) {
+			t.Fatalf("the answer is %s", data)
+		}
+		if said.Timestamp == nil {
+			return ""
+		}
+		return string(*said.Timestamp)
+	}
+
+	const want = `"2026-12-28T14:03:12Z"`
+	_, first := dispatchCall(t, server, path, "2", "k-1", textTo("hola"))
+	if got := timeOf(first); got != want {
+		t.Errorf("a send is answered with %s, not %s", got, want)
+	}
+	at = at.Add(time.Hour)
+	if _, again := dispatchCall(t, server, path, "2", "k-1", textTo("hola")); string(again) != string(first) {
+		t.Errorf("its key again is answered %s, not %s", again, first)
+	}
+	at = at.Add(-time.Hour)
+	byAddress := strings.Replace(textTo("hola"), `"id"`, `"organization_address": "`+session.Address+`", "id"`, 1)
+	if _, data := dispatchCall(t, server, "/dispatch", "", "", byAddress); timeOf(data) != want {
+		t.Errorf("contract 1's route answers %s", data)
+	}
+	at = time.Time{}
+	if _, data := dispatchCall(t, server, path, "2", "", textTo("hola")); timeOf(data) != "" {
+		t.Errorf("one WhatsApp gives no time for is answered %s", data)
+	}
+}
+
+// The words that come with a sound, a sticker, a place or contact cards are not sent, since
+// WhatsApp has none there, and the answer says so. Under a picture, a video or a document
+// they go. Catches a caption lost under a plain "sent".
+func TestWordsWithNoPlaceAreLeftOut(t *testing.T) {
+	session := &Session{Address: ownNumber}
+	for kind, want := range map[string][]string{
+		"audio": {"text"}, "sticker": {"text"}, "location": {"text"}, "contacts": {"text"},
+		"image": nil, "video": nil, "document": nil, "edit": nil,
+	} {
+		if got := leftOut(session, MessageContent{Kind: kind, Text: "look"}); !reflect.DeepEqual(got, want) {
+			t.Errorf("words with %s: left out %v, want %v", kind, got, want)
+		}
+		if got := leftOut(session, MessageContent{Kind: kind, Text: " "}); got != nil {
+			t.Errorf("none with %s: left out %v", kind, got)
+		}
+	}
+	if got := leftOut(session, MessageContent{Type: "text", Kind: "audio", Text: "look"}); got != nil {
+		t.Errorf("a text, whatever kind it says: left out %v", got)
+	}
+	both := MessageContent{Type: "file", Kind: "audio", Text: "look", ReMessageID: "tgd.777000111.-4001.9"}
+	if got := leftOut(session, both); !reflect.DeepEqual(got, []string{"re_message_id", "text"}) {
+		t.Errorf("a sound with words that answers another platform's message: left out %v", got)
+	}
+	both.Forwarded = true
+	if got := leftOut(session, both); !reflect.DeepEqual(got, []string{"text"}) {
+		t.Errorf("a sound forwarded with words: left out %v", got)
 	}
 }
 

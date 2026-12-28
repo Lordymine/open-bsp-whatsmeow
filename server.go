@@ -494,6 +494,10 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, session *Session, 
 			"external_id": externalID(session.Address, canonicalUser(session, chat, types.JID{}), session.Address, resp.ID),
 			"status":      "sent",
 		}
+		// WhatsApp's time for it, said here alone: it does not come back (handle).
+		if !resp.Timestamp.IsZero() {
+			answer["timestamp"] = resp.Timestamp.UTC().Format(time.RFC3339)
+		}
 		// The number WhatsApp files the user under, where the dispatch wrote it
 		// another way, a + included: what they say comes from it, and the
 		// consumer files it with the written one.
@@ -654,18 +658,23 @@ func messageContext(session *Session, content MessageContent) *waE2E.ContextInfo
 
 // leftOut names what of a message's content went unsent, by its field: the message it
 // answers, when re_message_id names none of WhatsApp's; else the part it quotes of it,
-// since WhatsApp quotes a message whole. A forward answers nothing.
-func leftOut(session *Session, content MessageContent) []string {
-	if content.ReMessageID == "" || content.Forwarded {
-		return nil
+// since WhatsApp quotes a message whole; and its text, beside what has no place for one. A
+// forward answers nothing.
+func leftOut(session *Session, content MessageContent) (left []string) {
+	if content.ReMessageID != "" && !content.Forwarded {
+		if _, _, ok := referencedKey(session, content); !ok {
+			left = append(left, "re_message_id")
+		} else if len(content.Quote) > 0 {
+			left = append(left, "quote")
+		}
 	}
-	if _, _, ok := referencedKey(session, content); !ok {
-		return []string{"re_message_id"}
+	switch content.Kind {
+	case "audio", "sticker", "location", "contacts":
+		if content.Type != "text" && strings.TrimSpace(content.Text) != "" {
+			left = append(left, "text")
+		}
 	}
-	if len(content.Quote) > 0 {
-		return []string{"quote"}
-	}
-	return nil
+	return left
 }
 
 func optString(value string) *string {
