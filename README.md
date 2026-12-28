@@ -86,7 +86,10 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   it stops: on SQLite it listens on nothing meanwhile, and on Postgres it answers
   `503 standby`, for 10 seconds more if the first was killed or lost its connection.
   A bridge that loses its hold, as when Postgres fails over, ends at once with exit
-  code 1: have it restarted.
+  code 1, so on Postgres its container has to restart by itself. And there a health
+  check over HTTP that the new container has to pass before the old one is stopped
+  blocks the deploy, since the one that waits answers `503`: check that its port takes
+  a TCP connection. On SQLite it takes none, so there the old one is stopped first.
 - **Posts everything** — own sends echo back and are deduped by
   `external_id` upsert; phone-sent messages become outgoing rows.
 
