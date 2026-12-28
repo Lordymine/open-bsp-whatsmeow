@@ -1283,7 +1283,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		deliveryAsk
 		// Optional: the history the pairing asks the phone for, from this
 		// moment on (RFC 3339): what the consumer holds of the number ends
-		// there. Absent, a full sync of HISTORY_DAYS.
+		// there. Absent, a full sync of DEFAULT_HISTORY_DAYS.
 		HistorySince string `json:"history_since"`
 		// Optional: no history at all.
 		NoHistory bool `json:"no_history"`

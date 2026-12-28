@@ -23,17 +23,13 @@ import (
 // PAIRING time: changing it renames nothing that is already linked, only what
 // pairs next. DEVICE_NAME overrides it for a deployment that wants its own
 // branding on the phone.
+//
+// Beside it goes the history a pairing asks the phone for when its consumer
+// names no range (historyask.go): a full sync, fixed at pairing time too.
 func init() {
 	store.SetOSInfo(envOr("DEVICE_NAME", "OpenBSP"), [3]uint32{0, 1, 0})
-}
-
-// askHistory sets the history a pairing asks the phone for when its consumer
-// names no range (historyask.go): a full sync, reaching back this many days.
-// It rides DeviceProps beside the device name, so it too is fixed at pairing
-// time.
-func askHistory(days uint32) {
 	store.DeviceProps.RequireFullSync = proto.Bool(true)
-	store.DeviceProps.HistorySyncConfig.FullSyncDaysLimit = proto.Uint32(days)
+	store.DeviceProps.HistorySyncConfig.FullSyncDaysLimit = proto.Uint32(DEFAULT_HISTORY_DAYS)
 }
 
 func main() {
@@ -58,7 +54,6 @@ func main() {
 			stop()
 		})
 	}
-	askHistory(cfg.HistoryDays)
 	importUpTo(cfg.HistoryMaxMB)
 	DELIVERY_WINDOW = time.Duration(cfg.WindowHours) * time.Hour
 	WINDOW_MAX = time.Duration(cfg.WindowMaxHours) * time.Hour

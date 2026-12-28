@@ -10,10 +10,14 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// DEFAULT_HISTORY_DAYS is how many days back a pairing asks the phone for when
+// its consumer names no range.
+const DEFAULT_HISTORY_DAYS = 60
+
 // HistoryAsk is the history a pairing asks the phone for, named by the
 // consumer that pairs the number: it knows what it already holds of it. The
-// zero value asks what every pairing asks (askHistory: a full sync of
-// HISTORY_DAYS).
+// zero value asks what every device registers with (main.go: a full sync of
+// DEFAULT_HISTORY_DAYS).
 //
 // The phone hears the ask once, in the props the device registers with, and
 // sends what it sends to every new device besides: the history handler posts

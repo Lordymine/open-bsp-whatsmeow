@@ -32,7 +32,6 @@ func TestDaysBackIsWholeDaysAndAtLeastOne(t *testing.T) {
 }
 
 func TestPropsAskTheRangeAndLeaveTheDefaultBe(t *testing.T) {
-	askHistory(60)
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 
 	ranged := propsAsking(HistoryAsk{Since: now.Add(-50 * time.Hour)}, now)
@@ -56,7 +55,6 @@ func TestPropsAskTheRangeAndLeaveTheDefaultBe(t *testing.T) {
 }
 
 func TestPairingRegistersWithItsAskAndALoginCarriesNone(t *testing.T) {
-	askHistory(60)
 	st, err := OpenStore(context.Background(), "file:"+filepath.Join(t.TempDir(), "bridge.db"), waLog.Noop)
 	if err != nil {
 		t.Fatalf("OpenStore: %v", err)
@@ -64,14 +62,23 @@ func TestPairingRegistersWithItsAskAndALoginCarriesNone(t *testing.T) {
 	defer st.DB.Close()
 
 	device := st.Container.NewDevice()
-	since := time.Now().Add(-36 * time.Hour)
-	payload := pairingPayload(device, HistoryAsk{Since: since})()
-	var props waCompanionReg.DeviceProps
-	if err := proto.Unmarshal(payload.GetDevicePairingData().GetDeviceProps(), &props); err != nil {
-		t.Fatalf("props: %v", err)
-	}
-	if props.GetHistorySyncConfig().GetFullSyncDaysLimit() != 2 {
-		t.Errorf("registers asking %d days, want 2", props.GetHistorySyncConfig().GetFullSyncDaysLimit())
+	for _, c := range []struct {
+		says string
+		ask  HistoryAsk
+		days uint32
+	}{
+		{"since a day and a half ago", HistoryAsk{Since: time.Now().Add(-36 * time.Hour)}, 2},
+		{"neither a range nor none", HistoryAsk{}, 60},
+	} {
+		payload := pairingPayload(device, c.ask)()
+		var props waCompanionReg.DeviceProps
+		if err := proto.Unmarshal(payload.GetDevicePairingData().GetDeviceProps(), &props); err != nil {
+			t.Fatalf("props: %v", err)
+		}
+		if days := props.GetHistorySyncConfig().GetFullSyncDaysLimit(); !props.GetRequireFullSync() || days != c.days {
+			t.Errorf("a pairing that says %s registers asking a full sync (%v) of %d days, want %d",
+				c.says, props.GetRequireFullSync(), days, c.days)
+		}
 	}
 
 	own := types.JID{User: "5491100000000", Device: 3, Server: types.DefaultUserServer}

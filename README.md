@@ -107,7 +107,6 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 | `LISTEN_ADDR`   | no       | Default `:$PORT` (PaaS convention) or `127.0.0.1:8081`. `unix:<path>` listens on a Unix socket that only the bridge's own user may open; a live bridge already on the path is refused |
 | `EXIT_WITH_STDIN` | no     | Set: the bridge exits when its stdin closes, so a parent that holds the other end takes it along when it goes, however it goes |
 | `LOG_LEVEL`     | no       | Default `INFO`. Levels are colored on a terminal unless `NO_COLOR` is set |
-| `HISTORY_DAYS`  | no       | How many days of history a pairing that names no range asks the phone for, as a full sync. Default `60`. The request rides the pairing, so a number already paired keeps what it got |
 | `HISTORY_MAX_MB` | no      | The largest history sync the bridge imports, in MB as it inflates. Default `128`. What one takes in memory is many times that. See [History and memory](#history-and-memory) |
 | `WINDOW_HOURS`  | no       | How long an item stays owed, pulled or posted, for a session that asks no `window_hours` of its own. Default `12`, v0.3.0's. Past it the item is dropped and a `gap` word says so |
 | `WINDOW_MAX_HOURS` | no    | The longest window a session may ask; more is `422 invalid`. Default `168` (a week), and never shorter than `WINDOW_HOURS`. A stream's media are kept with their items, so a longer window costs disk |
@@ -206,6 +205,10 @@ this one paired it.
 **An account makes channels once its owner has accepted WhatsApp's terms for them**, on
 the phone. Until then WhatsApp refuses to make one, and the answer is its refusal: the
 bridge accepts nothing in the owner's name.
+
+**`HISTORY_DAYS` is read no more**, and does no harm where it is still set. A pairing
+says its own range, in `history_since` or `no_history`, and one that says neither asks
+for 60 days.
 
 ## Going back from v0.6.0 to v0.5.0
 
@@ -448,7 +451,7 @@ What follows is what is WhatsApp's own in them.
   whole days back to it, and no message older is posted: a consumer that
   already holds the number up to some moment asks for what it is missing.
   `no_history` asks for none, and nothing of the history sync is posted, its
-  contact names included. Neither ⇒ a full sync of `HISTORY_DAYS`. The phone
+  contact names included. Neither ⇒ a full sync of 60 days. The phone
   hears the ask at pairing only; a session a restart brings back posts
   whatever history still comes.
   An owner pairing a number it already holds replaces that session once the
@@ -664,7 +667,7 @@ Parity notes vs the `whatsapp` (Cloud API) service:
 
 Also working: group subjects → conversation names (on first sight and on
 renames), history sync import (messages + pushnames, chunked; a pairing asks
-for the range its consumer names, else a full sync of `HISTORY_DAYS`), LID →
+for the range its consumer names, else a full sync of 60 days), LID →
 phone canonicalization for contact
 addresses.
 

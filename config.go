@@ -35,10 +35,6 @@ type Config struct {
 	// EXIT_WITH_STDIN set: the bridge exits when its stdin closes, so a
 	// parent holding the other end takes the bridge with it when it goes.
 	ExitWithStdin bool
-	// How many days of history a pairing asks the phone for (HISTORY_DAYS).
-	// The request rides the pairing, so a number already paired keeps what
-	// it got.
-	HistoryDays uint32
 	// The largest history sync imported, in MB as it inflates (HISTORY_MAX_MB):
 	// what one takes in memory is many times that.
 	HistoryMaxMB int
@@ -60,10 +56,6 @@ const (
 	DEFAULT_WINDOW_MAX_HOURS = 168
 )
 
-// DEFAULT_HISTORY_DAYS is the history a pairing asks for when HISTORY_DAYS
-// says nothing.
-const DEFAULT_HISTORY_DAYS = 60
-
 // DEFAULT_HISTORY_MAX_MB is the largest history sync imported when HISTORY_MAX_MB
 // says nothing.
 const DEFAULT_HISTORY_MAX_MB = 128
@@ -84,11 +76,7 @@ func ConfigFromEnv() (*Config, error) {
 	if cfg.BridgeToken == "" {
 		return nil, fmt.Errorf("BRIDGE_TOKEN is required")
 	}
-	days, err := historyDays(os.Getenv("HISTORY_DAYS"))
-	if err != nil {
-		return nil, err
-	}
-	cfg.HistoryDays = days
+	var err error
 	if cfg.HistoryMaxMB, err = historyMaxMB(os.Getenv("HISTORY_MAX_MB")); err != nil {
 		return nil, err
 	}
@@ -120,19 +108,6 @@ func ConfigFromEnv() (*Config, error) {
 func isHTTP(raw string) bool {
 	at, err := url.Parse(raw)
 	return err == nil && (at.Scheme == "http" || at.Scheme == "https") && at.Host != ""
-}
-
-// historyDays reads HISTORY_DAYS: a whole number of days, at least one, and
-// DEFAULT_HISTORY_DAYS when unset.
-func historyDays(raw string) (uint32, error) {
-	if raw == "" {
-		return DEFAULT_HISTORY_DAYS, nil
-	}
-	days, err := strconv.ParseUint(raw, 10, 32)
-	if err != nil || days == 0 {
-		return 0, fmt.Errorf("HISTORY_DAYS must be a whole number of days, 1 or more (got %q)", raw)
-	}
-	return uint32(days), nil
 }
 
 // historyMaxMB reads HISTORY_MAX_MB: a whole number of MB, at least one, and
