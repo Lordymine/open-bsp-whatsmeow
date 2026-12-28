@@ -21,12 +21,14 @@ import (
 // DELIVERY_BACKOFF. The rows live in the session store, so a restart resumes where the
 // last process stopped.
 //
-// One that failed waits out its own backoff, and then until every row that never did is
-// posted (due), so a batch the receiver cannot take yet holds up no other for longer than
-// one post of it takes. Arrival order is not the lane's to keep: each row carries its
-// own timestamps, and OpenBSP keeps a change that comes before its message (an
-// edit, a revoke, a receipt). The webhook upserts on external_id, so a batch posted
-// twice — a timeout the receiver went on to finish — is one batch.
+// One that failed waits out its own backoff while those behind it go on. Whose failure it
+// was, the post before it says: when that one was taken it is the batch's own, and the
+// batch goes on after the others, so one the receiver never takes holds up none; when that
+// one failed too it may be the receiver's, and once a post is taken the batch is back in
+// its place, so what an outage held comes in its order. A row out of its order does no
+// harm: each carries its own timestamps, and OpenBSP keeps a change that comes before its
+// message (an edit, a revoke, a receipt). The webhook upserts on external_id, so a batch
+// posted twice — a timeout the receiver went on to finish — is one batch.
 type Outbox struct {
 	db      *sql.DB
 	openbsp *OpenBSP
@@ -273,14 +275,15 @@ func (r *outboxRow) path() string {
 // a restart posts every owed row again at once, which a receiver that upserts takes.
 type retry struct {
 	failed     int
-	next       time.Time
+	next       time.Time // zero once it is back in its place
+	own        bool      // the post before its last one was taken: the failure is the batch's
 	faultSince time.Time
 }
 
-// due is the row session's lane posts next: the oldest that never failed, and with none
-// left the one whose retry has been due the longest. So a batch the receiver never takes
-// has its turn and no more, however long each post of it lasts. It is nil with how long
-// until the soonest retry when all of them wait (negative when the lane owes nothing).
+// due is the row session's lane posts next: the oldest that never failed or is back in its
+// place, and with none left the one whose retry has been due the longest. It is nil with
+// how long until the soonest retry when all of them wait (negative when the lane owes
+// nothing).
 func (o *Outbox) due(session string, retries map[int64]*retry) (*outboxRow, time.Duration, error) {
 	rows, err := o.db.Query(`select id from bridge_outbox where address = $1 order by id`, session)
 	if err != nil {
@@ -304,7 +307,7 @@ func (o *Outbox) due(session string, retries map[int64]*retry) (*outboxRow, time
 	pick, retried := int64(-1), int64(-1)
 	for _, id := range ids {
 		owed[id] = true
-		if r := retries[id]; r == nil {
+		if r := retries[id]; r == nil || r.next.IsZero() {
 			if pick < 0 {
 				pick = id
 			}
@@ -421,12 +424,12 @@ func (o *Outbox) remove(id int64) error {
 	return err
 }
 
-// drain is session's lane: post the oldest due row and settle it, repeat; with none
+// drain is session's lane: post the row due next and settle it, repeat; with none
 // due, wait for a wake or the soonest retry. It returns once the outbox closes.
 func (o *Outbox) drain(session string, lane <-chan struct{}) {
 	defer o.running.Done()
 	retries := make(map[int64]*retry)
-	readFailed := 0
+	failed, readFailed := false, 0 // the last post, and the reads in a row
 
 	for {
 		select {
@@ -457,8 +460,17 @@ func (o *Outbox) drain(session string, lane <-chan struct{}) {
 		}
 
 		err = o.openbsp.at(row.webhookURL).postJSON(row.path(), row.payload)
-		settled := true
-		switch deliveryVerdict(err) {
+		settled, verdict := true, deliveryVerdict(err)
+		r.own = !failed
+		failed = verdict == faulted || verdict == unreachable
+		if !failed { // the receiver is there
+			for _, held := range retries {
+				if !held.own {
+					held.next = time.Time{}
+				}
+			}
+		}
+		switch verdict {
 		case delivered:
 		case refused:
 			o.log.Errorf("Receiver refused batch %d for %s, dropping it: %v", row.id, session, err)
@@ -505,7 +517,7 @@ func (o *Outbox) drain(session string, lane <-chan struct{}) {
 		if err := o.remove(row.id); err != nil {
 			// Posted again on the next look; the receiver upserts, so twice is once.
 			o.log.Errorf("Remove batch %d for %s failed: %v", row.id, session, err)
-			retries[row.id] = &retry{failed: 1, next: time.Now().Add(deliveryWait(0))}
+			retries[row.id] = &retry{failed: 1, next: time.Now().Add(deliveryWait(0)), own: true}
 		}
 	}
 }

@@ -37,11 +37,12 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
     anything out of it ([The stream](#the-stream)).
   - **Contract 1's push** (OpenBSP) keeps each batch in `bridge_outbox`. A lane
     per session posts them oldest first, one at a time, retrying an outage or a
-    5xx on a 1 s → 1 min ladder for the window, a 500 for 5 minutes, always after
-    those that have not failed; a 4xx is the receiver's final answer and is dropped,
-    except 408 and 429. A batch has 30 seconds to be answered, and says at most 500
-    things (messages, names, each reader's receipt for each message) in 1 MB, so
-    one the receiver never takes costs that and no more.
+    5xx on a 1 s → 1 min ladder for the window, a 500 for 5 minutes, while those
+    behind it go on; a 4xx is the receiver's final answer and is dropped, except
+    408 and 429. What an outage held comes in its order once the receiver takes a
+    batch again, and one it never takes goes after the others. A batch has 30
+    seconds to be answered, and says at most 500 things (messages, names, each
+    reader's receipt for each message) in 1 MB.
 - **Files fit in memory** — a file is held whole while it is handled, so the
   ones handled at once, over every session, have room for 364 MB, each counted
   twice, and one that does not fit waits. The files carried (downloaded, sent, a
@@ -49,8 +50,9 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   own, and in either the files up to 4 MB and the larger ones do: a file waits
   for its own kind alone, in the order they came. Under a memory limit, give the
   bridge 1 GB: with all of it taken the process peaks under 900 MB. A post of a
-  stream is held besides until it is answered, some 5 MB for one of 2 MB: a
-  receiver that hangs holds one for each of its sessions, 15 minutes at a time.
+  stream is held besides until it is answered, some 5 MB for one of 2 MB and 40
+  to 60 for the largest, of 16 MB: a receiver that hangs holds one for each of its
+  sessions, 15 minutes at a time.
 - **A file has a limit** — 50 MB in a stream, 100 MB for contract 1's push. One
   its sender declares over it is not downloaded, and none is read past it
   whatever it declared: its message arrives as a `media_placeholder` with the
@@ -249,6 +251,8 @@ number is paired again, and v0.5.0 takes the store up again later. Meanwhile:
 - **When v0.5.0 was stopped in the middle of WhatsApp's queue**, the messages it held
   come, and the edits and receipts beside them do not. So go back once the sessions are
   connected and quiet.
+- **On SQLite the store's files stay readable by their own user alone**, which a backup
+  run by another one has to know.
 
 ## Upgrading from v0.3.0
 

@@ -23,8 +23,8 @@ base address:
 
 - `POST /whatsapp-web-webhook`: a batch of `messages`, `statuses`, `contacts`,
   `rooms`, `edits`, `revokes`, `typing` and `chat_seen`; `history` marks the
-  pairing's import. Delivered through the outbox, oldest first per session, and
-  one that failed after those that did not.
+  pairing's import. Delivered through the outbox, oldest first per session;
+  one that fails is tried again while those behind it go on.
 - `POST /whatsapp-web-webhook/media`: a medium's bytes, posted before the batch
   that names them; answers the `uri` its file part carries. A profile picture
   goes with `folder=pictures`: a message holds a medium, a profile its picture,

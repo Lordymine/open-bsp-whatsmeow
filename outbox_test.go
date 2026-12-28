@@ -151,6 +151,40 @@ func TestOutboxDeliversPastABatchItCannotPostYet(t *testing.T) {
 	}
 }
 
+// Once a receiver that was out takes a batch, the ones that failed meanwhile come at once,
+// oldest first, before the ones that came after. Catches the newest messages of an outage
+// read before the ones they follow, and the held ones shuffled by what is left of each
+// one's wait.
+func TestWhatAnOutageHeldComesInItsOrder(t *testing.T) {
+	o, st := testOutbox(t)
+	DELIVERY_BACKOFF = []time.Duration{0, time.Hour} // each is posted twice, and then waits
+	r := newScriptedReceiver(t)
+	r.always = map[string]int{"1": 503, "2": 503, "3": 503, "4": 503, "5": 503}
+	session := sessionFor(o, r)
+	deliver := func(ids ...string) {
+		t.Helper()
+		for _, id := range ids {
+			if err := o.Deliver(session, batchOf(id)); err != nil {
+				t.Fatalf("Deliver %s: %v", id, err)
+			}
+		}
+	}
+
+	deliver("1", "2", "3", "4", "5")
+	for deadline := time.Now().Add(30 * time.Second); len(r.received()) < 10; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("posts = %v, want each of the five twice", r.received())
+		}
+	}
+	r.mu.Lock()
+	r.always = nil
+	r.mu.Unlock()
+	deliver("6", "7", "8")
+
+	// 6 is what finds the receiver back
+	assertPosts(t, waitFor(t, st, r, 18)[10:], "6", "1", "2", "3", "4", "5", "7", "8")
+}
+
 // Batches the receiver never takes, each due again as soon as it failed, hold up no other:
 // neither one that has not been posted yet nor one that failed once. Catches a few of them
 // that take turns at the lane, as three that time out do, until the window drops the rest.
