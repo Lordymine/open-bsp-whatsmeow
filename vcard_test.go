@@ -13,13 +13,13 @@ func TestParseVcardTelShapes(t *testing.T) {
 		name  string
 		vcard string
 	}{
-		{"parameters", "BEGIN:VCARD\r\nVERSION:3.0\r\nN:;Gato Ficardi;;;\r\nFN:Gato Ficardi\r\nTEL;type=CELL;type=VOICE;waid=5491100004567:+54 9 11 0000-4567\r\nEND:VCARD\r\n"},
-		{"grouped", "BEGIN:VCARD\nVERSION:3.0\nN:Ficardi;Gato;;;\nFN:Gato Ficardi\nitem1.TEL;type=CELL;waid=5491100004567:+54 9 11 0000-4567\nitem1.X-ABLabel:Celular\nEND:VCARD\n"},
+		{"parameters", "BEGIN:VCARD\r\nVERSION:3.0\r\nN:;Gato Ejemplo;;;\r\nFN:Gato Ejemplo\r\nTEL;type=CELL;type=VOICE;waid=5491100004567:+54 9 11 0000-4567\r\nEND:VCARD\r\n"},
+		{"grouped", "BEGIN:VCARD\nVERSION:3.0\nN:Ejemplo;Gato;;;\nFN:Gato Ejemplo\nitem1.TEL;type=CELL;waid=5491100004567:+54 9 11 0000-4567\nitem1.X-ABLabel:Celular\nEND:VCARD\n"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			contact := parseVcard("", c.vcard)
-			if contact.Name.FormattedName != "Gato Ficardi" {
+			if contact.Name.FormattedName != "Gato Ejemplo" {
 				t.Fatalf("name = %q", contact.Name.FormattedName)
 			}
 			if len(contact.Phones) != 1 {
@@ -102,7 +102,7 @@ func TestParseVcardUnescapes(t *testing.T) {
 // The display name the message carries outranks the card's FN, and a card with
 // no TEL line yields a contact with no phones rather than an empty one.
 func TestParseVcardDisplayNameAndNoTel(t *testing.T) {
-	contact := parseVcard("Gato", "BEGIN:VCARD\nFN:Gato Ficardi\nEND:VCARD\n")
+	contact := parseVcard("Gato", "BEGIN:VCARD\nFN:Gato Ejemplo\nEND:VCARD\n")
 	if contact.Name.FormattedName != "Gato" {
 		t.Fatalf("name = %q", contact.Name.FormattedName)
 	}

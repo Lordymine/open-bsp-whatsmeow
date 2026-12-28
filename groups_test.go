@@ -347,7 +347,7 @@ func TestFactsOf(t *testing.T) {
 		Participants: []types.GroupParticipant{
 			{JID: types.NewJID("5491100000001", types.DefaultUserServer), IsSuperAdmin: true},
 			{
-				JID:         types.NewJID("168723612700722", types.HiddenUserServer),
+				JID:         types.NewJID("100000000000722", types.HiddenUserServer),
 				PhoneNumber: types.NewJID("5491100000009", types.DefaultUserServer),
 				IsAdmin:     true,
 			},
@@ -357,7 +357,7 @@ func TestFactsOf(t *testing.T) {
 	if facts.members != 312 || !facts.admin || facts.parent != "120363000000000001@g.us" {
 		t.Errorf("by number: %+v", facts)
 	}
-	if facts := factsOf(info, "5491100000007", "168723612700722"); !facts.admin {
+	if facts := factsOf(info, "5491100000007", "100000000000722"); !facts.admin {
 		t.Errorf("an admin seat held under the LID is the account's too: %+v", facts)
 	}
 	if facts := factsOf(info, "5491100000007"); facts.admin {

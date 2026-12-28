@@ -330,13 +330,13 @@ func TestAV030StoreOpensAndItsConsumerReadsOn(t *testing.T) {
 		}
 		m.register(device, mapping)
 	}
-	acme := m.Get(sessionKey{owner: "acme", address: "5491155550100"}) // the numbers here are the fixture's
-	if acme == nil || m.Get(sessionKey{owner: "openbsp", address: "5491166660200"}) == nil {
+	acme := m.Get(sessionKey{owner: "acme", address: "5491100000100"}) // the numbers here are the fixture's
+	if acme == nil || m.Get(sessionKey{owner: "openbsp", address: "5491100000200"}) == nil {
 		t.Fatalf("the sessions came back as %v", m.Sessions(""))
 	}
 
 	// the consumer had items 1 and 2 in hand: reading after 2 answers 3 and 4
-	resp, data := contractCall(t, server, http.MethodPost, "/sessions/5491155550100/pull", "", `{"after": "2", "wait": 0}`)
+	resp, data := contractCall(t, server, http.MethodPost, "/sessions/5491100000100/pull", "", `{"after": "2", "wait": 0}`)
 	var answer pullAnswer
 	if _ = json.Unmarshal(data, &answer); resp.StatusCode != http.StatusOK || len(answer.Items) != 2 ||
 		answer.Items[0].Cursor != "3" || answer.Items[1].Cursor != "4" {
@@ -344,23 +344,23 @@ func TestAV030StoreOpensAndItsConsumerReadsOn(t *testing.T) {
 	}
 	var photo WebhookBatch
 	_ = json.Unmarshal(answer.Items[0].Body, &photo)
-	medium := "/sessions/5491155550100/" + photo.Messages[0].Content.File.URI
+	medium := "/sessions/5491100000100/" + photo.Messages[0].Content.File.URI
 	if resp, data := contractCall(t, server, http.MethodGet, medium, "", ""); resp.StatusCode != http.StatusOK || string(data) != "jpeg" {
 		t.Errorf("an unread item's medium: %d %q", resp.StatusCode, data)
 	}
-	if read, err := st.ProfileRead(ctx, acme.key().String(), "5491199990000"); err != nil || !read {
+	if read, err := st.ProfileRead(ctx, acme.key().String(), "5491100000900"); err != nil || !read {
 		t.Errorf("a profile acme read is to be read again: %v %v", read, err)
 	}
 	if got, err := m.judgeChat(acme, types.NewJID("120363000000000001", types.GroupServer), types.JID{}, lineTraffic); err != nil || got != admitNoRule {
 		t.Errorf("a v0.3.0 session, which has no rule, judges a group %s (%v)", got, err)
 	}
 	var owed string
-	if err := st.DB.QueryRowContext(ctx, `select address from bridge_outbox`).Scan(&owed); err != nil || owed != "5491166660200@openbsp" {
+	if err := st.DB.QueryRowContext(ctx, `select address from bridge_outbox`).Scan(&owed); err != nil || owed != "5491100000200@openbsp" {
 		t.Errorf("the batch owed to OpenBSP is kept under %q (%v)", owed, err)
 	}
 
 	// the stream a logged-out session left, read by its number alone
-	resp, data = contractCall(t, server, http.MethodPost, "/sessions/5491177770300/pull", "", `{"wait": 0}`)
+	resp, data = contractCall(t, server, http.MethodPost, "/sessions/5491100000300/pull", "", `{"wait": 0}`)
 	if _ = json.Unmarshal(data, &answer); resp.StatusCode != http.StatusOK || len(answer.Items) != 2 || answer.Items[1].Type != itemEvent {
 		t.Errorf("a stream no session holds: %d %s", resp.StatusCode, data)
 	}
@@ -371,12 +371,12 @@ func TestAV030StoreOpensAndItsConsumerReadsOn(t *testing.T) {
 	again := openStore(t, path)
 	var bare int
 	if err := again.DB.QueryRowContext(ctx, `
-		select count(*) from bridge_stream where address = '5491155550100'`).Scan(&bare); err != nil || bare != 0 {
+		select count(*) from bridge_stream where address = '5491100000100'`).Scan(&bare); err != nil || bare != 0 {
 		t.Errorf("reopened, %d of acme's items are under its number again (%v)", bare, err)
 	}
 	var keyed int
 	if err := again.DB.QueryRowContext(ctx, `
-		select count(*) from bridge_stream where address = '5491155550100@acme'`).Scan(&keyed); err != nil || keyed != 2 {
+		select count(*) from bridge_stream where address = '5491100000100@acme'`).Scan(&keyed); err != nil || keyed != 2 {
 		t.Errorf("reopened, acme's stream holds %d items, want its 2 unread (%v)", keyed, err)
 	}
 }

@@ -29,7 +29,7 @@ func TestTypingNamesTheChatAndTheWriter(t *testing.T) {
 		t.Fatalf("direct = %+v, %v; want %+v", direct, ok, want)
 	}
 
-	group := types.NewJID("120363423981194331", types.GroupServer)
+	group := types.NewJID("120363000000000331", types.GroupServer)
 	member := types.NewJID("5491100005604", types.DefaultUserServer)
 	paused, ok := typingOf(session, &events.ChatPresence{
 		MessageSource: types.MessageSource{Chat: group, Sender: member, IsGroup: true},

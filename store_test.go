@@ -208,17 +208,17 @@ func TestContactNameReadsTheStore(t *testing.T) {
 		t.Fatalf("PutDevice: %v", err)
 	}
 	peer := types.NewJID("15615550105", types.DefaultUserServer)
-	if err := device.Contacts.PutContactName(ctx, peer, "Gianvito Sobisch", ""); err != nil {
+	if err := device.Contacts.PutContactName(ctx, peer, "Bruno Ejemplo", ""); err != nil {
 		t.Fatalf("PutContactName: %v", err)
 	}
 
 	session := &Session{Client: whatsmeow.NewClient(device, waLog.Noop), Address: own.User}
-	if got, saved := contactName(session, peer.User, "gv"); got != "Gianvito Sobisch" || !saved {
+	if got, saved := contactName(session, peer.User, "bru"); got != "Bruno Ejemplo" || !saved {
 		t.Errorf("contactName = %q/%v, want the address-book name, saved", got, saved)
 	}
 	// nobody by that number: the live pushname is all there is, and a total
 	// miss must stay empty so the consumer falls back to the address
-	if got, saved := contactName(session, "5490000000000", "sol tru"); got != "sol tru" || saved {
+	if got, saved := contactName(session, "5490000000000", "la vecina"); got != "la vecina" || saved {
 		t.Errorf("contactName(unknown) = %q/%v, want the live pushname, unsaved", got, saved)
 	}
 	if got, _ := contactName(session, "5490000000000", ""); got != "" {
@@ -292,11 +292,11 @@ func TestContactsLookupAnswersTheBook(t *testing.T) {
 		t.Fatalf("PutDevice: %v", err)
 	}
 	saved := types.NewJID("5491100004507", types.DefaultUserServer)
-	if err := device.Contacts.PutContactName(ctx, saved, "Verónica Sesto", ""); err != nil {
+	if err := device.Contacts.PutContactName(ctx, saved, "Verónica Muestra", ""); err != nil {
 		t.Fatalf("PutContactName: %v", err)
 	}
 	other := types.NewJID("5491100012345", types.DefaultUserServer)
-	if err := device.Contacts.PutContactName(ctx, other, "Verónica Paz", ""); err != nil {
+	if err := device.Contacts.PutContactName(ctx, other, "Verónica Ejemplo", ""); err != nil {
 		t.Fatalf("PutContactName: %v", err)
 	}
 	// known to the wire, never saved: the endpoint must not answer with them
@@ -310,7 +310,7 @@ func TestContactsLookupAnswersTheBook(t *testing.T) {
 	if err := device.LIDs.PutLIDMapping(ctx, lid, saved); err != nil {
 		t.Fatalf("PutLIDMapping: %v", err)
 	}
-	if err := device.Contacts.PutContactName(ctx, lid, "Verónica Sesto", ""); err != nil {
+	if err := device.Contacts.PutContactName(ctx, lid, "Verónica Muestra", ""); err != nil {
 		t.Fatalf("PutContactName(lid): %v", err)
 	}
 
@@ -343,23 +343,23 @@ func TestContactsLookupAnswersTheBook(t *testing.T) {
 	if len(found) != 2 {
 		t.Fatalf("lookup(verónica) = %d entries, want the 2 saved ones: %+v", len(found), found)
 	}
-	if nameOf(found[0]) != "Verónica Paz" || found[0].Address != other.User {
-		t.Errorf("first hit = %q/%s, want Verónica Paz", nameOf(found[0]), found[0].Address)
+	if nameOf(found[0]) != "Verónica Ejemplo" || found[0].Address != other.User {
+		t.Errorf("first hit = %q/%s, want Verónica Ejemplo", nameOf(found[0]), found[0].Address)
 	}
-	if nameOf(found[1]) != "Verónica Sesto" || found[1].Address != saved.User {
-		t.Errorf("second hit = %q/%s, want Verónica Sesto", nameOf(found[1]), found[1].Address)
+	if nameOf(found[1]) != "Verónica Muestra" || found[1].Address != saved.User {
+		t.Errorf("second hit = %q/%s, want Verónica Muestra", nameOf(found[1]), found[1].Address)
 	}
 
 	// the consumer's name rule: case and accents folded, words in any order — the
 	// calendar's `APELLIDO NOMBRE` finds the phone's `Nombre Apellido`
-	if _, found := ask("SESTO VERONICA"); len(found) != 1 || found[0].Address != saved.User {
-		t.Errorf("lookup(SESTO VERONICA) = %+v, want Verónica Sesto alone", found)
+	if _, found := ask("MUESTRA VERONICA"); len(found) != 1 || found[0].Address != saved.User {
+		t.Errorf("lookup(MUESTRA VERONICA) = %+v, want Verónica Muestra alone", found)
 	}
-	if _, found := ask("veronica paz"); len(found) != 1 || found[0].Address != other.User {
-		t.Errorf("lookup(veronica paz) = %+v, want Verónica Paz alone", found)
+	if _, found := ask("veronica ejemplo"); len(found) != 1 || found[0].Address != other.User {
+		t.Errorf("lookup(veronica ejemplo) = %+v, want Verónica Ejemplo alone", found)
 	}
-	if _, found := ask("Verónica Mori"); len(found) != 0 {
-		t.Errorf("lookup(Verónica Mori) = %+v, want none: one word of two is a miss", found)
+	if _, found := ask("Verónica Prueba"); len(found) != 0 {
+		t.Errorf("lookup(Verónica Prueba) = %+v, want none: one word of two is a miss", found)
 	}
 
 	// a number as written by hand finds whoever wears it

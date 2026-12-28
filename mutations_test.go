@@ -73,7 +73,7 @@ func TestPickNamePrefersTheAddressBook(t *testing.T) {
 		want    string
 		saved   bool
 	}{
-		{"address book wins", types.ContactInfo{FullName: "Gianvito", PushName: "gv 🇮🇹"}, "gv 🇮🇹", "Gianvito", true},
+		{"address book wins", types.ContactInfo{FullName: "Bruno", PushName: "bru 🌻"}, "bru 🌻", "Bruno", true},
 		{"first name when that is all there is", types.ContactInfo{FirstName: "Ana", PushName: "any"}, "", "Ana", true},
 		{"live pushname beats the stored one", types.ContactInfo{PushName: "old"}, "new", "new", false},
 		{"business name is the last resort", types.ContactInfo{BusinessName: "Ferretería"}, "", "Ferretería", false},
@@ -93,7 +93,7 @@ func TestPickNamePrefersTheAddressBook(t *testing.T) {
 func TestBuildContactSettlesTheName(t *testing.T) {
 	session := &Session{Address: "5491100000000"}
 	person := types.NewJID("5491100009999", types.DefaultUserServer)
-	group := types.NewJID("120363429869958481", types.GroupServer)
+	group := types.NewJID("120363000000000481", types.GroupServer)
 
 	req := func(name string, remove bool) dispatchRequest {
 		var r dispatchRequest
@@ -121,10 +121,10 @@ func TestBuildContactSettlesTheName(t *testing.T) {
 	if name, _, err := buildContact(session, person, req("", false)); err != nil || name != "" {
 		t.Errorf("nameless save without a store: %q, %v", name, err)
 	}
-	if got := wireName(types.ContactInfo{PushName: " gv ", BusinessName: "Ferretería"}); got != "gv" {
+	if got := wireName(types.ContactInfo{PushName: " bru ", BusinessName: "Ferretería"}); got != "bru" {
 		t.Errorf("wireName prefers the pushname: %q", got)
 	}
-	if got := wireName(types.ContactInfo{FullName: "Gianvito", BusinessName: "Ferretería"}); got != "Ferretería" {
+	if got := wireName(types.ContactInfo{FullName: "Bruno", BusinessName: "Ferretería"}); got != "Ferretería" {
 		t.Errorf("wireName never answers the address book: %q", got)
 	}
 }
@@ -136,7 +136,7 @@ func TestBuildContactSettlesTheName(t *testing.T) {
 func TestChatSegmentIsCanonicalInBothNamespaces(t *testing.T) {
 	session := &Session{Address: "5491100000000"}
 	phone := types.NewJID("5491100009999", types.DefaultUserServer)
-	lid := types.NewJID("168723612700722", types.HiddenUserServer)
+	lid := types.NewJID("100000000000722", types.HiddenUserServer)
 
 	byPhone := chatSegment(session, types.MessageSource{Chat: phone})
 	byLID := chatSegment(session, types.MessageSource{Chat: lid, SenderAlt: phone})
@@ -144,7 +144,7 @@ func TestChatSegmentIsCanonicalInBothNamespaces(t *testing.T) {
 		t.Fatalf("chat segment: phone %q, lid %q — want both %q", byPhone, byLID, "5491100009999")
 	}
 	// a group is already its own namespace: the JID user, untouched
-	group := types.NewJID("120363429869958481", types.GroupServer)
+	group := types.NewJID("120363000000000481", types.GroupServer)
 	if got := chatSegment(session, types.MessageSource{Chat: group, IsGroup: true}); got != group.User {
 		t.Errorf("group chat segment = %q, want %q", got, group.User)
 	}
@@ -157,7 +157,7 @@ func TestChatSegmentIsCanonicalInBothNamespaces(t *testing.T) {
 // seeing what was corrected — with the original sitting two rows above it.
 func TestKeySenderReadsFromMeInTheCarriersFrame(t *testing.T) {
 	session := &Session{Address: "5491100005694"}
-	group := types.MessageSource{Chat: types.NewJID("120363025580475259", types.GroupServer), IsGroup: true}
+	group := types.MessageSource{Chat: types.NewJID("120363000000000259", types.GroupServer), IsGroup: true}
 	peer := "5491100004662"
 
 	// their edit, of their own message: the key's "mine" is theirs
@@ -190,7 +190,7 @@ func TestKeySenderInADMNamesTheOtherParty(t *testing.T) {
 		t.Errorf("the peer's key on our message = %q, want us %q", got, session.Address)
 	}
 
-	lid := types.NewJID("220104256131100", types.HiddenUserServer)
+	lid := types.NewJID("100000000001100", types.HiddenUserServer)
 	ours := types.MessageSource{Chat: lid, IsFromMe: true, RecipientAlt: peer}
 	if got := keySender(session, ours, session.Address, false, ""); got != peer.User {
 		t.Errorf("our key on the peer's message = %q, want the peer %q", got, peer.User)

@@ -37,7 +37,7 @@ func TestChatSpeaksLID(t *testing.T) {
 	}
 
 	// A direct chat with a hidden user: the JID says it outright.
-	if !s.chatSpeaksLID(types.NewJID("236302099558894", types.HiddenUserServer)) {
+	if !s.chatSpeaksLID(types.NewJID("100000000000894", types.HiddenUserServer)) {
 		t.Fatalf("a lid JID speaks LID")
 	}
 	// A direct chat with a phone peer: no network, no LID.

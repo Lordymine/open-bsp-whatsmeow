@@ -172,7 +172,7 @@ func TestVoteReadsBackToThePollItAnswers(t *testing.T) {
 	})
 
 	t.Run("group: we vote on someone else's poll", func(t *testing.T) {
-		group := types.NewJID("120363025580475259", types.GroupServer)
+		group := types.NewJID("120363000000000259", types.GroupServer)
 		author := types.NewJID("5491100009999", types.DefaultUserServer)
 		info := types.MessageInfo{MessageSource: types.MessageSource{Chat: group, Sender: author, IsGroup: true}, ID: "GPOLL"}
 		theirPoll := &events.Message{Info: info, Message: pollMessage}
@@ -253,7 +253,7 @@ func TestSeedVotesNamesEachVoter(t *testing.T) {
 		}
 	}
 
-	group := types.MessageSource{Chat: types.NewJID("120363025580475259", types.GroupServer), IsGroup: true}
+	group := types.MessageSource{Chat: types.NewJID("120363000000000259", types.GroupServer), IsGroup: true}
 	m.seedVotes(session, group, "gpoll", poll, []*waWeb.PollUpdate{
 		update(true, "", "sí"),
 		update(false, "5491100004662@s.whatsapp.net", "no"),
