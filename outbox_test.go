@@ -213,6 +213,34 @@ func TestBatchesNeverTakenLetTheOthersThrough(t *testing.T) {
 	}
 }
 
+// However many batches are never taken, once each has failed a new one waits for one of
+// their posts at most, and not for one of each: they are back in their place every time
+// another is taken, and after a post that failed one that never did goes first. Catches
+// messages hours late behind dozens of batches that time out, each for its 30 seconds.
+func TestANewBatchWaitsForOneOfThoseNeverTakenAtMost(t *testing.T) {
+	o, st := testOutbox(t)
+	DELIVERY_BACKOFF = []time.Duration{time.Hour}
+	r := newScriptedReceiver(t)
+	r.always = map[string]int{"n1": 546, "n2": 546, "n3": 546, "n4": 546, "n5": 546}
+	session := sessionFor(o, r)
+	o.Close() // it keeps what follows, and the next one posts it
+	for _, id := range []string{"n1", "n2", "n3", "n4", "n5", "a", "b", "c", "d"} {
+		if err := o.Deliver(session, batchOf(id)); err != nil {
+			t.Fatalf("Deliver %s: %v", id, err)
+		}
+	}
+
+	next := NewOutbox(st.DB, o.openbsp, waLog.Noop)
+	t.Cleanup(next.Close)
+	if err := next.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	want := []string{"n1", "n2", "n3", "n4", "n5", "a", "n2", "b", "n3", "c", "n4", "d", "n5"}
+	for deadline := time.Now().Add(5 * time.Second); len(r.received()) < len(want) && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+	}
+	assertPosts(t, r.received(), want...)
+}
+
 // A refusal is the receiver's last word on that batch: it is dropped, and the lane
 // moves on to the next one instead of asking again.
 func TestOutboxDropsWhatTheReceiverRefuses(t *testing.T) {

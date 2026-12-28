@@ -281,10 +281,11 @@ type retry struct {
 }
 
 // due is the row session's lane posts next: the oldest that never failed or is back in its
-// place, and with none left the one whose retry has been due the longest. It is nil with
-// how long until the soonest retry when all of them wait (negative when the lane owes
-// nothing).
-func (o *Outbox) due(session string, retries map[int64]*retry) (*outboxRow, time.Duration, error) {
+// place, and with none left the one whose retry has been due the longest. When the last
+// post failed, those that never did go before those back in their place, which may be many
+// that are never taken: they are back each time another is. It is nil with how long until
+// the soonest retry when all of them wait (negative when the lane owes nothing).
+func (o *Outbox) due(session string, retries map[int64]*retry, failed bool) (*outboxRow, time.Duration, error) {
 	rows, err := o.db.Query(`select id from bridge_outbox where address = $1 order by id`, session)
 	if err != nil {
 		return nil, 0, err
@@ -308,7 +309,7 @@ func (o *Outbox) due(session string, retries map[int64]*retry) (*outboxRow, time
 	for _, id := range ids {
 		owed[id] = true
 		if r := retries[id]; r == nil || r.next.IsZero() {
-			if pick < 0 {
+			if pick < 0 || failed && r == nil && retries[pick] != nil {
 				pick = id
 			}
 		} else if retried < 0 || r.next.Before(retries[retried].next) {
@@ -340,7 +341,7 @@ func (o *Outbox) due(session string, retries map[int64]*retry) (*outboxRow, time
 		pick,
 	).Scan(&row.webhookURL, &row.kind, &payload, &queuedAt)
 	if err == sql.ErrNoRows {
-		return o.due(session, retries)
+		return o.due(session, retries, failed)
 	}
 	if err != nil {
 		return nil, 0, err
@@ -437,7 +438,7 @@ func (o *Outbox) drain(session string, lane <-chan struct{}) {
 			return
 		default:
 		}
-		row, wait, err := o.due(session, retries)
+		row, wait, err := o.due(session, retries, failed)
 		if err != nil {
 			o.log.Errorf("Read outbox for %s failed: %v", session, err)
 			if !awaitWake(o.done, nil, deliveryWait(readFailed)) {
