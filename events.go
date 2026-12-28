@@ -18,12 +18,14 @@ import (
 )
 
 // handle translates whatsmeow's typed events into connector-webhook batches. The
-// bridge deliberately posts EVERYTHING, including its own sends echoed back
-// (IsFromMe): the webhook upserts on external_id, so bridge-sent messages dedupe
-// against the row the dispatcher committed, and phone-sent messages land as
-// outgoing rows — the smb_message_echoes equivalent. It answers the error of the
-// write that failed, nil once every one it made is durable: a message is reported
-// handled only then (handleEvent, intake.go).
+// bridge deliberately posts EVERYTHING, the account's own messages included
+// (IsFromMe): what its phone and its other devices send lands as outgoing rows — the
+// smb_message_echoes equivalent. What this device sends is not among them, since WhatsApp
+// returns nothing to the device that sent it: whatsmeow encrypts a direct message for
+// every device but this one, and of a group it is how WhatsApp is known to behave, not
+// tried with a real number. handle answers the error of the write that failed, nil once
+// every one it made is durable: a message is reported handled only then (handleEvent,
+// intake.go).
 func (m *Manager) handle(session *Session, evt any) error {
 	if session.retired.Load() {
 		return nil // its number was paired again: the new session speaks for the account
@@ -1469,7 +1471,7 @@ func (m *Manager) postMessage(session *Session, evt *events.Message, content *Me
 	}
 
 	if evt.Info.IsFromMe {
-		// Echo (bridge- or phone-sent): explicit status keeps it inert.
+		// Sent from the account's phone: explicit status keeps it inert.
 		if message.Status == nil {
 			message.Status = map[string]any{}
 		}

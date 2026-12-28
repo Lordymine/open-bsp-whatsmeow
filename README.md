@@ -90,8 +90,12 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   check over HTTP that the new container has to pass before the old one is stopped
   blocks the deploy, since the one that waits answers `503`: check that its port takes
   a TCP connection. On SQLite it takes none, so there the old one is stopped first.
-- **Posts everything** — own sends echo back and are deduped by
-  `external_id` upsert; phone-sent messages become outgoing rows.
+- **Posts everything** — what the account sends from its phone becomes outgoing rows.
+  What the bridge sends does not come back, only its statuses do: WhatsApp returns nothing
+  to the device that sent it. That is certain of a direct chat, where the library encrypts
+  nothing for its own device; of a group it is how WhatsApp is known to behave, and
+  neither was tried with a real number. The dispatch's answer has the message's
+  `external_id` and `timestamp`.
 
 ## Configuration
 
@@ -414,8 +418,9 @@ What follows is what is WhatsApp's own in them.
 
 - `POST /dispatch` — called by `whatsapp-web-dispatcher`;
   `{type: "message"|"status", record, media_url?}` → `{external_id, status,
-  conversation_address?}`. 4xx = permanent failure, 5xx = transient (retried
-  by OpenBSP's cron). A message goes to the user as WhatsApp files them: a
+  timestamp, conversation_address?, left_out?}`. 4xx = permanent failure, 5xx =
+  transient (retried by OpenBSP's cron). `timestamp` is WhatsApp's, and `left_out`
+  what of the content did not go. A message goes to the user as WhatsApp files them: a
   number written another way (a Brazilian mobile with the 9 an older user goes
   without) is asked once, and the answer's `conversation_address` names
   WhatsApp's number, which everything the user sends later comes from. A read
@@ -535,8 +540,8 @@ What the bridge sends, and what each consumer does with it, is in
 
 Working end to end:
 
-- Text messages in/out (echoes included: phone-sent messages become
-  outgoing rows, bridge-sent ones dedupe on `external_id`)
+- Text messages in/out (phone-sent messages become outgoing rows; bridge-sent ones
+  do not come back)
 - Media in/out (image, audio, video, document, sticker; a video note in is a
   video, an instant photo or video an image or a video; `voice`, `round` and
   `animation` on the file tell a voice note, a video note and a GIF). Inbound:

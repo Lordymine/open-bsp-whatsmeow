@@ -31,7 +31,7 @@ import (
 //
 // WhatsApp's id for the message is derived from the session and the key, so a
 // send again after a crash between the send and its answer carries the id the
-// first one did, and the answer and the echo name one external id.
+// first one did, and the answer and the message's statuses name one external id.
 const (
 	IDEMPOTENCY_KEEP    = 24 * time.Hour
 	IDEMPOTENCY_KEY_MAX = 128
