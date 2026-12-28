@@ -103,7 +103,7 @@ func (m *Manager) handle(session *Session, evt any) error {
 		if v.OnConnect {
 			extra["reason"] = int(v.Reason)
 		}
-		if err := session.receiver.PostSessionEvent(session.word("logged_out", extra)); err != nil {
+		if err := session.delivery().receiver.PostSessionEvent(session.word("logged_out", extra)); err != nil {
 			m.log.Errorf("Notify logged_out for %s failed: %v", session.Address, err)
 		}
 		// The phone unlinked us: whatsmeow has already deleted the device, so
@@ -125,7 +125,7 @@ func (m *Manager) handle(session *Session, evt any) error {
 		if v.Expire > 0 {
 			extra["expire"] = int(v.Expire.Seconds())
 		}
-		if err := session.receiver.PostSessionEvent(session.word("temporary_ban", extra)); err != nil {
+		if err := session.delivery().receiver.PostSessionEvent(session.word("temporary_ban", extra)); err != nil {
 			m.log.Errorf("Notify temporary_ban for %s failed: %v", session.Address, err)
 		}
 
@@ -368,7 +368,7 @@ const REPLACED_GRACE = 2 * time.Minute
 
 // postSessionEvent tells the receiver's management function of a session's state.
 func (m *Manager) postSessionEvent(session *Session, event string, extra map[string]any) {
-	if err := session.receiver.PostSessionEvent(session.word(event, extra)); err != nil {
+	if err := session.delivery().receiver.PostSessionEvent(session.word(event, extra)); err != nil {
 		m.log.Errorf("Notify %s for %s failed: %v", event, session.Address, err)
 	}
 }

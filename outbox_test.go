@@ -76,11 +76,12 @@ func testOutbox(t *testing.T) (*Outbox, *Store) {
 }
 
 func sessionFor(o *Outbox, r *scriptedReceiver) *Session {
-	return &Session{
-		Address:    "5491100000000",
-		WebhookURL: r.server.URL,
-		receiver:   o.openbsp.at(r.server.URL),
-	}
+	return &Session{Address: "5491100000000", how: contract1(o.openbsp, r.server.URL)}
+}
+
+// contract1 is contract 1's push to the receiver at url.
+func contract1(openbsp *OpenBSP, url string) delivery {
+	return delivery{receiver: openbsp.at(url), base: url}
 }
 
 func batchOf(id string) WebhookBatch {
@@ -288,7 +289,7 @@ func TestALongQueueIsSeveralBatches(t *testing.T) {
 		mu.Unlock()
 	}))
 	t.Cleanup(receiver.Close)
-	session.Delivery, session.WebhookURL, session.receiver = deliveryPush, receiver.URL, m.openbsp.at(receiver.URL)
+	session.deliverBy(contract1(m.openbsp, receiver.URL))
 
 	session.beginDrain()
 	want := []string{"name ana"}
@@ -380,7 +381,7 @@ func TestOutboxResumesAfterRestart(t *testing.T) {
 	if _, err := st.DB.Exec(`
 		insert into bridge_outbox (address, webhook_url, payload, queued_at)
 		values ($1, $2, $3, $4)`,
-		session.Address, session.WebhookURL, string(payload), time.Now().UnixMilli(),
+		session.Address, r.server.URL, string(payload), time.Now().UnixMilli(),
 	); err != nil {
 		t.Fatalf("seed outbox: %v", err)
 	}

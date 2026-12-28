@@ -439,7 +439,7 @@ func (s *Server) serveDispatch(rw http.ResponseWriter, r *http.Request, find fun
 // WhatsApp's client makes one up.
 func (s *Server) send(w http.ResponseWriter, r *http.Request, session *Session, req dispatchRequest, messageID types.MessageID) {
 	if req.MediaURL != "" {
-		resolved, err := resolveMediaURL(session.receiver.Base(), req.MediaURL)
+		resolved, err := resolveMediaURL(session.delivery().receiver.Base(), req.MediaURL)
 		if err != nil {
 			apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 			return
@@ -1265,17 +1265,16 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		// function; the bridge just carries it through to the mapping and
 		// the connected event.
 		AgentID string `json:"agent_id"`
-		// Where THIS session delivers, kept with its mapping. Under contract 2, the
-		// address its stream is posted to (push.go), and a session that pushes
-		// names one. Under contract 1, the base its webhook, media and lifecycle
-		// routes are under: a consumer that runs its own receiver per tenant names
-		// it here, and one receiver for the whole bridge is OPENBSP_URL, the
-		// fallback.
-		WebhookURL string `json:"webhook_url"`
-		// Optional: "pull" keeps the session's traffic in the bridge for a
-		// consumer that accepts no connections to read (Stream); it names no
-		// webhook_url. Absent, or "push", the traffic is posted.
-		Delivery string `json:"delivery"`
+		// How THIS session delivers, kept with its mapping. "pull" keeps its
+		// traffic in the bridge for a consumer that accepts no connections to
+		// read (Stream), and names no webhook_url. Absent, or "push", the traffic
+		// is posted. Under contract 2, webhook_url is the address the stream is
+		// posted to (push.go), and a session that pushes names one. Under contract
+		// 1, it is the base its webhook, media and lifecycle routes are under: a
+		// consumer that runs its own receiver per tenant names it here, and one
+		// receiver for the whole bridge is OPENBSP_URL, the fallback; and limit is
+		// not read.
+		deliveryAsk
 		// Optional: the history the pairing asks the phone for, from this
 		// moment on (RFC 3339): what the consumer holds of the number ends
 		// there. Absent, a full sync of HISTORY_DAYS.
@@ -1331,36 +1330,23 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ask := SessionMapping{OrganizationID: owner, AgentID: req.AgentID, WindowHours: req.WindowHours}
-	switch req.Delivery {
-	case "", deliveryPush:
-		if speaks2(r) {
-			if !isHTTP(req.WebhookURL) {
-				apiError(w, r, http.StatusBadRequest, "", "a session that pushes names a webhook_url, the http(s) address its stream is posted to", nil)
-				return
-			}
-			ask.Delivery, ask.PushTo = deliveryPull, req.WebhookURL
-			break
-		}
+	if !speaks2(r) && (req.Delivery == "" || req.Delivery == deliveryPush) {
 		ask.Delivery, ask.WebhookURL = deliveryPush, req.WebhookURL
 		if req.WebhookURL == "" && s.cfg.OpenBSPURL == "" {
 			apiError(w, r, http.StatusBadRequest, "", "webhook_url is required — this bridge has no OPENBSP_URL to fall back to", nil)
 			return
 		}
-	case deliveryPull:
-		ask.Delivery = deliveryPull
-		if req.WebhookURL != "" {
-			apiError(w, r, http.StatusBadRequest, "", "a session that pulls names no webhook_url: nobody is posted to", nil)
-			return
-		}
-	default:
-		apiError(w, r, http.StatusBadRequest, "", `delivery must be "push" or "pull"`, nil)
-		return
-	}
-	if req.WebhookURL != "" {
-		if u, err := url.Parse(req.WebhookURL); err != nil || !u.IsAbs() {
+		if u, err := url.Parse(req.WebhookURL); req.WebhookURL != "" && (err != nil || !u.IsAbs()) {
 			apiError(w, r, http.StatusBadRequest, "", "webhook_url must be an absolute http(s) URL", nil)
 			return
 		}
+	} else {
+		posted, err := req.posting()
+		if err != nil {
+			apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
+			return
+		}
+		ask.Delivery, ask.Posted = deliveryPull, posted
 	}
 
 	result, err := s.manager.CreateSession(r.Context(), ask, req.PhoneNumber, history, req.Filter)
@@ -1450,11 +1436,6 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
 		return
 	}
-	limit := req.Limit
-	if limit <= 0 {
-		limit = STREAM_LIMIT
-	}
-	limit = min(limit, STREAM_LIMIT_MAX)
 	wait := STREAM_WAIT
 	if req.Wait != nil {
 		wait = min(max(time.Duration(*req.Wait*float64(time.Second)), 0), STREAM_WAIT)
@@ -1465,10 +1446,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pushes := s.manager.pushing(key)
-	feeds := false
-	if session != nil {
-		_, feeds = session.receiver.(*Stream)
-	}
+	feeds := session != nil && session.delivery().streamed()
 	if !pushes && !feeds {
 		// No session feeds the stream: one that did, logged out or paired again under
 		// contract 1's push, is still read for what it owes, and then the session is
@@ -1504,7 +1482,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 		}
 	}()
-	answer, err := s.manager.pulled(ctx, key, req.After, limit, wait)
+	answer, err := s.manager.pulled(ctx, key, req.After, streamLimit(req.Limit), wait)
 	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
@@ -1592,13 +1570,14 @@ func checkWindow(hours int) error {
 	return nil
 }
 
-// handleSessionUpdate changes what a session asks of the bridge: its window,
-// from now on, the items it already owes included. It answers the session. A
-// locked session's window changes too: it needs no keys.
+// handleSessionUpdate changes what a session asks of the bridge: its window and its
+// delivery, from now on, the items it already owes included. What the call leaves out
+// stays as it is. It answers the session. A locked session changes too: it needs no keys.
 func (s *Server) handleSessionUpdate(w http.ResponseWriter, r *http.Request) {
 	contract2Route(r)
 	var req struct {
 		WindowHours *int `json:"window_hours"`
+		deliveryAsk
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		badBody(w, r, err)
@@ -1617,10 +1596,18 @@ func (s *Server) handleSessionUpdate(w http.ResponseWriter, r *http.Request) {
 			apiError(w, r, http.StatusUnprocessableEntity, "invalid", err.Error(), nil)
 			return
 		}
-		if err := s.manager.SetWindow(r.Context(), session, *req.WindowHours); err != nil {
-			apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
-			return
-		}
+	}
+	var bad badDelivery
+	switch err := s.manager.Update(r.Context(), session, req.WindowHours, req.deliveryAsk); {
+	case errors.As(err, &bad):
+		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
+		return
+	case errors.Is(err, errSessionGone):
+		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session", nil)
+		return
+	case err != nil:
+		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
+		return
 	}
 	status, err := s.manager.statusOf(r.Context(), session)
 	if err != nil {

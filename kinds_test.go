@@ -320,10 +320,9 @@ func readingHarness(t *testing.T) (*Manager, *Session, *batchReceiver) {
 	m := &Manager{store: st, openbsp: openbsp, outbox: NewOutbox(st.DB, openbsp, waLog.Noop), log: waLog.Noop}
 	t.Cleanup(m.outbox.Close)
 	session := &Session{
-		Client:     whatsmeow.NewClient(device, waLog.Noop),
-		Address:    id.User,
-		WebhookURL: r.server.URL,
-		receiver:   openbsp.at(r.server.URL),
+		Client:  whatsmeow.NewClient(device, waLog.Noop),
+		Address: id.User,
+		how:     contract1(openbsp, r.server.URL),
 	}
 	return m, session, r
 }

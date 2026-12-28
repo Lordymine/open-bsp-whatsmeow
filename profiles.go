@@ -281,6 +281,8 @@ func (m *Manager) postProfiles(ctx context.Context, session *Session, people []q
 	if err != nil {
 		return nil, err
 	}
+	session.handing.RLock() // from the first picture to the batch that names it
+	defer session.handing.RUnlock()
 	now := time.Now()
 	profiles := make(map[string]ProfileData, len(people))
 	batch := WebhookBatch{OrganizationAddress: session.Address}
@@ -376,10 +378,12 @@ func (m *Manager) readOwnProfile(session *Session, changed bool) {
 		m.log.Warnf("WhatsApp said nothing of %s's own profile", session.Address)
 		return
 	}
+	session.handing.RLock() // the picture, and the word that names it
+	defer session.handing.RUnlock()
 	now := time.Now()
 	profile := profileOf(info, now)
 	profile.Picture = m.pictureOf(ctx, session, self, info.PictureID)
-	if err := session.receiver.PostSessionEvent(
+	if err := session.delivery().receiver.PostSessionEvent(
 		session.word("profile", map[string]any{"profile": profile}),
 	); err != nil {
 		m.log.Errorf("Notify profile for %s failed: %v", session.Address, err)
@@ -405,7 +409,8 @@ func (m *Manager) pictureOf(ctx context.Context, session *Session, person queued
 	if pictureID == "" {
 		return ""
 	}
-	if _, pulls := session.receiver.(*Stream); !pulls {
+	how := session.delivery()
+	if !how.streamed() {
 		if keptID, kept, err := m.store.ProfilePicture(ctx, session.key().String(), person.address); err == nil &&
 			keptID == pictureID && kept != "" {
 			return kept
@@ -424,7 +429,7 @@ func (m *Manager) pictureOf(ctx context.Context, session *Session, person queued
 	if len(data) == 0 {
 		return ""
 	}
-	uri, err := session.receiver.UploadPicture(session, person.address+".jpg", mime, data)
+	uri, err := how.receiver.UploadPicture(session, person.address+".jpg", mime, data)
 	if err != nil {
 		m.log.Warnf("Store picture of %s for %s failed: %v", person.address, session.Address, err)
 		return ""

@@ -45,7 +45,7 @@ func owes(t *testing.T, o *Outbox, session *Session, batch WebhookBatch, age tim
 	payload, _ := json.Marshal(batch)
 	if _, err := o.db.Exec(`
 		insert into bridge_outbox (address, webhook_url, payload, queued_at) values ($1, $2, $3, $4)`,
-		session.key().String(), session.WebhookURL, string(payload), time.Now().Add(-age).UnixMilli()); err != nil {
+		session.key().String(), session.delivery().base, string(payload), time.Now().Add(-age).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	o.wake(session.key().String())
@@ -75,8 +75,8 @@ func gapOf(t *testing.T, item StreamItem) map[string]any {
 // item dropped without a word.
 func TestEachSessionKeepsItsItemsForItsOwnWindow(t *testing.T) {
 	m, _ := pullHarness(t)
-	long := &Session{Address: "5491100000001", OrganizationID: "org", Delivery: deliveryPull, receiver: m.stream}
-	short := &Session{Address: "5491100000002", OrganizationID: "org", Delivery: deliveryPull, receiver: m.stream}
+	long := &Session{Address: "5491100000001", OrganizationID: "org", how: delivery{receiver: m.stream}}
+	short := &Session{Address: "5491100000002", OrganizationID: "org", how: delivery{receiver: m.stream}}
 	mapWindow(t, m.store, "org", long.Address, 72)
 	mapWindow(t, m.store, "org", short.Address, 1)
 
@@ -148,8 +148,8 @@ func TestAPushSessionsReceiverHearsTheGap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	long := &Session{Address: "5491100000001", OrganizationID: "org", WebhookURL: receiver.URL, receiver: o.openbsp.at(receiver.URL)}
-	short := &Session{Address: "5491100000002", OrganizationID: "org", WebhookURL: receiver.URL, receiver: o.openbsp.at(receiver.URL)}
+	long := &Session{Address: "5491100000001", OrganizationID: "org", how: contract1(o.openbsp, receiver.URL)}
+	short := &Session{Address: "5491100000002", OrganizationID: "org", how: contract1(o.openbsp, receiver.URL)}
 	owes(t, o, long, chatBatch("long", "5491100000200"), 20*time.Hour)
 	owes(t, o, short, chatBatch("short", "5491100000300"), 2*time.Hour)
 
@@ -248,10 +248,11 @@ func TestAWindowIsAskedWithinTheBridgesBounds(t *testing.T) {
 func TestPairingAgainKeepsTheWindow(t *testing.T) {
 	m, held := pullHarness(t)
 	old := heldSession(t, m, "org", held.Address, 1)
-	if err := m.SetWindow(context.Background(), old, 72); err != nil {
+	hours := 72
+	if err := m.Update(context.Background(), old, &hours, deliveryAsk{}); err != nil {
 		t.Fatal(err)
 	}
-	paired := pairs(t, m, "org", held.Address, 2, deliveryPull, m.stream)
+	paired := pairs(t, m, "org", held.Address, 2, deliveryPull)
 	if paired.window() != 72*time.Hour {
 		t.Errorf("the new pairing's window = %s, want the session's 72h", paired.window())
 	}

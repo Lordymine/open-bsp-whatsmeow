@@ -38,7 +38,7 @@ func pullHarness(t *testing.T) (*Manager, *Session) {
 		sessions: map[sessionKey]*Session{},
 	}
 	t.Cleanup(m.outbox.Close)
-	session := &Session{Address: "5491100000000", OrganizationID: "org", Delivery: deliveryPull, receiver: m.stream}
+	session := &Session{Address: "5491100000000", OrganizationID: "org", how: delivery{receiver: m.stream}}
 	m.sessions[session.key()] = session
 	return m, session
 }
@@ -97,7 +97,7 @@ func TestAReadAcknowledgesThroughItsCursor(t *testing.T) {
 	for _, id := range []string{"a", "b", "c"} {
 		_ = m.outbox.Deliver(session, batchOf(id))
 	}
-	_ = m.outbox.Deliver(&Session{Address: "5491100009999", OrganizationID: "org", receiver: m.stream}, batchOf("theirs"))
+	_ = m.outbox.Deliver(&Session{Address: "5491100009999", OrganizationID: "org", how: delivery{receiver: m.stream}}, batchOf("theirs"))
 
 	first := readStream(t, m.stream, session.key().String(), "", 0)
 	if len(first) != 3 {
@@ -137,7 +137,7 @@ func testCursorNeverHandedOut(t *testing.T, newStore func() string) {
 	m, session := pullHarness(t)
 	m.store = openStore(t, newStore())
 	m.stream = NewStream(m.store.DB, waLog.Noop)
-	session.receiver = m.stream
+	session.deliverBy(delivery{receiver: m.stream})
 	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
 	defer server.Close()
 	key := session.key().String()
@@ -243,7 +243,7 @@ func TestAStreamReadByV040GoesOn(t *testing.T) {
 func TestAnItemNotAcknowledgedKeepsItsMedia(t *testing.T) {
 	m, session := pullHarness(t)
 	key := session.key().String()
-	uri, _ := session.receiver.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
+	uri, _ := session.delivery().receiver.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
 	_ = m.stream.Append(key, itemBatch, []byte(`{"uri":"`+uri+`"}`))
 	item := readStream(t, m.stream, key, "", 0)[0]
 	if _, err := m.store.DB.Exec(`create trigger refuse before delete on bridge_stream
@@ -315,7 +315,7 @@ func TestAMediumGoesWithTheItemNamingIt(t *testing.T) {
 	m, session := pullHarness(t)
 	ctx := context.Background()
 
-	uri, err := session.receiver.UploadMedia(session, "nota.ogg", "audio/ogg; codecs=opus", []byte("OggS"))
+	uri, err := session.delivery().receiver.UploadMedia(session, "nota.ogg", "audio/ogg; codecs=opus", []byte("OggS"))
 	if err != nil || !strings.HasPrefix(uri, "media/") {
 		t.Fatalf("UploadMedia = %q, %v", uri, err)
 	}
@@ -342,7 +342,7 @@ func TestAMediumGoesWithTheItemNamingIt(t *testing.T) {
 
 	window := DELIVERY_WINDOW
 	t.Cleanup(func() { DELIVERY_WINDOW = window })
-	stray, _ := session.receiver.UploadPicture(session, "ana.jpg", "image/jpeg", []byte("jpeg"))
+	stray, _ := session.delivery().receiver.UploadPicture(session, "ana.jpg", "image/jpeg", []byte("jpeg"))
 	_ = m.outbox.Deliver(session, batchOf("late"))
 	DELIVERY_WINDOW = -time.Second
 	m.stream.sweep()
@@ -367,7 +367,7 @@ func TestTheStreamRefusesAMediumOverItsCap(t *testing.T) {
 func TestAPullSessionsPictureComesWithEveryProfile(t *testing.T) {
 	m, session, _ := readingHarness(t)
 	m.stream = NewStream(m.store.DB, waLog.Noop)
-	session.receiver = m.stream
+	session.deliverBy(delivery{receiver: m.stream})
 	fetched := 0
 	m.fetchPicture = func(context.Context, *Session, types.JID) ([]byte, string, *room, error) {
 		fetched++
@@ -437,7 +437,7 @@ func TestPullOverHTTP(t *testing.T) {
 		t.Errorf("a cursor the stream never handed out: %d", resp.StatusCode)
 	}
 
-	uri, _ := session.receiver.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
+	uri, _ := session.delivery().receiver.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
 	batch := batchOf("photo")
 	batch.Messages[0].Content = MessageContent{Version: "1", Type: "file", Kind: "image",
 		File: &FilePayload{MimeType: "image/jpeg", URI: uri}}
@@ -488,7 +488,7 @@ func TestPullOverHTTP(t *testing.T) {
 	pushedURL := server.URL + "/sessions/" + pushed + "/pull"
 	pushedKey := sessionKey{owner: "org", address: pushed}
 	_ = m.stream.PostSessionEvent(SessionEvent{Event: "disconnected", Session: pushedKey.String(), OrganizationID: "org", Address: pushed})
-	m.sessions[pushedKey] = &Session{Address: pushed, OrganizationID: "org", Delivery: deliveryPush, receiver: m.openbsp}
+	m.sessions[pushedKey] = &Session{Address: pushed, OrganizationID: "org", how: delivery{receiver: m.openbsp}}
 	if left := pullFrom(pushedURL, `{}`); len(left.Items) != 1 {
 		t.Fatalf("what a pull pairing left before a push one: %+v", left)
 	} else if done := pullFrom(pushedURL, `{"after": "`+left.Cursor+`"}`); len(done.Items) != 0 {
@@ -505,7 +505,7 @@ func TestAMediumLargerThanAskedForIsRefusedWithItsSize(t *testing.T) {
 	m, session := pullHarness(t)
 	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
 	defer server.Close()
-	uri, err := session.receiver.UploadMedia(session, "nota.ogg", "audio/ogg", []byte("OggS"))
+	uri, err := session.delivery().receiver.UploadMedia(session, "nota.ogg", "audio/ogg", []byte("OggS"))
 	if err != nil {
 		t.Fatal(err)
 	}

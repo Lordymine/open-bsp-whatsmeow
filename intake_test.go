@@ -324,7 +324,7 @@ func TestAQueueInSeveralBatchesIsKeptWholeOrNotAtAll(t *testing.T) {
 	}
 
 	receiver := newScriptedReceiver(t, 503)
-	session.Delivery, session.WebhookURL, session.receiver = deliveryPush, receiver.server.URL, m.openbsp.at(receiver.server.URL)
+	session.deliverBy(contract1(m.openbsp, receiver.server.URL))
 	if _, err := m.store.DB.Exec(`create trigger refuse before insert on bridge_outbox
 		when new.payload like '%"c"%' begin select raise(abort, 'refused'); end`); err != nil {
 		t.Fatal(err)

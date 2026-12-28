@@ -39,19 +39,16 @@ type Session struct {
 	// Empty for the org's shared inbox; set, the member whose personal
 	// session this is (organizations_addresses.agent_id).
 	AgentID string
-	// The receiver this session's pairing named (SessionMapping.WebhookURL);
-	// empty is the bridge-wide OPENBSP_URL. Kept verbatim for the mapping —
-	// `receiver` is the client it resolves to.
-	WebhookURL string
-	// How its traffic travels, and where its stream is posted
-	// (SessionMapping.Delivery, PushTo); kept verbatim for the mapping, as
-	// WebhookURL is.
-	Delivery string
-	PushTo   string
-	// Where this session's traffic goes: every batch, medium and word about it
-	// rides this receiver and no other. The stream, for a session that pulls and
-	// for one whose stream is posted.
-	receiver Receiver
+	// When it was paired, the zero time for one from before the bridge noted it.
+	pairedAt time.Time
+	// How its traffic reaches its consumer (delivery, deliverBy): every batch,
+	// medium and word about it goes that way and no other.
+	howMu sync.RWMutex
+	how   delivery
+	// Held for reading by whoever hands a file over and then the item that names
+	// it, so that both reach one consumer: a session's traffic goes to the stream
+	// instead of contract 1's receiver only while nobody has it (Manager.Update).
+	handing sync.RWMutex
 	// Set while the session is pairing; used to surface QR rotation and
 	// completion to the polling endpoint.
 	Pending *PendingSession
@@ -190,6 +187,20 @@ func parseSessionKey(raw string) (sessionKey, bool) {
 
 func (s *Session) key() sessionKey {
 	return sessionKey{owner: s.OrganizationID, address: s.Address}
+}
+
+// delivery is how the session's traffic reaches its consumer now.
+func (s *Session) delivery() delivery {
+	s.howMu.RLock()
+	defer s.howMu.RUnlock()
+	return s.how
+}
+
+// deliverBy has the session's traffic reach its consumer so from now on.
+func (s *Session) deliverBy(how delivery) {
+	s.howMu.Lock()
+	defer s.howMu.Unlock()
+	s.how = how
 }
 
 // window is how long the session's items are owed: what it asked, else the
@@ -467,7 +478,7 @@ func (m *Manager) halt(session *Session) {
 	if session.Client != nil {
 		session.Client.Disconnect()
 	}
-	if _, kept := session.receiver.(*Stream); kept && linked {
+	if session.delivery().streamed() && linked {
 		m.postLinkState(session, "disconnected")
 	}
 	if err := m.writeChats(session); err != nil {
@@ -633,7 +644,7 @@ func (m *Manager) endDeviceless(ctx context.Context) error {
 		if err := m.flushOffline(session); err != nil {
 			m.log.Errorf("Release the queue held for %s failed: %v", session.key(), err)
 		}
-		if err := session.receiver.PostSessionEvent(session.word("logged_out", map[string]any{"cause": "unlinked"})); err != nil {
+		if err := session.delivery().receiver.PostSessionEvent(session.word("logged_out", map[string]any{"cause": "unlinked"})); err != nil {
 			m.log.Errorf("Notify logged_out for %s failed, again on the next start: %v", session.key(), err)
 			m.mu.Lock()
 			delete(m.sessions, session.key())
@@ -793,10 +804,8 @@ func (m *Manager) register(device *store.Device, mapping *SessionMapping) *Sessi
 		OrganizationID: mapping.OrganizationID,
 		Address:        mapping.Address,
 		AgentID:        mapping.AgentID,
-		WebhookURL:     mapping.WebhookURL,
-		Delivery:       mapping.Delivery,
-		PushTo:         mapping.PushTo,
-		receiver:       m.receiverFor(mapping.Delivery, mapping.WebhookURL),
+		pairedAt:       mapping.PairedAt,
+		how:            m.deliveryOf(mapping),
 	}
 	session.windowHours.Store(int32(mapping.WindowHours))
 	session.locked.Store(holdsPlaceholders(device))
@@ -809,13 +818,13 @@ func (m *Manager) register(device *store.Device, mapping *SessionMapping) *Sessi
 	return session
 }
 
-// receiverFor is where a session's traffic goes: the stream, or under contract 1's
-// push the base its pairing named, or OPENBSP_URL.
-func (m *Manager) receiverFor(delivery, webhookURL string) Receiver {
-	if delivery == deliveryPull {
-		return m.stream
+// deliveryOf is how a session's traffic reaches its consumer as its mapping says: by the
+// stream, or under contract 1's push at the base its pairing named, or OPENBSP_URL.
+func (m *Manager) deliveryOf(mapping *SessionMapping) delivery {
+	if mapping.Delivery == deliveryPull {
+		return delivery{receiver: m.stream, posted: mapping.Posted}
 	}
-	return m.openbsp.at(webhookURL)
+	return delivery{receiver: m.openbsp.at(mapping.WebhookURL), base: mapping.WebhookURL}
 }
 
 // Get is the session key names, nil when the bridge holds none.
@@ -1070,10 +1079,7 @@ func (m *Manager) CreateSession(
 		Client:         newClient(device, m.log.Sub("client/pairing")),
 		OrganizationID: ask.OrganizationID,
 		AgentID:        ask.AgentID,
-		WebhookURL:     ask.WebhookURL,
-		Delivery:       ask.Delivery,
-		PushTo:         ask.PushTo,
-		receiver:       m.receiverFor(ask.Delivery, ask.WebhookURL),
+		how:            m.deliveryOf(&ask),
 		history:        history,
 		firstRule:      rule,
 	}
@@ -1249,16 +1255,22 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 		// the session keeps its window unless the pairing asked another
 		session.windowHours.CompareAndSwap(0, old.windowHours.Load())
 	}
-	if err := m.savePairing(ctx, SessionMapping{
+	how, paired := session.delivery(), m.now()
+	mapping := SessionMapping{
 		DeviceJID:      ownJID.String(),
 		OrganizationID: session.OrganizationID,
 		Address:        ownJID.User,
 		AgentID:        session.AgentID,
-		WebhookURL:     session.WebhookURL,
-		Delivery:       session.Delivery,
-		PushTo:         session.PushTo,
+		WebhookURL:     how.base,
+		Delivery:       deliveryPush,
+		Posted:         how.posted,
 		WindowHours:    int(session.windowHours.Load()),
-	}, replaced, session.firstRule); err != nil {
+		PairedAt:       paired,
+	}
+	if how.streamed() {
+		mapping.Delivery = deliveryPull
+	}
+	if err := m.savePairing(ctx, mapping, replaced, session.firstRule); err != nil {
 		m.log.Errorf("Save the pairing of %s for %s failed, unlinking it: %v", ownJID, key, err)
 		session.retired.Store(true) // nothing it hears from here on is a session's
 		m.unlinking.Go(func() { m.unlink(session) })
@@ -1269,15 +1281,15 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 		return
 	}
 
-	session.Address, session.DeviceJID = ownJID.User, ownJID.String()
+	session.Address, session.DeviceJID, session.pairedAt = ownJID.User, ownJID.String(), paired
 	m.mu.Lock()
 	if old != nil {
 		old.retired.Store(true) // first, so nothing the old client hears lands on the new one
 	}
 	m.sessions[key] = session
 	m.mu.Unlock()
-	if session.receiver == Receiver(m.stream) {
-		m.pushTo(key.String(), session.PushTo) // what the old one left in the stream too
+	if how.streamed() {
+		m.pushTo(key.String(), how.posted) // what the old one left in the stream too
 	}
 
 	if session.Pending != nil {
@@ -1303,7 +1315,7 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	}
 
 	// the device the pairing linked; device_jid is contract 1's name for it
-	if err := session.receiver.PostSessionEvent(
+	if err := how.receiver.PostSessionEvent(
 		session.word("connected", map[string]any{"device": ownJID.String(), "device_jid": ownJID.String()}),
 	); err != nil {
 		m.log.Errorf("Notify connected for %s failed: %v", ownJID, err)
@@ -1435,30 +1447,34 @@ func (m *Manager) logOut(session *Session) {
 }
 
 // sameConsumer answers whether o's traffic reaches whoever s's does: the same
-// owner, by the same delivery, at the same receiver.
+// owner's stream, or its receiver under contract 1's push.
 func (s *Session) sameConsumer(o *Session) bool {
-	return s.OrganizationID == o.OrganizationID && s.Delivery == o.Delivery && s.WebhookURL == o.WebhookURL
+	mine, theirs := s.delivery(), o.delivery()
+	return s.OrganizationID == o.OrganizationID && mine.streamed() == theirs.streamed() && mine.base == theirs.base
 }
 
 // postLinkState reports a paired session's socket coming or going.
 func (m *Manager) postLinkState(session *Session, state string) {
 	m.log.Infof("Session %s %s", session.key(), state)
-	if err := session.receiver.PostSessionEvent(session.word(state, nil)); err != nil {
+	if err := session.delivery().receiver.PostSessionEvent(session.word(state, nil)); err != nil {
 		m.log.Errorf("Notify %s for %s failed: %v", state, session.key(), err)
 	}
 }
 
 // SessionStatus is GET /sessions/{session}: contract 2's shape, which keeps
-// contract 1's address, connected and logged_in. WindowHours is the session's
-// window, the bridge's when it asked none; FilterRevision is null while no rule
-// is stored.
+// contract 1's address, connected and logged_in. WebhookURL and Limit are a posted
+// stream's alone; WindowHours is the session's window, the bridge's when it asked none;
+// FilterRevision is null while no rule is stored.
 type SessionStatus struct {
 	Session        string         `json:"session"`
 	Owner          string         `json:"owner"`
 	Address        string         `json:"address"`
 	Phone          string         `json:"phone"` // the address, on WhatsApp
 	AgentID        string         `json:"agent_id"`
+	PairedAt       *string        `json:"paired_at"`
 	Delivery       string         `json:"delivery"`
+	WebhookURL     string         `json:"webhook_url,omitempty"`
+	Limit          int            `json:"limit,omitempty"`
 	State          string         `json:"state"` // connected | connecting | disconnected | locked
 	Connected      bool           `json:"connected"`
 	LoggedIn       bool           `json:"logged_in"`
@@ -1481,17 +1497,17 @@ func (s *Session) status() SessionStatus {
 	case connected:
 		state = "connecting"
 	}
-	delivery := deliveryPush
-	if s.Delivery == deliveryPull && s.PushTo == "" {
-		delivery = deliveryPull
-	}
+	how := s.delivery()
 	return SessionStatus{
 		Session:      s.key().String(),
 		Owner:        s.OrganizationID,
 		Address:      s.Address,
 		Phone:        s.Address,
 		AgentID:      s.AgentID,
-		Delivery:     delivery,
+		PairedAt:     pairedStamp(s.pairedAt),
+		Delivery:     how.name(),
+		WebhookURL:   how.posted.url,
+		Limit:        how.posted.limit,
 		State:        state,
 		Connected:    connected,
 		LoggedIn:     loggedIn,
@@ -1500,14 +1516,67 @@ func (s *Session) status() SessionStatus {
 	}
 }
 
-// SetWindow gives the session the window it asks from now on, hours 0 the
-// bridge's: its mapping first, which the stream and the outbox read, then the
-// session.
-func (m *Manager) SetWindow(ctx context.Context, session *Session, hours int) error {
-	if err := m.store.SaveWindow(ctx, session.DeviceJID, hours); err != nil {
+// pairedStamp is when a session was paired as its consumer is told, nil when nobody noted
+// it. It is there to be told before or after another time, and so is whole to the
+// millisecond.
+func pairedStamp(at time.Time) *string {
+	if at.IsZero() {
+		return nil
+	}
+	said := at.UTC().Format("2006-01-02T15:04:05.000Z07:00")
+	return &said
+}
+
+// errSessionGone is a session that ended, or that another pairing took the place of.
+var errSessionGone = errors.New("the session is gone")
+
+// Update gives the session the window, 0 the bridge's and nil the one it has, and the
+// delivery it asks from now on, what its stream owes already included: its rows first,
+// which the stream, the outbox and the next start read. A pairing of the number comes
+// before or after, and one that took the session's place is errSessionGone.
+//
+// A session that contract 1's push has delivered goes to the stream once it asks for
+// anything of its delivery, between two of its items. What it was owed as before goes to
+// the address it had, what is held of WhatsApp's queue so far among it: the files its
+// messages name are there.
+func (m *Manager) Update(ctx context.Context, session *Session, window *int, ask deliveryAsk) error {
+	asks := ask != deliveryAsk{}
+	if asks && !session.delivery().streamed() {
+		session.handing.Lock()
+		defer session.handing.Unlock()
+	}
+	defer m.turn(session.key())()
+	if !m.holds(session) {
+		return errSessionGone
+	}
+	key, hours, how := session.key().String(), int(session.windowHours.Load()), session.delivery()
+	if window != nil {
+		hours = *window
+	}
+	var posted *posting
+	if asks {
+		to, err := ask.over(how).posting()
+		if err != nil {
+			return err
+		}
+		posted = &to
+		if !how.streamed() {
+			session.offlineMu.Lock()
+			err = m.releaseHeld(session)
+			session.offlineMu.Unlock()
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if err := m.store.SaveUpdate(ctx, key, session.DeviceJID, hours, posted); err != nil {
 		return err
 	}
 	session.windowHours.Store(int32(hours))
+	if posted != nil {
+		session.deliverBy(delivery{receiver: m.stream, posted: *posted})
+		m.pushTo(key, *posted)
+	}
 	return nil
 }
 

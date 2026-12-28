@@ -157,14 +157,15 @@ func (o *Outbox) Deliver(session *Session, batch WebhookBatch) error {
 		return err
 	}
 
-	if stream, ok := session.receiver.(*Stream); ok {
+	how := session.delivery()
+	if stream, ok := how.receiver.(*Stream); ok {
 		return stream.Append(key, itemBatch, parts...)
 	}
 
-	if err := o.queue(key, session.WebhookURL, parts); err != nil {
+	if err := o.queue(key, how.base, parts); err != nil {
 		o.log.Errorf("Queue batch for %s failed, posting it now: %v", key, err)
 		for _, part := range parts {
-			if err := o.openbsp.at(session.WebhookURL).postJSON(webhookPath, part); err != nil {
+			if err := o.openbsp.at(how.base).postJSON(webhookPath, part); err != nil {
 				return err
 			}
 		}
@@ -211,11 +212,10 @@ func (b WebhookBatch) parts() ([][]byte, error) {
 	return append(first, rest...), err
 }
 
-// QueueWord queues a word that must reach session's receiver as surely as its
-// batches do (a gap): posted where every session event goes, retried, and owed
-// for the session's window like a batch.
-func (o *Outbox) QueueWord(session *Session, word SessionEvent) error {
-	key := session.key().String()
+// QueueWord queues a word that must reach the receiver at webhookURL as surely as the
+// batches of the session key names do (a gap): posted where every session event goes,
+// retried, and owed for the session's window like a batch.
+func (o *Outbox) QueueWord(key, webhookURL string, word SessionEvent) error {
 	payload, err := json.Marshal(word)
 	if err != nil {
 		return err
@@ -223,7 +223,7 @@ func (o *Outbox) QueueWord(session *Session, word SessionEvent) error {
 	if _, err := o.db.Exec(`
 		insert into bridge_outbox (address, webhook_url, kind, payload, queued_at)
 		values ($1, $2, $3, $4, $5)`,
-		key, session.WebhookURL, itemEvent, string(payload), time.Now().UnixMilli(),
+		key, webhookURL, itemEvent, string(payload), time.Now().UnixMilli(),
 	); err != nil {
 		return err
 	}

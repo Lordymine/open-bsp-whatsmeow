@@ -182,6 +182,16 @@ ends with exit code 1. Change the address before you upgrade. v0.5.0 runs on eit
 v0.5.0 takes no such lock, so stop it before v0.6.0 starts: beside each other they take
 each other's place in every session, as two of v0.5.0 did.
 
+**A number paired under contract 1 moves to contract 2 with no pairing**: `PATCH
+/sessions/{session}` with `delivery: "push"` and the `webhook_url` its stream is posted
+to, or with `delivery: "pull"`. What it was owed until then still goes to the old
+address, as contract 1 posts it, and neither address hears that the number came or went.
+The answer comes once the message being handed over is written, so a large file on its
+way to the old address holds it back; a call given up on may be made again.
+
+**A session says when it was paired**, in `paired_at`, and `null` when a version before
+this one paired it.
+
 ## Upgrading to v0.5.0
 
 v0.5.0 opens a v0.4.1 store as it is, sealed or not, and every session goes on

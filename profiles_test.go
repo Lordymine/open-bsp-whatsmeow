@@ -100,7 +100,7 @@ func TestAProfileIsReadTheFirstTimeTheAccountMeetsSomebody(t *testing.T) {
 		t.Error("the read was not noted")
 	}
 
-	later := &Session{Client: session.Client, Address: session.Address, WebhookURL: session.WebhookURL, receiver: session.receiver}
+	later := &Session{Client: session.Client, Address: session.Address, how: session.delivery()}
 	m.mu.Lock()
 	m.sessions[later.key()] = later
 	m.mu.Unlock()

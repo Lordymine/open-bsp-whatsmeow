@@ -174,7 +174,7 @@ func sendServer(t *testing.T, st *Store, wire *fakeWire) (*Session, *httptest.Se
 	}
 	t.Cleanup(m.outbox.Close)
 	m.wire = func(*Session) waWire { return wire }
-	session := &Session{Address: "5491100000000", OrganizationID: "org", Delivery: deliveryPull, receiver: m.stream}
+	session := &Session{Address: "5491100000000", OrganizationID: "org", how: delivery{receiver: m.stream}}
 	m.sessions[session.key()] = session
 	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
 	t.Cleanup(server.Close)

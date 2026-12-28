@@ -36,8 +36,7 @@ func sealedPairing(t *testing.T, m *Manager, owner string, n uint16, rule *filte
 	session := &Session{
 		Client:         newClient(device, waLog.Noop),
 		OrganizationID: owner,
-		Delivery:       deliveryPull,
-		receiver:       m.stream,
+		how:            delivery{receiver: m.stream},
 		firstRule:      rule,
 	}
 	session.Pending = &PendingSession{ID: "p", Session: session, createdAt: time.Now(), status: "pending"}
@@ -386,7 +385,7 @@ func TestAStopWaitsForALogout(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		session := &Session{Client: newClient(device, waLog.Noop), OrganizationID: "org", Delivery: deliveryPull, receiver: m.stream}
+		session := &Session{Client: newClient(device, waLog.Noop), OrganizationID: "org", how: delivery{receiver: m.stream}}
 		m.handleEvent(session, &events.PairSuccess{ID: *device.ID})
 		m.Stop()
 		if left := rows(t, m, "whatsmeow_device"); len(left) != 1 || left[0][0] != stays {
@@ -408,7 +407,7 @@ func TestAPairingIsConnectedOnceItIsSaved(t *testing.T) {
 	}
 	device := linkedDevice(t, m.store, held.Address, 2)
 	id := *device.ID
-	session := &Session{Client: newClient(device, waLog.Noop), OrganizationID: "acme", Delivery: deliveryPull, receiver: m.stream}
+	session := &Session{Client: newClient(device, waLog.Noop), OrganizationID: "acme", how: delivery{receiver: m.stream}}
 	key := sessionKey{owner: "acme", address: held.Address}.String()
 
 	paired, heard := make(chan struct{}), make(chan bool)
@@ -567,11 +566,11 @@ func TestASessionsLastWordComesBeforeThePairingThatFollowsIt(t *testing.T) {
 	m, held := pullHarness(t)
 	old := heldSession(t, m, "org", held.Address, 1)
 	slow := &slowWord{Stream: m.stream, asked: make(chan struct{}), release: make(chan struct{})}
-	old.receiver = slow
+	old.deliverBy(delivery{receiver: slow})
 	var both sync.WaitGroup
 	both.Go(func() { m.handleEvent(old, &events.LoggedOut{Reason: events.ConnectFailureLoggedOut}) })
 	<-slow.asked
-	both.Go(func() { pairs(t, m, "org", held.Address, 2, deliveryPull, m.stream) })
+	both.Go(func() { pairs(t, m, "org", held.Address, 2, deliveryPull) })
 	time.Sleep(50 * time.Millisecond)
 	close(slow.release)
 	both.Wait()
@@ -607,7 +606,7 @@ func TestASessionReplacedAsItEndsSaysNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	var both sync.WaitGroup
-	both.Go(func() { pairs(t, m, "org", held.Address, 2, deliveryPull, m.stream) }) // being saved
+	both.Go(func() { pairs(t, m, "org", held.Address, 2, deliveryPull) }) // being saved
 	for deadline := time.Now().Add(30 * time.Second); !pairing() && time.Now().Before(deadline); {
 		time.Sleep(time.Millisecond)
 	}

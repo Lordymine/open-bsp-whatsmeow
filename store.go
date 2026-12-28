@@ -340,21 +340,19 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 
 	// Existing databases predate these columns; neither engine has a portable
 	// IF NOT EXISTS for one, so the duplicate-column error is the no-op path.
-	for _, column := range []string{
-		"agent_id text not null default ''",
-		"webhook_url text not null default ''",
-		"delivery text not null default 'push'",
-		"window_hours integer not null default 0",
+	for _, column := range []struct{ table, name, is string }{
+		{"bridge_sessions", "agent_id", "text not null default ''"},
+		{"bridge_sessions", "webhook_url", "text not null default ''"},
+		{"bridge_sessions", "delivery", "text not null default 'push'"},
+		{"bridge_sessions", "window_hours", "integer not null default 0"},
+		{"bridge_sessions", "paired_at", "bigint not null default 0"}, // 0 when nobody noted it
+		{"bridge_outbox", "kind", "text not null default 'batch'"},
+		{"bridge_held", "rest", "text not null default '{}'"},
+		{"bridge_pushes", "items", fmt.Sprintf("integer not null default %d", STREAM_LIMIT)},
 	} {
-		if _, err := db.ExecContext(ctx, `alter table bridge_sessions add column `+column); err == nil {
-			log.Infof("Added bridge_sessions.%s", strings.Fields(column)[0])
+		if _, err := db.ExecContext(ctx, `alter table `+column.table+` add column `+column.name+` `+column.is); err == nil {
+			log.Infof("Added %s.%s", column.table, column.name)
 		}
-	}
-	if _, err := db.ExecContext(ctx, `alter table bridge_outbox add column kind text not null default 'batch'`); err == nil {
-		log.Infof("Added bridge_outbox.kind")
-	}
-	if _, err := db.ExecContext(ctx, `alter table bridge_held add column rest text not null default '{}'`); err == nil {
-		log.Infof("Added bridge_held.rest")
 	}
 
 	if err := keySessionRows(ctx, db, log); err != nil {
@@ -513,13 +511,16 @@ type SessionMapping struct {
 	// or "pull", kept in the bridge's stream (Stream). Chosen at pairing; anything
 	// but "pull" is push, so a row from before is.
 	Delivery string
-	// Where the bridge posts the stream, "" for one its consumer pulls: contract
-	// 2's push (push.go). It is kept in a table of its own, since a stream outlives
-	// the mapping, and a bridge from before keeps the stream and posts nothing.
-	PushTo string
+	// How the bridge posts the stream, zero for one its consumer pulls: contract 2's
+	// push (push.go). It is kept in a table of its own, since a stream outlives the
+	// mapping, and a bridge from before keeps the stream and posts nothing.
+	Posted posting
 	// The session's delivery window in hours; 0 is the bridge's
 	// (DELIVERY_WINDOW), and so is every row from before sessions had one.
 	WindowHours int
+	// When the session was paired, the zero time for one from before the bridge
+	// noted it.
+	PairedAt time.Time
 }
 
 func (s *Store) SaveMapping(ctx context.Context, m SessionMapping) error {
@@ -529,20 +530,21 @@ func (s *Store) SaveMapping(ctx context.Context, m SessionMapping) error {
 // saveMappingOn is SaveMapping in a transaction, or on the database.
 func saveMappingOn(ctx context.Context, db execer, m SessionMapping) error {
 	_, err := db.ExecContext(ctx, `
-		insert into bridge_sessions (device_jid, organization_id, address, agent_id, webhook_url, delivery, window_hours)
-		values ($1, $2, $3, $4, $5, $6, $7)
+		insert into bridge_sessions (device_jid, organization_id, address, agent_id, webhook_url, delivery, window_hours, paired_at)
+		values ($1, $2, $3, $4, $5, $6, $7, $8)
 		on conflict (device_jid) do update
 		set organization_id = excluded.organization_id, address = excluded.address,
 		    agent_id = excluded.agent_id, webhook_url = excluded.webhook_url,
-		    delivery = excluded.delivery, window_hours = excluded.window_hours`,
-		m.DeviceJID, m.OrganizationID, m.Address, m.AgentID, m.WebhookURL, m.Delivery, m.WindowHours)
+		    delivery = excluded.delivery, window_hours = excluded.window_hours,
+		    paired_at = excluded.paired_at`,
+		m.DeviceJID, m.OrganizationID, m.Address, m.AgentID, m.WebhookURL, m.Delivery, m.WindowHours, millis(m.PairedAt))
 	return err
 }
 
 // SavePairing writes what makes a completed pairing its owner's session, all of it
 // or nothing: its mapping, in place of the one of the device it replaces (replaced,
 // "" for none), which is the one to log out from here on (unheld.go) and the new one no
-// longer; where its stream is posted; and its rule (API.md, Pairing a number
+// longer; how its stream is posted; and its rule (API.md, Pairing a number
 // again): the one the pairing named, when it named one; else the one kept, when it
 // replaces a session; else none, so a rule left under the key does not judge a
 // pairing that named none. A pairing that leaves the stream, for contract 1's push,
@@ -573,7 +575,7 @@ func (s *Store) SavePairing(ctx context.Context, m SessionMapping, replaced stri
 		return err
 	}
 	if m.Delivery == deliveryPull {
-		if err := savePushOn(ctx, tx, key, m.DeviceJID, m.PushTo); err != nil {
+		if err := savePushOn(ctx, tx, key, m.DeviceJID, m.Posted); err != nil {
 			return err
 		}
 	}
@@ -596,19 +598,22 @@ func (s *Store) SavePairing(ctx context.Context, m SessionMapping, replaced stri
 }
 
 func (s *Store) GetMapping(ctx context.Context, deviceJID string) (*SessionMapping, error) {
-	m := SessionMapping{DeviceJID: deviceJID}
+	m, pairedAt := SessionMapping{DeviceJID: deviceJID}, int64(0)
 	err := s.DB.QueryRowContext(ctx, `
-		select organization_id, address, agent_id, webhook_url, delivery, window_hours, coalesce(url, '')
+		select organization_id, address, agent_id, webhook_url, delivery, window_hours, paired_at,
+			coalesce(url, ''), coalesce(items, 0)
 		from bridge_sessions left join bridge_pushes on session = address || '@' || organization_id
 			and bridge_pushes.device_jid = bridge_sessions.device_jid
 		where bridge_sessions.device_jid = $1`,
-		deviceJID).Scan(&m.OrganizationID, &m.Address, &m.AgentID, &m.WebhookURL, &m.Delivery, &m.WindowHours, &m.PushTo)
+		deviceJID).Scan(&m.OrganizationID, &m.Address, &m.AgentID, &m.WebhookURL, &m.Delivery, &m.WindowHours, &pairedAt,
+		&m.Posted.url, &m.Posted.limit)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	m.PairedAt = fromMillis(pairedAt)
 	return &m, nil
 }
 
@@ -632,11 +637,29 @@ func (s *Store) DevicesGone(ctx context.Context) (jids []string, err error) {
 	return jids, rows.Err()
 }
 
-// SaveWindow keeps the window a session asked for since its pairing.
-func (s *Store) SaveWindow(ctx context.Context, deviceJID string, hours int) error {
-	_, err := s.DB.ExecContext(ctx, `
-		update bridge_sessions set window_hours = $2 where device_jid = $1`, deviceJID, hours)
-	return err
+// SaveUpdate keeps what a session asks of the bridge since its pairing, all of it or
+// nothing: its window, and, unless posted is nil, that the stream has its traffic, posted so
+// or pulled.
+func (s *Store) SaveUpdate(ctx context.Context, key, deviceJID string, hours int, posted *posting) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+		update bridge_sessions set window_hours = $2 where device_jid = $1`, deviceJID, hours); err != nil {
+		return err
+	}
+	if posted != nil {
+		if _, err := tx.ExecContext(ctx, `
+			update bridge_sessions set delivery = $2, webhook_url = '' where device_jid = $1`, deviceJID, deliveryPull); err != nil {
+			return err
+		}
+		if err := savePushOn(ctx, tx, key, deviceJID, *posted); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // owedTerms is how a session's owed items are kept: how long they are owed, the

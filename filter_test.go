@@ -419,8 +419,7 @@ func pairsWithRule(t *testing.T, m *Manager, owner, number string, n uint16, rul
 	paired := &Session{
 		Client:         newClient(device, waLog.Noop),
 		OrganizationID: owner,
-		Delivery:       deliveryPull,
-		receiver:       m.stream,
+		how:            delivery{receiver: m.stream},
 		firstRule:      rule,
 	}
 	m.handleEvent(paired, &events.PairSuccess{ID: *device.ID})

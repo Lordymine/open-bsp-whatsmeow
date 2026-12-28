@@ -93,7 +93,7 @@ func TestSonarsV030CallsAnswerAsV030Did(t *testing.T) {
 	pairingID, _ := pairing["session_id"].(string)
 	pairNow(t, m, data, number)
 	session := m.Get(sessionKey{owner: "acme", address: number})
-	if session == nil || session.Delivery != deliveryPull || !session.history.None {
+	if session == nil || session.delivery().name() != deliveryPull || !session.history.None {
 		t.Fatalf("the pairing made %+v, want acme's pull session with no history", session)
 	}
 
@@ -120,7 +120,7 @@ func TestSonarsV030CallsAnswerAsV030Did(t *testing.T) {
 		t.Fatalf("the first read: %+v", first)
 	}
 
-	uri, _ := session.receiver.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
+	uri, _ := session.delivery().receiver.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
 	batch := WebhookBatch{OrganizationAddress: number, Messages: []WebhookMessage{{ExternalID: "x",
 		Content: MessageContent{Version: "1", Type: "file", Kind: "image", File: &FilePayload{MimeType: "image/jpeg", URI: uri}}}}}
 	_ = m.outbox.Deliver(session, batch)
@@ -182,7 +182,7 @@ func TestOpenBSPsV030CallsAnswerAsV030Did(t *testing.T) {
 	}
 	pairNow(t, m, data, number)
 	session := m.Get(sessionKey{owner: "org-1", address: number})
-	if session == nil || session.Delivery != deliveryPush {
+	if session == nil || session.delivery().streamed() {
 		t.Fatalf("the pairing made %+v, want org-1's push session", session)
 	}
 	_ = m.outbox.Deliver(session, batchOf("posted"))

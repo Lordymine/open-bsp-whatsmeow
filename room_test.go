@@ -609,7 +609,7 @@ func TestAFilePostedIsThereOnce(t *testing.T) {
 	defer receiver.Close()
 	setFor(t, &carryBudget, &budget{small: newLane(CARRY_SMALL), large: newLane(CARRY_LARGE)})
 	m, session, _ := intakeHarness(t)
-	session.receiver, session.Delivery = m.openbsp.at(receiver.URL), deliveryPush
+	session.deliverBy(contract1(m.openbsp, receiver.URL))
 	m.wire = func(*Session) waWire {
 		return &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) { return []byte("%PDF"), nil }}
 	}

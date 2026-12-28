@@ -161,7 +161,7 @@ func newMediaHTTP() *http.Client {
 // mediaMax is the largest medium the session's receiver is handed, and whose
 // limit it is.
 func mediaMax(session *Session) (most int64, whose string) {
-	if _, pulls := session.receiver.(*Stream); pulls {
+	if session.delivery().streamed() {
 		return STREAM_MEDIA_MAX, "the stream keeps"
 	}
 	return MEDIA_MAX, "the bridge reads"
@@ -277,12 +277,12 @@ func (m *Manager) carryMedium(session *Session, id string, media *inboundMedia) 
 		return "", 0, fmt.Errorf("store media: a medium of %d bytes is over the %d %s", media.size, most, whose)
 	}
 
-	receiver, key, touched := session.receiver.Base(), session.key().String(), false
+	receiver, key, touched := session.delivery().receiver, session.key().String(), false
 	data, held, err := download{
 		declared: int64(media.size),
 		most:     most,
 		hold: func(ctx context.Context, size int64) (*room, error) {
-			return carryBudget.hold(ctx, size, receiver)
+			return carryBudget.hold(ctx, size, receiver.Base())
 		},
 		read: func(ctx context.Context) ([]byte, error) {
 			return m.wireOf(session).Download(ctx, media.source)
@@ -311,10 +311,10 @@ func (m *Manager) carryMedium(session *Session, id string, media *inboundMedia) 
 	case err != nil:
 		err = fmt.Errorf("download media: %w", err)
 	default:
-		if receiver != "" {
+		if receiver.Base() != "" {
 			held.keep(int64(len(data))) // posted as it is, with no copy (OpenBSP.upload)
 		}
-		if uri, err = session.receiver.UploadMedia(session, media.name, media.mime, data); err != nil {
+		if uri, err = receiver.UploadMedia(session, media.name, media.mime, data); err != nil {
 			err = fmt.Errorf("store media: %w", err)
 		}
 	}

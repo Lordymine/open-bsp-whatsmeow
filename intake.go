@@ -144,6 +144,8 @@ func (l *line) wait() (through func()) {
 // way, and what a device hears while its pairing is being saved would be no one's.
 func (m *Manager) handleEvent(session *Session, evt any) bool {
 	defer session.events.wait()()
+	session.handing.RLock()
+	defer session.handing.RUnlock()
 	handled := m.handled(session, evt)
 	if !handled {
 		m.owesRedelivery(session)
@@ -412,7 +414,7 @@ func (m *Manager) intakeTakes(session *Session) error {
 		return err
 	}
 	table := "bridge_outbox"
-	if _, pulls := session.receiver.(*Stream); pulls {
+	if session.delivery().streamed() {
 		table = "bridge_stream"
 	}
 	tx, err := m.store.DB.BeginTx(ctx, nil)
@@ -453,10 +455,11 @@ func (m *Manager) writeGap(session *Session, extra map[string]any) error {
 // batches, in its place among them: in its stream, or in the outbox for its
 // receiver.
 func (m *Manager) writeWord(session *Session, word SessionEvent) error {
-	if stream, ok := session.receiver.(*Stream); ok {
-		return stream.PostSessionEvent(word)
+	how := session.delivery()
+	if how.streamed() {
+		return how.receiver.PostSessionEvent(word)
 	}
-	return m.outbox.QueueWord(session, word)
+	return m.outbox.QueueWord(session.key().String(), how.base, word)
 }
 
 // deliver is how a batch said live leaves: for the session's consumer
@@ -540,18 +543,29 @@ func cut[T any](list []T, n *int) (first, rest []T) {
 	return list[:at], list[at:]
 }
 
-// flushOffline ends the hold and posts everything held for the session together, as
-// one batch when one carries it (Outbox.Deliver): the whole queue is one arrival. Held
-// rows a previous process left are part of it. The rows go only once all of it is
-// written; a release that fails keeps holding, and tries again after DRAIN_GRACE.
+// flushOffline ends the hold and posts everything held for the session together
+// (releaseHeld). A release that fails keeps holding, and tries again after DRAIN_GRACE.
 func (m *Manager) flushOffline(session *Session) error {
 	session.offlineMu.Lock()
 	defer session.offlineMu.Unlock()
-	key := session.key().String()
+	if err := m.releaseHeld(session); err != nil {
+		m.log.Errorf("Release the queue held for %s failed, trying again in %s: %v", session.key(), DRAIN_GRACE, err)
+		time.AfterFunc(DRAIN_GRACE, func() { _ = m.flushOffline(session) })
+		return err
+	}
+	session.draining = false
+	return nil
+}
 
+// releaseHeld posts everything held for the session so far together, as one batch when
+// one carries it (Outbox.Deliver): the whole queue is one arrival. Held rows a previous
+// process left are part of it. The rows go only once all of it is written. Its caller has
+// offlineMu.
+func (m *Manager) releaseHeld(session *Session) error {
+	key := session.key().String()
 	rows, err := m.store.DB.Query(`select id, payload, rest from bridge_held where address = $1 order by id`, key)
 	if err != nil {
-		return m.releaseLater(session, err)
+		return err
 	}
 	var (
 		whole = WebhookBatch{OrganizationAddress: session.Address}
@@ -565,7 +579,7 @@ func (m *Manager) flushOffline(session *Session) error {
 		)
 		if err := rows.Scan(&last, &messages, &rest); err != nil {
 			rows.Close()
-			return m.releaseLater(session, err)
+			return err
 		}
 		if err := errors.Join(json.Unmarshal([]byte(rest), &batch), json.Unmarshal([]byte(messages), &batch.Messages)); err != nil {
 			m.log.Errorf("A held row of %s does not read, dropping it: %v", key, err)
@@ -576,13 +590,13 @@ func (m *Manager) flushOffline(session *Session) error {
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return m.releaseLater(session, err)
+		return err
 	}
 
 	if held > 0 {
 		m.log.Infof("Queue drained for %s — posting %d message(s), and what was said of them, together", key, len(whole.Messages))
 		if err := m.outbox.Deliver(session, whole); err != nil {
-			return m.releaseLater(session, err)
+			return err
 		}
 	}
 	if last > 0 {
@@ -591,14 +605,7 @@ func (m *Manager) flushOffline(session *Session) error {
 			m.log.Errorf("Drop the held rows of %s failed: %v", key, err)
 		}
 	}
-	session.draining = false
 	return nil
-}
-
-func (m *Manager) releaseLater(session *Session, err error) error {
-	m.log.Errorf("Release the queue held for %s failed, trying again in %s: %v", session.key(), DRAIN_GRACE, err)
-	time.AfterFunc(DRAIN_GRACE, func() { _ = m.flushOffline(session) })
-	return err
 }
 
 // keepHistorySync keeps a history sync's notification (what the blob is and how

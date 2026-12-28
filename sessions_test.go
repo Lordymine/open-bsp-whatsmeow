@@ -50,15 +50,14 @@ func heldSession(t *testing.T, m *Manager, owner, number string, n uint16) *Sess
 }
 
 // pairs completes owner's pairing of number on device n, as WhatsApp's word that
-// the device paired does.
-func pairs(t *testing.T, m *Manager, owner, number string, n uint16, delivery string, receiver Receiver) *Session {
+// the device paired does: to pull, or under contract 1's push at an address where nobody is.
+func pairs(t *testing.T, m *Manager, owner, number string, n uint16, delivered string) *Session {
 	t.Helper()
 	device := linkedDevice(t, m.store, number, n)
 	paired := &Session{
 		Client:         newClient(device, waLog.Noop),
 		OrganizationID: owner,
-		Delivery:       delivery,
-		receiver:       receiver,
+		how:            m.deliveryOf(&SessionMapping{Delivery: delivered, WebhookURL: "http://127.0.0.1:1"}),
 	}
 	m.handleEvent(paired, &events.PairSuccess{ID: *device.ID})
 	return paired
@@ -113,11 +112,7 @@ func TestPairingANumberAgainReplacesItsSession(t *testing.T) {
 				t.Fatalf("Deliver: %v", err)
 			}
 
-			receiver := Receiver(m.stream)
-			if tc.delivery == deliveryPush {
-				receiver = m.openbsp.at("http://127.0.0.1:1")
-			}
-			paired := pairs(t, m, "org", number, 2, tc.delivery, receiver)
+			paired := pairs(t, m, "org", number, 2, tc.delivery)
 
 			if m.Get(key) != paired {
 				t.Fatal("the bridge does not hold the new pairing")
@@ -182,11 +177,7 @@ func TestAPairingAgainKeepsTheHistoryTheOldOneHadYetToImport(t *testing.T) {
 			}
 			restore()
 
-			receiver := Receiver(m.stream)
-			if tc.delivery == deliveryPush {
-				receiver = m.openbsp.at("http://127.0.0.1:1")
-			}
-			paired := pairs(t, m, "acme", ownNumber, 2, tc.delivery, receiver)
+			paired := pairs(t, m, "acme", ownNumber, 2, tc.delivery)
 			m.importHistory(paired) // what its connection does
 			awaitImport(t, m.store)
 			key := paired.key().String()
@@ -227,7 +218,7 @@ func TestTwoOwnersPairingANumberAreTwoSessions(t *testing.T) {
 	if err := m.outbox.Deliver(acme, batchOf("acme-1")); err != nil {
 		t.Fatalf("Deliver: %v", err)
 	}
-	other := pairs(t, m, "other", number, 2, deliveryPull, m.stream)
+	other := pairs(t, m, "other", number, 2, deliveryPull)
 
 	if m.Get(acme.key()) != acme || m.Get(other.key()) != other {
 		t.Fatal("the bridge does not hold both owners' sessions")
@@ -269,7 +260,7 @@ func TestANumberAloneNamesItsOneSession(t *testing.T) {
 		t.Fatalf("one owner, by number: %d %s", resp.StatusCode, data)
 	}
 
-	second := &Session{Address: held.Address, OrganizationID: "second", Delivery: deliveryPull, receiver: m.stream}
+	second := &Session{Address: held.Address, OrganizationID: "second", how: delivery{receiver: m.stream}}
 	m.sessions[second.key()] = second
 	resp, data := contractCall(t, server, http.MethodPost, byNumber, "", `{"wait": 0}`)
 	if resp.StatusCode != http.StatusConflict || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" {
