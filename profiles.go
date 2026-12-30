@@ -270,8 +270,9 @@ func (m *Manager) readWaiting(session *Session) {
 	}
 }
 
-// postProfiles reads people's profiles and posts them on the contacts feed,
-// noting each as read. It answers the profiles it posted, by address.
+// postProfiles reads people's profiles and posts them on the contacts feed, and
+// once they are, notes each as read: nobody reads one noted again. It answers the
+// profiles it posted, by address.
 func (m *Manager) postProfiles(ctx context.Context, session *Session, people []queuedPerson) (map[string]ProfileData, error) {
 	jids := make([]types.JID, len(people))
 	for i, person := range people {
@@ -298,13 +299,16 @@ func (m *Manager) postProfiles(ctx context.Context, session *Session, people []q
 			Address: person.address,
 			Extra:   map[string]any{"profile": profile},
 		})
-		if err := m.store.SaveProfileRead(ctx, session.key().String(), person.address, now, profile.PictureID, profile.Picture); err != nil {
-			m.log.Errorf("Note profile of %s read failed: %v", person.address, err)
-		}
 	}
-	if len(batch.Contacts) > 0 {
-		if err := m.deliver(session, batch); err != nil {
-			m.log.Errorf("Post %d profile(s) for %s failed: %v", len(batch.Contacts), session.Address, err)
+	if len(batch.Contacts) == 0 {
+		return profiles, nil
+	}
+	if err := m.deliver(session, batch); err != nil {
+		return nil, fmt.Errorf("%w: a profile read is not posted: %w", errStore, err)
+	}
+	for address, profile := range profiles {
+		if err := m.store.SaveProfileRead(ctx, session.key().String(), address, now, profile.PictureID, profile.Picture); err != nil {
+			m.log.Errorf("Note profile of %s read failed, so it is read again when they are met: %v", address, err)
 		}
 	}
 	return profiles, nil

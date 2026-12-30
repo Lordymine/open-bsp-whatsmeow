@@ -294,14 +294,14 @@ func (s *Server) streamOf(w http.ResponseWriter, r *http.Request) (string, *Sess
 
 // sendErrorStatus maps a failed WhatsApp request onto the dispatcher's
 // transient/permanent split. Only what clears on its own is 503 — the
-// connection, a timeout, WhatsApp saying it is busy — and the dispatch cron
-// retries it; everything else is 422 and the dispatcher stamps the row failed,
-// since the same request fails the same way again (mirrors whatsapp-dispatcher,
-// where unknown Meta codes default to permanent). 503 rather than 502: a proxy
-// in front of the bridge can swap an origin 502 for its own error page, and the
-// row would record that page instead of the reason.
+// connection, a timeout, WhatsApp saying it is busy, the bridge's own store — and
+// the dispatch cron retries it; everything else is 422 and the dispatcher stamps
+// the row failed, since the same request fails the same way again (mirrors
+// whatsapp-dispatcher, where unknown Meta codes default to permanent). 503 rather
+// than 502: a proxy in front of the bridge can swap an origin 502 for its own
+// error page, and the row would record that page instead of the reason.
 func sendErrorStatus(err error) int {
-	if transientSendError(err) {
+	if transientSendError(err) || errors.Is(err, errStore) {
 		return http.StatusServiceUnavailable
 	}
 	return http.StatusUnprocessableEntity

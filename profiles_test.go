@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -154,6 +156,49 @@ func TestAProfilePictureIsKeptThroughMedia(t *testing.T) {
 	none, _ := m.postProfiles(ctx, session, []queuedPerson{ana})
 	if none[ana.address].Picture != "" || len(fetched) != 2 {
 		t.Errorf("no picture = %+v %v", none, fetched)
+	}
+}
+
+// A profile the store did not take is not noted as read, and is read and said again once it
+// does; a consumer that asks for it meanwhile is told to ask again. Catches a person whose
+// profile the consumer never hears, since the bridge finds its own note of having read it.
+func TestAProfileIsNotedOnlyOnceItIsSaid(t *testing.T) {
+	m, session, _, server := chatServer(t, "")
+	key, person := session.key().String(), types.NewJID("100000000000077", types.HiddenUserServer)
+	m.userInfo = func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error) {
+		return map[types.JID]types.UserInfo{person: {Status: "hola"}}, nil
+	}
+	alter := func(statement string) {
+		if _, err := m.store.DB.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	noted := func() bool {
+		read, err := m.store.ProfileRead(context.Background(), key, person.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return read
+	}
+	m.meet(session, person, types.JID{})
+
+	alter(`alter table bridge_stream rename to bridge_stream_away`)
+	m.readWaiting(session)
+	resp, data := contractCall(t, server, http.MethodGet, "/sessions/"+key+"/people/"+person.String(), "", "")
+	if code, _ := refusalOf(t, data); resp.StatusCode != http.StatusServiceUnavailable || code != "unavailable" {
+		t.Errorf("asked for while the store does not take it: %d %s", resp.StatusCode, data)
+	}
+	if noted() {
+		t.Error("a profile nobody was told is noted as read")
+	}
+
+	alter(`alter table bridge_stream_away rename to bridge_stream`)
+	m.readWaiting(session)
+	if !noted() {
+		t.Error("a profile said is not noted as read")
+	}
+	if items := readStream(t, m.stream, key, "", 0); len(items) != 1 || !strings.Contains(string(items[0].Body), `"about":"hola"`) {
+		t.Errorf("the profile is said in %d item(s)", len(items))
 	}
 }
 
