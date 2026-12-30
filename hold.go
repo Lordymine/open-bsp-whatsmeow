@@ -121,13 +121,13 @@ var (
 // connection is checked, and lost is called the moment it fails. bridge_hold says
 // whether the last holder let go itself, its clients closed.
 func holdAdvisory(ctx context.Context, databaseURL string, log waLog.Logger, lost func()) (release func(), err error) {
-	every, grace := HOLD_CHECK, HOLD_GRACE
+	every, answer, grace := HOLD_CHECK, HOLD_ANSWER, HOLD_GRACE
 	db, err := postgresPool(databaseURL)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxIdleConns(0) // the hold's connection, and no other once it is checked
-	hold, err := openHolding(ctx, db, HOLD_ANSWER)
+	hold, err := openHolding(ctx, db)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -149,6 +149,7 @@ func holdAdvisory(ctx context.Context, databaseURL string, log waLog.Logger, los
 	if err := hold.exec(ctx, fmt.Sprintf(`set idle_session_timeout = %d`, HOLD_IDLE.Milliseconds())); err != nil {
 		log.Warnf("A holder whose connection is cut may keep the store from everybody for hours: Postgres ends a silent session since version 14 (%v)", err)
 	}
+	hold.answer = answer
 	var holder int // the server's session the lock is of
 	err = waitForHold(ctx, log, func() (held bool, err error) {
 		err = hold.ask(ctx, `
@@ -190,17 +191,19 @@ func holdAdvisory(ctx context.Context, databaseURL string, log waLog.Logger, los
 // holding is a connection of the hold's: the one the store is held on, or waited for, and the
 // one opened beside it to tell a pooler. Everything asked on it has answer to be answered in:
 // an answer may be lost for good, and a process that has the hold to itself, or waits for it,
-// ends rather than wait, to be started again. It opens in the time any connection has
-// (STORE_CONNECT), which may be longer: nothing is held yet, and it may be the second address
-// that answers.
+// ends rather than wait, to be started again.
+//
+// It is HOLD_ANSWER from the lock on. Nothing is held before the lock is asked for, so until
+// then it is as long as a connection has to open (STORE_CONNECT): a pooler takes one in at
+// once, and may have a session of the server's for it only later.
 type holding struct {
 	conn   *sql.Conn
 	answer time.Duration
 }
 
-func openHolding(ctx context.Context, db *sql.DB, answer time.Duration) (holding, error) {
+func openHolding(ctx context.Context, db *sql.DB) (holding, error) {
 	conn, err := db.Conn(ctx)
-	return holding{conn: conn, answer: answer}, err
+	return holding{conn: conn, answer: STORE_CONNECT}, err
 }
 
 func (h holding) exec(ctx context.Context, statement string) error {
@@ -239,7 +242,7 @@ var errPooled = errors.New("DATABASE_URL goes through a pooler in transaction mo
 // lends hold another the second time, or its only one to both. It is asked over again for
 // a pool that others use meanwhile.
 func refusePooled(ctx context.Context, db *sql.DB, hold holding) error {
-	other, err := openHolding(ctx, db, hold.answer)
+	other, err := openHolding(ctx, db)
 	if err != nil {
 		return err
 	}
