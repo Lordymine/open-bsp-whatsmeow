@@ -15,8 +15,9 @@ what a consumer does with it, changes its row in the same commit. A cell marked
 What happens in a session is told in batches and in words, whose bodies are the
 same however they travel. Under contract 2 they are one stream, in the order they
 happened, which its consumer pulls or the bridge posts to it (API.md, Delivery); a
-medium waits in the bridge, and its `uri` is a URL the consumer fetches there with
-its bearer, until the item naming it is acknowledged.
+medium stays on WhatsApp's servers, and its `uri` is a URL of the bridge's, which
+downloads it when the consumer asks with its bearer, until the item naming it is
+acknowledged.
 
 Contract 1's push, which OpenBSP and liquen use, posts each on its own, under one
 base address:
@@ -100,7 +101,7 @@ arm automation, while a room line informs and wakes nobody.
 |---|---|---|---|
 | Text (`conversation`, `extendedTextMessage`; a press on a bot's button reads as its option) | sends `text` | stored | stored |
 | Image, audio, video, video note (`ptvMessage`, a video), an instant photo or video (`instantImageMessage`, `instantVideoMessage`), document, sticker | sends `file`, with `voice`, `round` (a video note) or `animation` (a GIF) where it is one | stored | stored; `voice`, `round` and `animation` ignored |
-| A medium whose bytes did not land (failed download or upload, one gone from the CDN, one too large, one that stalls or crawls; every medium in a pairing's history) | sends `media_placeholder`, the reason in `status`, its `file.size` the one the sender declared | stored | stored |
+| Every medium in a pairing's history; under contract 1's push, one whose bytes did not land (failed download or upload, one gone from the CDN, one too large, one that stalls or crawls), which a stream says as it is asked for (API.md, Media) | sends `media_placeholder`, the reason in `status`, its `file.size` the one the sender declared | stored | stored |
 | Reaction (`reactionMessage`, `encReactionMessage`) | sends `reaction`, `re_message_id` its target | stored | stored |
 | Location | sends `location` | stored | stored |
 | Contact cards | sends `contacts` | stored | stored |
@@ -130,7 +131,7 @@ arm automation, while a room line informs and wakes nobody.
 | … a message in a group whose chat is restricted (`sender_drop`), never sent to linked devices | sends `unsupported` `senderDrop` at once | stored | stored |
 | … a failure WhatsApp's apps hide (`DecryptFailHide`) | drops: no content of its own | – | – |
 | A line in any chat but its own, on a number liquen keeps to its chat with itself | sends | as above | ignored, before it is read; its history wholly |
-| History: everything above | as live, but no medium's bytes in a pairing's history; a history request's are fetched | | |
+| History: everything above | as live, but a pairing's media are placeholders; a history request's are files, as live ones | | |
 | History: edits, revokes, votes, reactions, added options, sent on their own | drops: no content, the history's copy of their message already holds them | – | – |
 | History: the reactions a message carries (`WebMessageInfo.Reactions`) | sends each as a `reaction` row, as live | stored | stored |
 | History: the votes a poll carries | used: seed the tally a later vote reports | – | – |
@@ -210,7 +211,7 @@ What the bridge takes from these events and does not send:
 | `contacts`: a person's profile, `extra.profile` (`about`, `verified_name`, `verified_level`, `picture_id`, `picture`, `lid`, `devices`, `read_at`), read the first time the account meets them, again when WhatsApp says their picture or about changed (`Picture`, `UserAbout`) if the account read them before, and whenever `GET /profiles` asks | sends, the picture's thumbnail as a medium | used: `contacts_addresses.extra.profile`, the picture in storage | ignored: the feed is a name cache there; the picture is stored |
 | `typing` (`ChatPresence`) | sends | ignored | used: `status.typing` on the chat's newest lines |
 | `chat_seen`: a chat the session's rule refuses, content-free (`address`, `kind`, `name`, `members`, `last_activity`, `ignored`, `reason`), on first sight, on a rename and daily while it has traffic, a chat on `ignore` on first sight and a rename only (API.md, Seen chats) | sends, only under a rule: with none nothing is refused | ignored: an unknown feed | ignored: an unknown feed |
-| Media bytes | sends to `/media`, a profile picture with `folder=pictures`; a stream's are fetched | stored, a picture with the pictures | stored |
+| Media bytes | sends to `/media`, a profile picture with `folder=pictures`; a stream's are downloaded from WhatsApp as the consumer asks for them | stored, a picture with the pictures | stored |
 
 ## Session events
 
@@ -244,7 +245,7 @@ What the bridge takes from these events and does not send:
 
 | Event | What it is | |
 |---|---|---|
-| `MediaRetry` | a sender's phone uploaded an expired medium again; asked with `SendMediaRetryReceipt` | **gap**: an expired medium stays a placeholder |
+| `MediaRetry` | a sender's phone uploaded an expired medium again; asked with `SendMediaRetryReceipt` | **gap**: an expired medium is not asked of the phone, and is `404 gone`, or a placeholder under contract 1. WhatsApp's links outlive the longest window, so it is an old one, of a history request |
 | `PushName`, `BusinessName` | a name that changed, seen on a message | **gap**: the change is not posted; the new name rides the message |
 | `UserStatusMute` | the account muted a contact's statuses | none: Status is no conversation |
 | `Presence` | online and last seen; needs a subscription per contact | **gap** |

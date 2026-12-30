@@ -43,10 +43,16 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
     batch again, and one it never takes goes after the others. A batch has 30
     seconds to be answered, and says at most 500 things (messages, names, each
     reader's receipt for each message) in 1 MB.
+- **A file stays on WhatsApp's servers until it is asked for** — of one in a
+  stream the bridge keeps where it is, the key that opens it and what its sender
+  says of it, and downloads it on the consumer's `GET`: no file goes through the
+  database. WhatsApp signs a file's link for some 30 days from its message, and an
+  item waits a week at most, unless `WINDOW_MAX_HOURS` says otherwise. Contract 1's
+  push takes each file as its message comes.
 - **Files fit in memory** — a file is held whole while it is handled, so the
   ones handled at once, over every session, have room for 364 MB, each counted
-  twice, and one that does not fit waits. The files carried (downloaded, sent, a
-  profile's picture) and the ones a consumer reads (`GET /media`) have their
+  twice, and one that does not fit waits. The files carried (sent, or handed to
+  contract 1's receiver) and the ones a consumer reads (`GET /media`) have their
   own, and in either the files up to 4 MB and the larger ones do: a file waits
   for its own kind alone, in the order they came. Under a memory limit, give the
   bridge 1 GB: with all of it taken the process peaks under 900 MB. A post of a
@@ -55,20 +61,23 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   sessions, 15 minutes at a time.
 - **A file has a limit** — 50 MB in a stream, 100 MB for contract 1's push. One
   its sender declares over it is not downloaded, and none is read past it
-  whatever it declared: its message arrives as a `media_placeholder` with the
-  reason, as does one whose file stopped the process three times.
+  whatever it declared: a stream's answers `413`. One that stopped the process
+  three times, as it was read, answers `404 gone`. Under contract 1 the message
+  of either arrives as a `media_placeholder` with the reason.
 - **A file that stops moving is let go** — a server of WhatsApp's that sends
-  nothing for 20 seconds is left for the next one, and a download that stalls
-  is tried five times over some seven minutes, then its message arrives as a
-  `media_placeholder`, as does one still coming after 15 minutes. What the
-  session hears meanwhile waits behind it, in its order; no other session's does.
-  A consumer that reads nothing of a file for 10 seconds is let go, and so is
-  contract 1's receiver when it takes nothing for 30. A receiver that is slow
-  and takes the file has up to 5 minutes for it. One receiver has half the room
-  at most, so beside a slow one the others' files up to 50 MB go on, until one
-  over 50 MB is next: it may not fit before the slow receiver is through, and
-  every session's files over 4 MB wait behind it, as they do behind two slow
-  receivers with 100 MB each. Messages and smaller files go on.
+  nothing for 20 seconds is left for the next one. A download that stalls, or is
+  still coming after 15 minutes, answers `503` to whoever asked for the file, who
+  asks again. Contract 1's is tried five times over some seven minutes, then its
+  message arrives as a `media_placeholder`, as does one still coming after 15
+  minutes. What the session hears meanwhile waits behind it, in its order; no
+  other session's does. A consumer that reads nothing of a file for 10 seconds is
+  let go, and so is contract 1's receiver when it takes nothing for 30. A receiver
+  that is slow and takes the file has up to 5 minutes for it. One receiver has half
+  the room at most, so beside a slow one the others' files up to 50 MB go on, until
+  one over 50 MB is next: it may not fit before the slow receiver is through, and
+  every file over 4 MB handed over or sent waits behind it, as they do behind two
+  slow receivers with 100 MB each. Messages, smaller files and the ones a consumer
+  asks for go on.
 - **A stop lets what is under way end** — on SIGTERM the bridge takes no more
   calls, lets those it has finish for 10 seconds, saves the session whose code was
   just scanned, closes each session's link and writes `disconnected` in its stream,
@@ -109,7 +118,7 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 | `LOG_LEVEL`     | no       | Default `INFO`. Levels are colored on a terminal unless `NO_COLOR` is set |
 | `HISTORY_MAX_MB` | no      | The largest history sync the bridge imports, in MB as it inflates. Default `128`. What one takes in memory is many times that. See [History and memory](#history-and-memory) |
 | `WINDOW_HOURS`  | no       | How long an item stays owed, pulled or posted, for a session that asks no `window_hours` of its own. Default `12`, v0.3.0's. Past it the item is dropped and a `gap` word says so |
-| `WINDOW_MAX_HOURS` | no    | The longest window a session may ask; more is `422 invalid`. Default `168` (a week), and never shorter than `WINDOW_HOURS`. A stream's media are kept with their items, so a longer window costs disk |
+| `WINDOW_MAX_HOURS` | no    | The longest window a session may ask; more is `422 invalid`. Default `168` (a week), and never shorter than `WINDOW_HOURS`. WhatsApp serves a file for some 30 days from its message, so with more than `720` one may be gone before its item is read |
 | `DEVICE_NAME`   | no       | The name the phone lists the bridge under in Linked devices. Default `OpenBSP`. Fixed at pairing: a device already linked keeps its name |
 | `SEALER`        | no       | What seals each session's long-term keys: `kms`, `file`, or unset for none, as before. See [Sealing](#sealing) |
 | `SEALER_KMS_KEY` | with `kms` | The Cloud KMS key's resource name, `projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`. The process calls it with its application default credentials, which must be allowed to encrypt and decrypt with it |
@@ -148,8 +157,8 @@ A session is its device's long-term keys: the noise key, the identity key, the
 signed pre-key and the adv secret. With `SEALER` set, the bridge seals them,
 each bound to its session, `<owner>/<address>`, and keeps the sealed copy in
 `bridge_sealed_keys`; the device's row in `whatsmeow_device` holds zeros in their
-place. Signal sessions, pre-keys, app-state keys and the stream are not sealed:
-they rely on the disk's own encryption.
+place. Signal sessions, pre-keys, app-state keys and the stream, the keys of the files
+it names among it, are not sealed: they rely on the disk's own encryption.
 
 - `kms`: Cloud KMS encrypts and decrypts, with the session as additional
   authenticated data. The pod needs a Google identity allowed to use the key
@@ -173,6 +182,49 @@ they rely on the disk's own encryption.
   again is. Its device cannot be logged out without its keys, so the bridge
   forgets it alone, and the phone lists it until WhatsApp retires it or the
   person removes it.
+
+## Upgrading to v0.7.0
+
+v0.7.0 opens a v0.6.0 store as it is, sealed or not, and every session goes on from
+where it was; there is no step to run. It serves contract 2.2, as v0.6.0 does.
+
+**A stream's files are downloaded when they are asked for**, `media.fetch: "lazy"`
+([Media](API.md#media)), where v0.6.0 downloaded each as its message came and kept its
+bytes in the database. For a consumer that reads a stream:
+
+- **A `GET` of a file takes as long as WhatsApp's servers do**, and its first byte comes
+  once the last one is downloaded. Give it minutes, and look at how long a proxy in
+  between waits for an answer to start.
+- **It may be refused for now**, with `503 not_connected` or `upstream`, or `429`: ask
+  again before acknowledging its item. `404 gone` is for good, and a session that ends
+  takes with it the files nobody read.
+- **A file over 50 MB arrives as a `file`**, where it was a `media_placeholder`, and
+  asking for it answers `413 too_large`. So does one that WhatsApp's servers no longer
+  have, which answers `404 gone`.
+- **A file's `size` is the one its sender declared**, and no longer the one downloaded.
+
+**The files v0.6.0 kept are answered from the database**, as before, until their items
+are acknowledged or their window ends, their session ended or not.
+
+Under contract 1's push nothing changes.
+
+## Going back from v0.7.0 to v0.6.0
+
+Stop one and start the other: v0.6.0 opens the store as it is, sealed or not, no number
+is paired again, and v0.7.0 takes the store up again later. Meanwhile:
+
+- **A file that came through v0.7.0 and that nobody read yet answers `500`**: v0.6.0
+  looks for its bytes and there are none. It is not lost, and v0.7.0 serves it once it
+  is back; but a consumer that goes no further without it waits there until then, or
+  until its window ends. So go back once the streams are read, or give those files up,
+  with the bridge stopped, and each is `404 gone`:
+
+  ```sql
+  delete from bridge_stream_media where data is null; -- on Postgres, in the schema whatsmeow
+  ```
+
+- **To go back to v0.4.0 or before, always delete them**: those versions answer such a
+  file as an empty one, with a `200`.
 
 ## Upgrading to v0.6.0
 
@@ -600,9 +652,10 @@ agent in a sandbox) pairs with `delivery: "pull"` and reads it; to one that does
 How it is read, posted and acknowledged, and how a medium's `uri` resolves, is
 [API.md](API.md#delivery)'s Delivery and Media. What is WhatsApp's own:
 
-- A medium over 50 MB is a `media_placeholder` with the reason. A picture goes
-  with the profile that carries it, so a profile in a stream carries its picture
-  every time, where contract 1's push reuses what the receiver kept.
+- A file's `size` is the one its sender declared, and one of more than 50 MB arrives as
+  any other: asking for it answers `413`. A picture goes with the profile that carries
+  it, so a profile in a stream names its picture every time, and asking for it answers
+  the one the person has by then, where contract 1's push reuses what the receiver kept.
 - What WhatsApp kept while the bridge was away comes together, as one batch when it
   is at most 500 things (messages, receipts, names) and 1 MB, and as several of those
   when it is more.
@@ -621,13 +674,14 @@ Working end to end:
   do not come back)
 - Media in/out (image, audio, video, document, sticker; a video note in is a
   video, an instant photo or video an image or a video; `voice`, `round` and
-  `animation` on the file tell a voice note, a video note and a GIF). Inbound:
-  `Download()` (fetch+decrypt) → the stream, or contract 1's webhook `/media` →
-  FilePart with the `uri` either gives; on failure the message is preserved with an
-  error status. Outbound: GET the signed `media_url` from the dispatcher →
-  `Upload()` (encrypt+push to WhatsApp CDN) → per-kind protobuf, enforcing
-  WhatsApp's per-type size caps (oversize = permanent 422). An audio whose
-  bytes are Ogg Opus goes out as a voice note, with its length.
+  `animation` on the file tell a voice note, a video note and a GIF). Inbound: a
+  FilePart with the stream's `uri`, and `Download()` (fetch+decrypt) when it is asked
+  for; under contract 1, `Download()` → the webhook's `/media` → FilePart with the
+  `uri` it gives, and on failure the message is preserved with an error status.
+  Outbound: GET the signed `media_url` from the dispatcher → `Upload()`
+  (encrypt+push to WhatsApp CDN) → per-kind protobuf, enforcing WhatsApp's per-type
+  size caps (oversize = permanent 422). An audio whose bytes are Ogg Opus goes out as
+  a voice note, with its length.
 - Reactions, locations, and contact cards (vCard) in/out — same DataPart
   shapes as the Cloud API service
 - Polls and votes in — DataPart kind `poll` (`question`, `options`,
@@ -677,9 +731,9 @@ Working end to end:
   stops notifying new messages
 - Contact pushnames, and profiles: the first time an account meets somebody
   (their message, or its own to them) it reads their profile — `about`,
-  `verified_name`, `verified_level`, `picture_id`, `picture` (the thumbnail,
-  stored through `/media` with `folder=pictures`, and fetched again only when
-  `picture_id` changes), `lid`, `devices` (how many), `read_at`, each
+  `verified_name`, `verified_level`, `picture_id`, `picture` (the thumbnail; under
+  contract 1 stored through `/media` with `folder=pictures`, and fetched again only
+  when `picture_id` changes), `lid`, `devices` (how many), `read_at`, each
   present, empty when WhatsApp says nothing — and posts
   it on the contacts feed as `extra.profile`; again when WhatsApp says the
   picture or the about of somebody it read changed, and whenever
