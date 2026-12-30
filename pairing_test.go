@@ -399,22 +399,32 @@ func TestAStopWaitsForALogout(t *testing.T) {
 }
 
 // A pairing whose write landed is the session's though its answer was lost, whether the
-// store answers again at once or once the pairing is tried no more: its device is the
-// session's in the bridge that linked it, and so is the rule it named; the one before is
-// logged out there and then, and the stream says `connected` once. Catches a device logged
-// out as one that could not be saved, which was the store's session by then: the next start
-// had neither. Runs with TEST_POSTGRES_URL.
+// store answers again at once or once the pairing is tried no more, and whether the write
+// lands before its answer is lost, after, or once it is tried no more: its device is the
+// session's in the bridge that linked it, and so is the rule it named, whoever read the one
+// before meanwhile; the device before is logged out there and then, and the stream says
+// `connected` once. Catches a device logged out as one that could not be saved, which was
+// the store's session by then: the next start had neither. Runs with TEST_POSTGRES_URL.
 func TestAPairingThatLandedIsTheSessions(t *testing.T) {
 	if os.Getenv(testPostgresEnv) == "" {
 		t.Skip(testPostgresEnv + " is unset")
 	}
-	for what, away := range map[string]time.Duration{"at once": 0, "too late": 500 * time.Millisecond} {
+	const keeps, once = "insert into bridge_sessions", time.Millisecond
+	for what, how := range map[string]struct {
+		again []time.Duration
+		lost  func(*pooler)
+	}{
+		"answered at once":  {[]time.Duration{once}, func(p *pooler) { p.loses(keeps, 0) }},
+		"answered too late": {[]time.Duration{once}, func(p *pooler) { p.loses(keeps, 500*time.Millisecond) }},
+		"landing late":      {[]time.Duration{once}, func(p *pooler) { p.delays(keeps, 500*time.Millisecond) }},
+		"landing too late":  {[]time.Duration{}, func(p *pooler) { p.delays(keeps, 500*time.Millisecond) }},
+	} {
 		t.Run(what, func(t *testing.T) {
 			dsn, key := freshDatabase(t, os.Getenv(testPostgresEnv)), sessionKey{owner: "org", address: sealedNumber}
 			pairedSealed(t, dsn, nil, "org")
 			pooler := newPooler(t, dsn)
 			m, _ := startedBridge(t, pooler.dsn, nil, time.Hour)
-			m.ackedRetry = []time.Duration{time.Millisecond}
+			m.ackedRetry = how.again
 			asked, before := logsOut(m), m.Get(key).DeviceJID
 			if err := m.store.SaveFilter(context.Background(), key.String(), ruleOf(t, `{"revision":"before","mode":"all"}`), nil); err != nil {
 				t.Fatal(err)
@@ -424,9 +434,18 @@ func TestAPairingThatLandedIsTheSessions(t *testing.T) {
 			if !m.mayLink(session.Pending, *device) {
 				t.Fatal("a code scanned in time links no device")
 			}
-			pooler.loses("insert into bridge_sessions", away)
+			reading, enough := context.WithCancel(context.Background())
+			var readers sync.WaitGroup
+			readers.Go(func() {
+				for ; reading.Err() == nil; time.Sleep(5 * time.Millisecond) {
+					_, _ = m.store.Filter(reading, key.String())
+				}
+			})
+			how.lost(pooler)
 			m.handleEvent(session, &events.PairSuccess{ID: *device})
 			<-pooler.lost
+			enough()
+			readers.Wait()
 			m.unlinking.Wait()
 			if state := session.Pending.state(); state.Status != "paired" || m.Get(key) != session {
 				t.Errorf("the pairing is %+v, and the bridge holds %+v", state, m.Get(key))

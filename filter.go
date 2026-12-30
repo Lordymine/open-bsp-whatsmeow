@@ -502,6 +502,10 @@ func (c *filterCache) written(key string, rule *filterRule, err error) {
 		c.set(key, rule)
 		return
 	}
+	c.forget(key)
+}
+
+func (c *filterCache) forget(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.rules, key)
@@ -643,6 +647,14 @@ func (s *Store) ForgetFilter(ctx context.Context, key string) error {
 	_, err := s.DB.ExecContext(ctx, `delete from bridge_filters where session = $1`, key)
 	s.filters.written(key, nil, err)
 	return err
+}
+
+// rereadFilter has the next read of a session's rule ask the store for it: the write of its
+// pairing, which lands when it does, may have left another than the one cached.
+func (s *Store) rereadFilter(key string) {
+	s.filters.write.Lock()
+	defer s.filters.write.Unlock()
+	s.filters.forget(key)
 }
 
 // statusOf is a session's status with the revision of its rule.

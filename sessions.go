@@ -1376,6 +1376,7 @@ func (m *Manager) savePairing(ctx context.Context, mapping SessionMapping, repla
 		case unsaid == nil && unheld:
 			return err
 		case unsaid == nil:
+			m.store.rereadFilter(sessionKey{owner: mapping.OrganizationID, address: mapping.Address}.String())
 			return nil
 		case m.stopping.Load():
 			return errStopping
