@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -290,7 +291,9 @@ func between(t *testing.T, dsn string, join func(near, far net.Conn)) (through s
 			join(near, far)
 		}
 	}()
-	return fmt.Sprintf("postgres://%s@%s/%s?sslmode=disable", to.User, listener.Addr(), to.Database)
+	link := url.URL{Scheme: "postgres", User: url.UserPassword(to.User, to.Password), Host: listener.Addr().String(), Path: "/" + to.Database}
+	link.RawQuery = "sslmode=disable"
+	return link.String()
 }
 
 // The line between the process that holds the store and Postgres is cut, and neither hears
