@@ -1446,8 +1446,11 @@ it, is not owed again: WhatsApp's receipts, a group's notifications (its
 change, the account joining it, its picture), calls, the account's own view of
 its chats (app state) and its blocklist. A write of one that fails is
 tried again in the bridge, briefly; one still not written is reported by an
-`intake` gap naming its chat and how many lines were lost, never lost in
-silence.
+`intake` gap naming its chat and how many lines were lost. When it is the bridge's
+own copy of that view (`muted` and `archived` in `GET …/chats`, the names of
+contacts) the gap names no chat, and the copy says the old one until the next
+change. One loss has no gap: a sync of that view that fails as a whole. The bridge
+reads the view whole again, once an hour at most, and tells none of its changes.
 
 | | WhatsApp (whatsmeow) | Telegram (gotd) |
 |---|---|---|

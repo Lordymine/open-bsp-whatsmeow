@@ -17,6 +17,7 @@ import (
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
@@ -210,6 +211,111 @@ func TestATryAtAMessageHandledBeforeIsForgotten(t *testing.T) {
 	}
 	if ids := streamIDs(t, m.stream, session.key().String()); len(ids) != 1 {
 		t.Errorf("the stream has %v, want the message once", ids)
+	}
+}
+
+// What whatsmeow writes of the account's view, and its look for how far that is synced, is
+// tried again while the store refuses it, and done though the caller is gone meanwhile;
+// refused to the end it is said with one gap. Catches a mark whatsmeow only logged: the
+// chat list has the old one from then on, and nobody is told.
+func TestWhatTheLibraryKeepsOfTheViewIsTriedAgainAndSaid(t *testing.T) {
+	ctx := context.Background()
+	marks := func(t *testing.T, device *store.Device) types.LocalChatSettings {
+		settings, err := device.ChatSettings.GetChatSettings(ctx, anaJID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return settings
+	}
+	named := func(t *testing.T, device *store.Device) string {
+		contact, err := device.Contacts.GetContact(ctx, anaJID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return contact.FirstName + "/" + contact.FullName
+	}
+	for name, tc := range map[string]struct {
+		table string
+		do    func(context.Context, *store.Device) error
+		done  func(*testing.T, *store.Device) bool
+	}{
+		"muted": {"whatsmeow_chat_settings",
+			func(ctx context.Context, d *store.Device) error {
+				return d.ChatSettings.PutMutedUntil(ctx, anaJID, store.MutedForever)
+			},
+			func(t *testing.T, d *store.Device) bool { return marks(t, d).MutedUntil.Equal(store.MutedForever) }},
+		"pinned": {"whatsmeow_chat_settings",
+			func(ctx context.Context, d *store.Device) error { return d.ChatSettings.PutPinned(ctx, anaJID, true) },
+			func(t *testing.T, d *store.Device) bool { return marks(t, d).Pinned }},
+		"archived": {"whatsmeow_chat_settings",
+			func(ctx context.Context, d *store.Device) error { return d.ChatSettings.PutArchived(ctx, anaJID, true) },
+			func(t *testing.T, d *store.Device) bool { return marks(t, d).Archived }},
+		"a name": {"whatsmeow_contacts",
+			func(ctx context.Context, d *store.Device) error {
+				return d.Contacts.PutContactName(ctx, anaJID, "Ana", "Ana Paz")
+			},
+			func(t *testing.T, d *store.Device) bool { return named(t, d) == "Ana/Ana Paz" }},
+		"every name": {"whatsmeow_contacts",
+			func(ctx context.Context, d *store.Device) error {
+				return d.Contacts.PutAllContactNames(ctx, []store.ContactEntry{
+					{JID: anaJID, FirstName: "Anita", FullName: "Anita P"}, {JID: anaJID, FirstName: "Ana", FullName: "Ana Paz"}})
+			},
+			func(t *testing.T, d *store.Device) bool {
+				all, err := d.Contacts.GetAllContacts(ctx)
+				return err == nil && len(all) == 1 && named(t, d) == "Ana/Ana Paz" // the last name said, and nobody else's
+			}},
+		"the version": {"whatsmeow_app_state_version",
+			func(ctx context.Context, d *store.Device) error {
+				version, _, err := d.AppState.GetAppStateVersion(ctx, "regular")
+				if err == nil && version != 7 {
+					err = fmt.Errorf("synced to version %d", version)
+				}
+				return err
+			},
+			func(*testing.T, *store.Device) bool { return true }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, session, _ := libraryHarness(t)
+			log := newSaidLog()
+			m.log = log
+			m.ackedRetry = []time.Duration{50 * time.Millisecond, 50 * time.Millisecond, 50 * time.Millisecond}
+			device, key := session.Client.Store, session.key().String()
+			if err := device.AppState.PutAppStateVersion(ctx, "regular", 7, [128]byte{}); err != nil {
+				t.Fatal(err)
+			}
+			rename := func(from, to string) {
+				if _, err := m.store.DB.Exec(`alter table ` + from + ` rename to ` + to); err != nil {
+					t.Error(err)
+				}
+			}
+
+			rename(tc.table, "away")
+			err := tc.do(ctx, device)
+			rename("away", tc.table)
+			items := readStream(t, m.stream, key, "", 0)
+			if err == nil || len(items) != 1 {
+				t.Fatalf("refused to the end it answers %v, and %d items say so, want one", err, len(items))
+			}
+			gap := gapOf(t, items[0])
+			if _, chats := gap["chats"]; chats || gap["cause"] != gapIntake || gap["count"] != 1.0 {
+				t.Errorf("gap = %v, want one change lost at intake, in any chat", gap)
+			}
+
+			before := log.times("again in")
+			rename(tc.table, "away")
+			gone, leave := context.WithCancel(ctx)
+			asked := doing(func() { err = tc.do(gone, device) })
+			until(t, "it was refused", func() bool { return log.times("again in") > before })
+			leave()
+			rename("away", tc.table)
+			<-asked
+			if err != nil || !tc.done(t, device) {
+				t.Errorf("refused for a moment it is not done: %v", err)
+			}
+			if words := wordsOf(t, m.stream, key); len(words) != 1 {
+				t.Errorf("the stream says %v, a gap for what was done too", words)
+			}
+		})
 	}
 }
 

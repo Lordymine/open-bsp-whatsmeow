@@ -176,6 +176,9 @@ func (m *Manager) handle(session *Session, evt any) error {
 	case *unbuffered:
 		return fmt.Errorf("whatsmeow could not keep it: %w", v.err)
 
+	case *unmarked:
+		return v.again()
+
 	case *events.Receipt:
 		return m.handleReceipt(session, v)
 
