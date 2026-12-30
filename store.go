@@ -603,13 +603,11 @@ func (s *Store) SavePairing(ctx context.Context, m SessionMapping, replaced stri
 	if err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
+	err = tx.Commit()
 	if rule != nil || replaced == "" {
-		s.filters.set(key, rule)
+		s.filters.written(key, rule, err)
 	}
-	return nil
+	return err
 }
 
 func (s *Store) GetMapping(ctx context.Context, deviceJID string) (*SessionMapping, error) {
