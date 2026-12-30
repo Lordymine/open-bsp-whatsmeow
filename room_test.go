@@ -248,6 +248,7 @@ func TestEveryFileHasItsRoom(t *testing.T) {
 		"a picture read through the bridge": {readBudget.small, read("/people/5491100000200/picture")},
 		"a medium asked for":                {readBudget.small, read(kept(4, mediumSource{Kind: string(whatsmeow.MediaDocument)}))},
 		"a large medium asked for":          {readBudget.large, read(kept(SMALL_FILE+1, mediumSource{Kind: string(whatsmeow.MediaDocument)}))},
+		"a profile's picture asked for":     {readBudget.small, read(kept(0, mediumSource{Kind: sourceProfile, Peer: anaJID.String()}))},
 		"a history sync": {historyLane, func(t *testing.T) {
 			row := &pendingHistory{}
 			proto.Merge(&row.notif, historySyncEvent(t, "HS1", roomAt).Message.ProtocolMessage.HistorySyncNotification)

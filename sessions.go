@@ -399,8 +399,8 @@ type Manager struct {
 	// Whose turn it is to change which session a key names (turn).
 	turns sync.Map // sessionKey → *sync.Mutex
 
-	// How a profile and its picture are read (profiles.go), nil the session's own
-	// client, and how often, zero PROFILE_TICK.
+	// How a profile is read, and the picture contract 1's receiver is handed with it
+	// (profiles.go), nil the session's own client, and how often, zero PROFILE_TICK.
 	userInfo     func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error)
 	fetchPicture func(context.Context, *Session, types.JID) ([]byte, string, *room, error)
 	profileTick  time.Duration

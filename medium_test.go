@@ -24,7 +24,9 @@ import (
 	"unsafe"
 
 	"go.mau.fi/whatsmeow"
+	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/util/cbcutil"
 	"go.mau.fi/whatsmeow/util/hkdfutil"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -845,4 +847,65 @@ func TestAStoreOfV060(t *testing.T) {
 			t.Errorf("once its item is acknowledged: %d", resp.StatusCode)
 		}
 	})
+}
+
+// A profile's picture is asked of WhatsApp when its reader asks: the profile costs one call,
+// the picture's link and bytes nothing until then. One that was taken off or hidden, or that
+// WhatsApp refuses, is gone, a flood is a 429, and what clears by itself says so. Catches a
+// profile's reader that waits on a picture nobody will have again.
+func TestAProfilesPictureIsFetchedWhenItIsAskedFor(t *testing.T) {
+	var serve atomic.Int32 // the status its link answers
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if code := int(serve.Load()); code != http.StatusOK {
+			w.WriteHeader(code)
+			return
+		}
+		_, _ = w.Write([]byte("jpeg"))
+	}))
+	defer cdn.Close()
+	link := &types.ProfilePictureInfo{URL: cdn.URL + "/v/pic?" + signature, ID: "p1"}
+	refused := func(code int) error { return &whatsmeow.IQError{Code: code, RawNode: &waBinary.Node{Tag: "iq"}} }
+	for name, test := range map[string]struct {
+		info   *types.ProfilePictureInfo
+		err    error
+		link   int
+		asks   string
+		status int
+		says   string
+	}{
+		"there":                {info: link, status: http.StatusOK, says: "jpeg"},
+		"larger than is taken": {info: link, asks: "?max_bytes=3", status: http.StatusRequestEntityTooLarge, says: `"size":4`},
+		"taken off":            {err: whatsmeow.ErrProfilePictureNotSet, status: http.StatusNotFound, says: `"gone"`},
+		"hidden":               {err: whatsmeow.ErrProfilePictureUnauthorized, status: http.StatusNotFound, says: `"gone"`},
+		"refused":              {err: refused(400), status: http.StatusNotFound, says: `"gone"`},
+		"its link is dead":     {info: link, link: http.StatusForbidden, status: http.StatusNotFound, says: `"gone"`},
+		"flooded":              {err: refused(429), status: http.StatusTooManyRequests, says: `"rate_limited"`},
+		"WhatsApp failed":      {err: refused(500), status: http.StatusServiceUnavailable, says: `"upstream"`},
+		"WhatsApp was silent":  {err: whatsmeow.ErrIQTimedOut, status: http.StatusServiceUnavailable, says: `"upstream"`},
+		"its server failed":    {info: link, link: http.StatusBadGateway, status: http.StatusServiceUnavailable, says: `"upstream"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			serve.Store(int32(max(test.link, http.StatusOK)))
+			var asked []string
+			wire := &fakeWire{picture: func(jid types.JID, params *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error) {
+				asked = append(asked, fmt.Sprintf("%s %v", jid, params.Preview))
+				return test.info, test.err
+			}}
+			m, session, server, _ := readServer(t, wire)
+			uri := m.pictureOf(context.Background(), session, queuedPerson{address: anaJID.User, jid: anaJID}, "p1")
+			if len(asked) != 0 || !strings.HasPrefix(uri, "media/") {
+				t.Fatalf("the picture is %q, asked for with %v", uri, asked)
+			}
+			resp, data := getMedium(t, server, session, uri+test.asks)
+			if resp.StatusCode != test.status || !strings.Contains(string(data), test.says) || bytes.Contains(data, []byte(signature)) {
+				t.Errorf("answered %d %s, want %d %s", resp.StatusCode, data, test.status, test.says)
+			}
+			if len(asked) == 0 || asked[0] != anaJID.String()+" true" {
+				t.Errorf("WhatsApp was asked for %v, want ana's thumbnail", asked)
+			}
+			if test.status == http.StatusOK && (resp.Header.Get("Content-Type") != "image/jpeg" || !strings.Contains(resp.Header.Get("Content-Disposition"), anaJID.User+".jpg")) {
+				t.Errorf("its headers are %v", resp.Header)
+			}
+		})
+	}
 }

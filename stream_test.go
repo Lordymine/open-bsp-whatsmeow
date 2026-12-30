@@ -362,20 +362,14 @@ func TestAPullSessionsPictureComesWithEveryProfile(t *testing.T) {
 	m, session, _ := readingHarness(t)
 	m.stream = NewStream(m.store.DB, waLog.Noop)
 	session.deliverBy(delivery{receiver: m.stream})
-	fetched := 0
-	m.fetchPicture = func(context.Context, *Session, types.JID) ([]byte, string, *room, error) {
-		fetched++
-		return []byte("jpeg"), "image/jpeg", nil, nil
-	}
 	m.userInfo = func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error) {
 		return map[types.JID]types.UserInfo{anaJID: {PictureID: "p1"}}, nil
 	}
 	ana := queuedPerson{address: anaJID.User, jid: anaJID}
 	first, _ := m.postProfiles(context.Background(), session, []queuedPerson{ana})
 	again, _ := m.postProfiles(context.Background(), session, []queuedPerson{ana})
-	if fetched != 2 || !strings.HasPrefix(first[ana.address].Picture, "media/") ||
-		again[ana.address].Picture == first[ana.address].Picture {
-		t.Fatalf("pictures %q then %q, fetched %d", first[ana.address].Picture, again[ana.address].Picture, fetched)
+	if !strings.HasPrefix(first[ana.address].Picture, "media/") || again[ana.address].Picture == first[ana.address].Picture {
+		t.Fatalf("pictures %q then %q", first[ana.address].Picture, again[ana.address].Picture)
 	}
 	items := readStream(t, m.stream, session.key().String(), "", 0)
 	if len(items) != 2 || !bytes.Contains(items[1].Body, []byte(again[ana.address].Picture)) {

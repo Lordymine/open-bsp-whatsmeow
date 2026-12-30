@@ -58,14 +58,20 @@ const (
 // file under, sealed, and what opens it and tells that it is the one that was sent. It is
 // the part of the message that whatsmeow downloads by.
 type mediumSource struct {
-	// What WhatsApp's encryption calls the file's kind (whatsmeow.MediaType).
+	// What WhatsApp's encryption calls the file's kind (whatsmeow.MediaType), or
+	// sourceProfile.
 	Kind string `json:"kind"`
 	Path string `json:"path,omitempty"`
 	Key  []byte `json:"key,omitempty"`
 	// The file's hash, and the one it has sealed.
 	SHA256    []byte `json:"sha256,omitempty"`
 	EncSHA256 []byte `json:"enc_sha256,omitempty"`
+	// The person a profile picture is of, which is all it takes to ask for its link.
+	Peer string `json:"peer,omitempty"`
 }
+
+// sourceProfile is the kind of a person's picture.
+const sourceProfile = "profile"
 
 // sourceOf is where the file a message carries is.
 func sourceOf(file whatsmeow.DownloadableMessage) mediumSource {
@@ -353,6 +359,9 @@ func (m *Manager) mediumOf(session *Session, id string, media *inboundMedia) (ur
 // than most bytes is tooLarge, one there is no having is errGone, and any other error is
 // of the way to it, which may clear.
 func (m *Manager) readMedium(ctx context.Context, session *Session, medium *StreamMedium, most int64) ([]byte, *room, error) {
+	if medium.Source.Kind == sourceProfile {
+		return m.readProfilePicture(ctx, session, medium.Source.Peer, most)
+	}
 	touched := false
 	untouch := func() {
 		if touched {

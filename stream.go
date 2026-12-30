@@ -21,7 +21,6 @@ import (
 // to ask. Under contract 1's push it is the consumer itself (OpenBSP, aimed at the
 // base its pairing named), which is handed the files too.
 type Receiver interface {
-	UploadPicture(session *Session, name, mimeType string, data []byte) (string, error)
 	PostSessionEvent(event SessionEvent) error
 	// Base is what a relative media_url resolves against; "" when there is none.
 	Base() string
@@ -233,20 +232,6 @@ func (s *Stream) KeepMedium(session string, medium StreamMedium) (string, error)
 		id, session, plainText(medium.MimeType), plainText(medium.Name), medium.Size, string(source), time.Now().UnixMilli(),
 	); err != nil {
 		return "", fmt.Errorf("%w: %v", errStore, err)
-	}
-	return "media/" + id, nil
-}
-
-// UploadPicture keeps a profile picture's bytes, until the profile carrying its uri is
-// read, and answers the uri.
-func (s *Stream) UploadPicture(session *Session, name, mimeType string, data []byte) (string, error) {
-	id := randomID()
-	if _, err := s.db.Exec(`
-		insert into bridge_stream_media (id, address, mime_type, name, data, stored_at)
-		values ($1, $2, $3, $4, $5, $6)`,
-		id, session.key().String(), mimeType, name, data, time.Now().UnixMilli(),
-	); err != nil {
-		return "", err
 	}
 	return "media/" + id, nil
 }

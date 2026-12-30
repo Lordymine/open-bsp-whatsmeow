@@ -17,7 +17,7 @@ import (
 
 // A person's profile is what WhatsApp says of them beyond their messages: their
 // about text, a business's verified name and its level, their picture — its id,
-// and the picture itself, kept through the receiver's /media like any medium —
+// and the picture itself, handed over like any medium (pictureOf) —
 // their LID and how many devices they use. An account reads it the first time
 // it meets someone — their first message, or its own first one to them — again
 // when WhatsApp says their picture or about changed, and whenever a consumer
@@ -396,22 +396,60 @@ func (m *Manager) readOwnProfile(session *Session, changed bool) {
 // answers and after.
 var PICTURE_TIMEOUT = 30 * time.Second
 
-// pictureOf is a person's profile picture as the receiver keeps it: the one kept
-// already while WhatsApp names the same picture, else its thumbnail fetched and
-// stored through /media as a picture. Empty when they have none, or none this
-// account may see. A stream keeps a picture only until the profile carrying it
-// is acknowledged, so there it is fetched and handed over with every profile: the
-// one before is gone from the bridge, and its uri with it.
+// pictureOf names a person's profile picture to the session's consumer, "" when they have
+// none, or none this account may see. A stream's is a medium of the profile that carries
+// it, named anew with every one.
 func (m *Manager) pictureOf(ctx context.Context, session *Session, person queuedPerson, pictureID string) string {
 	if pictureID == "" {
 		return ""
 	}
-	how := session.delivery()
-	if !how.streamed() {
-		if keptID, kept, err := m.store.ProfilePicture(ctx, session.key().String(), person.address); err == nil &&
-			keptID == pictureID && kept != "" {
-			return kept
-		}
+	if openbsp, pushed := session.delivery().receiver.(*OpenBSP); pushed {
+		return m.carryPicture(ctx, session, openbsp, person, pictureID)
+	}
+	uri, err := m.stream.KeepMedium(session.key().String(), StreamMedium{
+		MimeType: "image/jpeg", Name: person.address + ".jpg",
+		Source: mediumSource{Kind: sourceProfile, Peer: person.jid.String()},
+	})
+	if err != nil {
+		m.log.Warnf("Keep where the picture of %s is for %s failed: %v", person.address, session.Address, err)
+		return ""
+	}
+	return uri
+}
+
+// readProfilePicture downloads the thumbnail of a person's picture, as it is by now, for
+// whoever asked for the medium that names it (readMedium). Nobody says its size before.
+func (m *Manager) readProfilePicture(ctx context.Context, session *Session, peer string, most int64) ([]byte, *room, error) {
+	info, err := m.askPicture(ctx, session, addressJID(peer), &whatsmeow.GetProfilePictureParams{Preview: true})
+	if code, refused := refusal(err); refused && code < http.StatusInternalServerError && !isFlood(err) {
+		return nil, nil, fmt.Errorf("%w: %v", errGone, err)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if info == nil || info.URL == "" && info.DirectPath == "" {
+		return nil, nil, fmt.Errorf("%w: it was taken off, or hidden from the account", errGone)
+	}
+	data, _, held, err := m.readPicture(ctx, session, info, readBudget)
+	switch size, why := int64(len(data)), noFile(err); {
+	case errors.Is(err, errOverLimit):
+		return nil, nil, tooLarge(PICTURE_MAX + 1)
+	case why != "":
+		return nil, nil, fmt.Errorf("%w: %s", errGone, why)
+	case size > most:
+		held.leave()
+		return nil, nil, tooLarge(size)
+	}
+	return data, held, err
+}
+
+// carryPicture hands a person's picture to contract 1's receiver, and answers its uri: the
+// one it was handed already while WhatsApp names the same picture, else that of its
+// thumbnail, fetched and stored through /media as a picture.
+func (m *Manager) carryPicture(ctx context.Context, session *Session, receiver *OpenBSP, person queuedPerson, pictureID string) string {
+	if keptID, kept, err := m.store.ProfilePicture(ctx, session.key().String(), person.address); err == nil &&
+		keptID == pictureID && kept != "" {
+		return kept
 	}
 	fetch := m.fetchPicture
 	if fetch == nil {
@@ -426,7 +464,7 @@ func (m *Manager) pictureOf(ctx context.Context, session *Session, person queued
 	if len(data) == 0 {
 		return ""
 	}
-	uri, err := how.receiver.UploadPicture(session, person.address+".jpg", mime, data)
+	uri, err := receiver.UploadPicture(session, person.address+".jpg", mime, data)
 	if err != nil {
 		m.log.Warnf("Store picture of %s for %s failed: %v", person.address, session.Address, err)
 		return ""
@@ -461,7 +499,7 @@ func (m *Manager) readPicture(ctx context.Context, session *Session, info *types
 		read: func(ctx context.Context) ([]byte, error) {
 			return m.wireOf(session).DownloadMediaWithOnlyPath(ctx, info.DirectPath)
 		},
-		touch: func() error { return nil }, // no try is counted: whoever asked asks again
+		touch: func() error { return nil }, // no try is counted: no picture is large enough to stop the process
 		let:   func() {},
 	}.run(ctx)
 	if err != nil {
@@ -498,7 +536,7 @@ func downloadPicture(ctx context.Context, link string, budget *budget) (data []b
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", nil, fmt.Errorf("picture responded %d", resp.StatusCode)
+		return nil, "", nil, whatsmeow.DownloadHTTPError{Response: resp}
 	}
 	late.Stop() // the wait for room is not the server's
 	if held, err = holdAnswer(ctx, budget, resp, PICTURE_MAX); err != nil {
@@ -509,7 +547,7 @@ func downloadPicture(ctx context.Context, link string, budget *budget) (data []b
 		return nil, "", held, err
 	}
 	if len(data) > PICTURE_MAX {
-		return nil, "", held, fmt.Errorf("a picture of more than the %d bytes read of one", PICTURE_MAX)
+		return nil, "", held, fmt.Errorf("a picture of more than the %d bytes read of one: %w", PICTURE_MAX, errOverLimit)
 	}
 	if mime = resp.Header.Get("Content-Type"); mime == "" {
 		mime = "image/jpeg"
