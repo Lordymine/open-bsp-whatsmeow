@@ -93,7 +93,7 @@ func (s *Store) Unheld(ctx context.Context) (map[string]string, error) {
 
 // endUnheld logs out a device an earlier process left to be, once it is connected, unless
 // a session was saved for it meanwhile. One whose keys do not open is left to the next
-// start. An error is the store's.
+// start. An error ends this one (keyring.open).
 func (m *Manager) endUnheld(ctx context.Context, device *store.Device, owner string) error {
 	switch err := m.store.keys.open(ctx, device, owner); {
 	case errors.Is(err, errKeysUnavailable):

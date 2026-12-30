@@ -175,14 +175,16 @@ it names among it, are not sealed: they rely on the disk's own encryption.
   identity.
 - `file`: AES-256-GCM under the key in `SEALER_KEY_FILE`.
 - **Turned on for a store that has sessions,** the next start seals the keys it
-  finds.
+  finds. Those the sealer fails to seal stay in the clear, working, until the
+  start after. A database that fails to keep what was sealed ends the start, and
+  the next one goes on from what it finds.
 - **Keys that do not open are never used.** A session whose keys the sealer
   cannot open (the key file missing, the KMS refusing, `SEALER` removed while
-  keys are sealed) is not connected: its state is `locked`, its consumer hears
-  `disconnected` with `cause: "keys_unavailable"` once, its calls that need
-  the keys answer `503 keys_unavailable` (its stream, rule and window work as
-  ever), and the bridge tries again every 5 minutes. It is never logged out,
-  and its keys are never replaced.
+  keys are sealed), or the database cannot read, is not connected: its state is
+  `locked`, its consumer hears `disconnected` with `cause: "keys_unavailable"`
+  once, its calls that need the keys answer `503 keys_unavailable` (its stream,
+  rule and window work as ever), and the bridge tries again every 5 minutes. It
+  is never logged out, and its keys are never replaced. The other sessions go on.
 - **To remove a sealer,** stop the bridge, run `bridge unseal` (the binary's
   one subcommand) with the same `DATABASE_URL` and `SEALER*`, which writes the
   keys back in the clear, then start without `SEALER`. It exits 1, and keeps
@@ -412,10 +414,9 @@ number is paired again, and v0.5.0 takes the store up again later. Meanwhile:
   answer `409 ambiguous_session` for it; contract 2's `<address>@<owner>` names
   either.
 - **To seal an existing store,** set `SEALER` and its key and restart: the
-  start seals the keys of every session it finds, and dials them as before. A
-  seal that fails leaves those keys in the clear, working, until the next
-  start. From then on the sessions need the key: keep it, off the store's
-  disk. Without it they are locked, never lost ([Sealing](#sealing)).
+  start seals the keys of every session it finds, and dials them as before.
+  From then on the sessions need the key: keep it, off the store's disk.
+  Without it they are locked, never lost ([Sealing](#sealing)).
 
 ## Going back from v0.4.1 to v0.4.0
 
@@ -529,10 +530,10 @@ container before it again, and one that has no sealer finds every session locked
    sudo /opt/whatsmeow/deploy v0.5.0
    ```
 
-   The log says `Sealed the keys of` once for each session. One it could not seal works
-   in the clear, and the next start tries again. Once all are sealed, remove the
-   container set aside, which would find them locked: `sudo docker rm
-   whatsmeow-bridge-clear`.
+   The log says `Sealed the keys of` once for each session. One the sealer fails at works
+   in the clear, and the next start tries again; when it is the database that fails, the
+   start ends. Once all are sealed, remove the container set aside, which would find them
+   locked: `sudo docker rm whatsmeow-bridge-clear`.
 
 To go back, or when that start failed, in the middle of sealing too: with the bridge
 stopped, write the keys back in the clear, take the two settings out, and start the

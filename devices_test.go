@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -332,32 +333,145 @@ func testLockedAndKeptIntact(t *testing.T, newStore func() string) {
 	}
 }
 
-// A start that the store does not let read a device's sealed keys ends, as for any other
-// answer it is owed, whether a session has the device or it is to be logged out. Catches a
-// session locked for KEYS_RETRY, and its consumer told so, though its keys are in order.
-func TestAStartThatDoesNotReadSealedKeysEnds(t *testing.T) {
-	for what, store := range map[string][]string{
-		"a session's": nil,
-		"one to log out": {
-			`delete from bridge_sessions`,
-			`insert into bridge_unheld (device_jid, owner) select jid, 'org' from whatsmeow_device`,
-		},
+// A device whose sealed copy the store does not read, as one on a damaged page, or does not
+// have, costs the start that device alone, whether a session has it or it is to be logged
+// out: the session is locked, and opens once its copy is read, and the others are dialled.
+// Catches one bad row that ends every start, and keeps every account away.
+func TestASealedCopyThatIsNotReadHoldsUpItsDeviceAlone(t *testing.T) {
+	eachEngine(t, testSealedCopyNotRead)
+}
+
+func testSealedCopyNotRead(t *testing.T, newStore func() string) {
+	const missing = `delete from bridge_sealed_keys where jid like '` + sealedNumber + `%'`
+	for _, tc := range []struct{ name, copy, device string }{
+		{"a session's, not read", "", ""},
+		{"a session's, missing", missing, ""},
+		{"one to log out, not read", "", "to log out"},
+		{"one to log out, missing", missing, "to log out"},
 	} {
-		path, sealer := filepath.Join(t.TempDir(), "bridge.db"), &fileSealer{path: writeKey(t, t.TempDir(), "a")}
-		pairedSealed(t, path, sealer, "org")
-		st := openStore(t, path)
-		st.UseSealer(sealer)
-		for _, statement := range append(store, `alter table bridge_sealed_keys rename to bridge_sealed_keys_away`) {
-			if _, err := st.DB.Exec(statement); err != nil {
-				t.Fatal(err)
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			path, sealer := newStore(), &fileSealer{path: writeKey(t, t.TempDir(), "a")}
+			pairedSealed(t, path, sealer, "org")
+			var st *Store
+			exec := func(statements ...string) {
+				t.Helper()
+				for _, statement := range statements {
+					if _, err := st.DB.Exec(statement); err != nil {
+						t.Fatalf("%s: %v", statement, err)
+					}
+				}
 			}
-		}
-		m := NewManager(st, NewOpenBSP(&Config{BridgeToken: "t"}), waLog.Noop)
-		t.Cleanup(m.outbox.Close)
-		if err := m.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "reading the sealed keys") {
-			t.Errorf("the device is %s: a start that does not read its keys says %v", what, err)
-		}
+			m, dials := startedBridge(t, path, sealer, time.Hour, func(m *Manager) {
+				st = m.store
+				other := st.NewDevice("org")
+				pairedAs(other, 1)
+				other.ID.User = "5491100000101"
+				if err := other.Save(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.SaveMapping(ctx, SessionMapping{DeviceJID: other.ID.String(), OrganizationID: "org",
+					Address: other.ID.User, Delivery: deliveryPull}); err != nil {
+					t.Fatal(err)
+				}
+				if tc.device != "" {
+					exec(`delete from bridge_sessions where address = '`+sealedNumber+`'`,
+						`insert into bridge_unheld (device_jid, owner)
+							select jid, 'org' from whatsmeow_device where jid like '`+sealedNumber+`%'`)
+				}
+				if tc.copy != "" {
+					exec(tc.copy)
+					return
+				}
+				fails := `json(jid)`
+				if strings.HasPrefix(path, "postgres") {
+					fails = `decode(jid, 'hex')`
+				}
+				exec(`alter table bridge_sealed_keys rename to bridge_sealed_keys_away`,
+					`create view bridge_sealed_keys as select jid, case when jid like '`+sealedNumber+`%' then `+fails+
+						` else sealed end as sealed from bridge_sealed_keys_away`)
+			})
+
+			if other := m.Get(sessionKey{owner: "org", address: "5491100000101"}); other == nil || other.locked.Load() || dials.Load() != 1 {
+				t.Errorf("the other session is not dialled: %d dials", dials.Load())
+			}
+			session := m.Get(sessionKey{owner: "org", address: sealedNumber})
+			if tc.device != "" {
+				if n := len(rows(t, m, "bridge_unheld")); session != nil || n != 1 {
+					t.Errorf("%d devices are left to log out, and the session is %v", n, session)
+				}
+				return
+			}
+			if session == nil || !session.locked.Load() {
+				t.Fatal("the session is not locked")
+			}
+			if tc.copy != "" {
+				return
+			}
+			exec(`drop view bridge_sealed_keys`, `alter table bridge_sealed_keys_away rename to bridge_sealed_keys`)
+			if err := m.unlockKeys(ctx, session); err != nil {
+				t.Errorf("its copy is read, and it stays locked: %v", err)
+			}
+		})
 	}
+}
+
+// Keys a start finds in the clear, and does not seal, stay there and work, when it is not
+// the store that failed: the sealer does not answer, or the row changed meanwhile and holds
+// other keys than the copy was made of, which is not kept. The next start seals what it
+// finds. Catches a start that ends for its KMS, and a device taken for sealed whose row is
+// in the clear.
+func TestKeysAStartDoesNotSealStayInTheClearAndWork(t *testing.T) {
+	eachEngine(t, testKeysNotSealed)
+}
+
+func testKeysNotSealed(t *testing.T, newStore func() string) {
+	for _, changes := range []bool{false, true} {
+		t.Run(map[bool]string{false: "the sealer fails", true: "the row changes"}[changes], func(t *testing.T) {
+			path, sealer := newStore(), &fileSealer{path: writeKey(t, t.TempDir(), "a")}
+			want := clearStore(t, path)
+			var m *Manager
+			m, dials := startedBridge(t, path, sealingWith{sealer, func() error {
+				if !changes {
+					return errors.New("the sealer does not answer")
+				}
+				if _, err := m.store.DB.Exec(`update whatsmeow_device set noise_key = $1`, bytes.Repeat([]byte{9}, 32)); err != nil {
+					t.Error(err)
+				}
+				want = deviceState(t, m)
+				return nil
+			}}, time.Hour, func(starting *Manager) { m = starting })
+			session := m.Get(sessionKey{owner: "org", address: sealedNumber})
+			if session == nil || session.locked.Load() || dials.Load() != 1 {
+				t.Fatal("the session is not dialled")
+			}
+			if err := session.Client.Store.Save(context.Background()); err != nil {
+				t.Errorf("Save: %v", err)
+			}
+			if got := deviceState(t, m); !reflect.DeepEqual(got, want) {
+				t.Errorf("the store is not as it was:\nbefore %v\nafter  %v", want, got)
+			}
+			m.store.DB.Close()
+
+			m, _ = startedBridge(t, path, sealer, time.Hour)
+			if devices, err := m.store.Container.GetAllDevices(context.Background()); err != nil || len(devices) != 1 || !holdsPlaceholders(devices[0]) {
+				t.Errorf("the next start does not seal it: %v", err)
+			}
+		})
+	}
+}
+
+// sealingWith is a sealer that has first run before each seal, and fails when it does.
+type sealingWith struct {
+	Sealer
+	first func() error
+}
+
+func (s sealingWith) Seal(ctx context.Context, plaintext, aad []byte) ([]byte, error) {
+	if err := s.first(); err != nil {
+		return nil, err
+	}
+	return s.Sealer.Seal(ctx, plaintext, aad)
 }
 
 // A locked session is tried again on the retry's clock: once the key file is
