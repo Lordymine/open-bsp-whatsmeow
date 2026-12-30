@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -386,11 +387,98 @@ func TestAStopWaitsForALogout(t *testing.T) {
 			}
 		}
 		session := &Session{Client: newClient(device, waLog.Noop), OrganizationID: "org", how: delivery{receiver: m.stream}}
+		if err := markUnheldOn(context.Background(), m.store.DB, device.ID.String(), "org"); err != nil { // as mayLink does
+			t.Fatal(err)
+		}
 		m.handleEvent(session, &events.PairSuccess{ID: *device.ID})
 		m.Stop()
 		if left := rows(t, m, "whatsmeow_device"); len(left) != 1 || left[0][0] != stays {
 			t.Errorf("saved %v: a stop leaves %d devices, want %s alone", saved, len(left), stays)
 		}
+	}
+}
+
+// A pairing whose write landed is the session's though its answer was lost, whether the
+// store answers again at once or once the pairing is tried no more: its device is the
+// session's in the bridge that linked it, and so is the rule it named; the one before is
+// logged out there and then, and the stream says `connected` once. Catches a device logged
+// out as one that could not be saved, which was the store's session by then: the next start
+// had neither. Runs with TEST_POSTGRES_URL.
+func TestAPairingThatLandedIsTheSessions(t *testing.T) {
+	if os.Getenv(testPostgresEnv) == "" {
+		t.Skip(testPostgresEnv + " is unset")
+	}
+	for what, away := range map[string]time.Duration{"at once": 0, "too late": 500 * time.Millisecond} {
+		t.Run(what, func(t *testing.T) {
+			dsn, key := freshDatabase(t, os.Getenv(testPostgresEnv)), sessionKey{owner: "org", address: sealedNumber}
+			pairedSealed(t, dsn, nil, "org")
+			pooler := newPooler(t, dsn)
+			m, _ := startedBridge(t, pooler.dsn, nil, time.Hour)
+			m.ackedRetry = []time.Duration{time.Millisecond}
+			asked, before := logsOut(m), m.Get(key).DeviceJID
+			if err := m.store.SaveFilter(context.Background(), key.String(), ruleOf(t, `{"revision":"before","mode":"all"}`), nil); err != nil {
+				t.Fatal(err)
+			}
+			session := sealedPairing(t, m, "org", 2, ruleOf(t, `{"revision":"named","mode":"none"}`))
+			device := session.Client.Store.ID
+			if !m.mayLink(session.Pending, *device) {
+				t.Fatal("a code scanned in time links no device")
+			}
+			pooler.loses("insert into bridge_sessions", away)
+			m.handleEvent(session, &events.PairSuccess{ID: *device})
+			<-pooler.lost
+			m.unlinking.Wait()
+			if state := session.Pending.state(); state.Status != "paired" || m.Get(key) != session {
+				t.Errorf("the pairing is %+v, and the bridge holds %+v", state, m.Get(key))
+			}
+			if rule, err := m.store.Filter(context.Background(), key.String()); err != nil || rule == nil || rule.Revision != "named" {
+				t.Errorf("the session is judged by %+v (%v), want the rule the pairing named", rule, err)
+			}
+			if got := asked(); !reflect.DeepEqual(got, []string{before}) {
+				t.Errorf("logged out %v, want %s alone", got, before)
+			}
+			if got := wordsOf(t, m.stream, key.String()); !reflect.DeepEqual(got, []string{"connected/org"}) {
+				t.Errorf("the stream says %v, want connected once", got)
+			}
+			next, _ := startedBridge(t, dsn, nil, time.Hour)
+			if again := next.Get(key); again == nil || again.DeviceJID != device.String() {
+				t.Errorf("the next start holds %+v, want the device %s", again, device)
+			}
+		})
+	}
+}
+
+// A bridge that stops before the store says whether it has a pairing leaves its device to
+// the next start, which goes by what it finds: a session, or a device to log out. Catches
+// a stop that waits for the store, and one that logs out a device it may have the session
+// of.
+func TestAStopLeavesAPairingTheStoreSaysNothingOf(t *testing.T) {
+	m, _ := pullHarness(t)
+	m.ackedRetry = []time.Duration{}
+	asked := logsOut(m)
+	session := sealedPairing(t, m, "org", 2, nil)
+	if !m.mayLink(session.Pending, *session.Client.Store.ID) {
+		t.Fatal("a code scanned in time links no device")
+	}
+	if _, err := m.store.DB.Exec(`alter table bridge_unheld rename to bridge_unheld_away`); err != nil {
+		t.Fatal(err)
+	}
+	var paired sync.WaitGroup
+	paired.Go(func() { m.handleEvent(session, &events.PairSuccess{ID: *session.Client.Store.ID}) })
+	time.Sleep(50 * time.Millisecond)
+	if state := session.Pending.state(); state.Status != "pending" {
+		t.Errorf("while the store does not say, the pairing is %+v", state)
+	}
+	m.Stop()
+	paired.Wait()
+	if got := asked(); len(got) != 0 {
+		t.Errorf("logged out %v, which the store may have the session of", got)
+	}
+	if _, err := m.store.DB.Exec(`alter table bridge_unheld_away rename to bridge_unheld`); err != nil {
+		t.Fatal(err)
+	}
+	if left := rows(t, m, "bridge_unheld"); len(left) != 1 {
+		t.Errorf("the next start is left %d devices to log out, want the one", len(left))
 	}
 }
 

@@ -1280,8 +1280,12 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 		mapping.Delivery = deliveryPull
 	}
 	if err := m.savePairing(ctx, mapping, replaced, session.firstRule); err != nil {
-		m.log.Errorf("Save the pairing of %s for %s failed, unlinking it: %v", ownJID, key, err)
 		session.retired.Store(true) // nothing it hears from here on is a session's
+		if errors.Is(err, errStopping) {
+			m.log.Warnf("Whether the pairing of %s for %s is saved is for the next start to tell: %v", ownJID, key, err)
+			return
+		}
+		m.log.Errorf("Save the pairing of %s for %s failed, unlinking it: %v", ownJID, key, err)
 		m.unlinking.Go(func() { m.unlink(session) })
 		m.linkEnded(session)
 		if session.Pending != nil {
@@ -1341,8 +1345,16 @@ func (m *Manager) turn(key sessionKey) (done func()) {
 	return held.Unlock
 }
 
+// SAVED_ASK is how often the store is asked whether it has a pairing it may have saved.
+const SAVED_ASK = time.Second
+
 // savePairing is Store.SavePairing, tried again briefly (ACKED_RETRY) when the
 // store refuses it: WhatsApp has linked the device and says so once.
+//
+// A try that failed may have landed too, its answer lost, and is not guessed at: logged
+// out, the device would be the store's session all the same, and the one it replaced is
+// the store's no more. So the store is asked until it says, or the bridge stops:
+// errStopping, and the next start goes by what it finds.
 func (m *Manager) savePairing(ctx context.Context, mapping SessionMapping, replaced string, rule *filterRule) error {
 	waits := ACKED_RETRY
 	if m.ackedRetry != nil {
@@ -1357,7 +1369,20 @@ func (m *Manager) savePairing(ctx context.Context, mapping SessionMapping, repla
 		time.Sleep(wait)
 		err = m.store.SavePairing(ctx, mapping, replaced, rule)
 	}
-	return err
+	for err != nil {
+		unheld, unsaid := m.store.takeUnheld(ctx, mapping.DeviceJID)
+		switch {
+		case unsaid == nil && unheld:
+			return err
+		case unsaid == nil:
+			return nil
+		case m.stopping.Load():
+			return errStopping
+		}
+		m.log.Warnf("Whether the pairing of %s is saved is not known, asking again in %s: %v", mapping.DeviceJID, SAVED_ASK, unsaid)
+		time.Sleep(SAVED_ASK)
+	}
+	return nil
 }
 
 // UNLINK_WAIT is how long a device no session holds is given to connect, and then to log
