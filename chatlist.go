@@ -261,7 +261,7 @@ func chatOf(w http.ResponseWriter, r *http.Request, session *Session) (string, t
 		jid = parsed.ToNonAD()
 	}
 	if jid.IsEmpty() {
-		apiError(w, r, http.StatusBadRequest, "", fmt.Sprintf("%q is no chat: digits, <lid>@lid, <id>@g.us, <id>@newsletter or <id>@broadcast", raw), nil)
+		apiError(w, r, http.StatusBadRequest, "", fmt.Sprintf("%q is no chat: digits, or <id>@<server> as its items write it", raw), nil)
 		return "", jid, 0, false
 	}
 	address, kind, ok := seenAddress(session, jid, types.JID{})

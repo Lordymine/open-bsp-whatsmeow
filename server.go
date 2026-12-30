@@ -495,7 +495,7 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, session *Session, 
 		}
 
 		answer := map[string]any{
-			"external_id": externalID(session.Address, canonicalUser(session, chat, types.JID{}), session.Address, resp.ID),
+			"external_id": externalID(session.Address, chatSegment(session, types.MessageSource{Chat: chat}), session.Address, resp.ID),
 			"status":      "sent",
 		}
 		// WhatsApp's time for it, said here alone: it does not come back (handle).
@@ -606,7 +606,7 @@ func buildContact(session *Session, chat types.JID, req dispatchRequest) (string
 		return "", http.StatusUnprocessableEntity, fmt.Errorf("contact dispatch carries no contact")
 	}
 	if chat.Server != types.DefaultUserServer && chat.Server != types.HiddenUserServer {
-		return "", http.StatusUnprocessableEntity, fmt.Errorf("%s is not a person — only a direct chat has an address-book entry", chat)
+		return "", http.StatusUnprocessableEntity, fmt.Errorf("%s has no address-book entry — only a phone number or a LID has one", chat)
 	}
 	if req.Contact.Remove {
 		return "", 0, nil
@@ -1190,8 +1190,8 @@ func buildRevoke(
 }
 
 func dispatchChatJID(req dispatchRequest) (types.JID, error) {
-	// conversation_address is the chat: a full JID for groups and LID-only
-	// peers (contains "@"), the peer's number for every other direct chat.
+	// conversation_address is the chat: bare digits are a phone number, and any
+	// other chat is its JID (contains "@").
 	if addr := req.Record.ConversationAddress; addr != "" {
 		if strings.Contains(addr, "@") {
 			return types.ParseJID(addr)
@@ -1213,8 +1213,8 @@ func dispatchChatJID(req dispatchRequest) (types.JID, error) {
 // Brazilian mobile with the 9 an older user goes without. A number WhatsApp has
 // answered for has its LID on file; any other is asked, the answer files the
 // LID under WhatsApp's number, and the session keeps that number beside the
-// written one, so each number is asked once. Groups and LID chats are
-// WhatsApp's own addresses and pass.
+// written one, so each number is asked once. A chat with its server is one of
+// WhatsApp's own addresses, and passes.
 func resolveChat(ctx context.Context, session *Session, chat types.JID) (types.JID, bool, error) {
 	return resolveChatBy(ctx, session, chat, session.Client.IsOnWhatsApp)
 }

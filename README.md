@@ -790,12 +790,14 @@ Parity notes vs the `whatsapp` (Cloud API) service:
   attachments. History rows always carry explicit final statuses — never
   `pending`, which is OpenBSP's automation gate. A message's reactions come
   with it, each its own row as live.
-- A LID-only peer — one the store has no phone mapping for — is addressed as
-  its full JID, `<lid>@lid`, wherever an address is canonical digits otherwise
-  (conversation_address, sender_address, mentions, members, external id
-  segments). Bare digits are always a phone number; a dispatch to `<lid>@lid`
-  goes to the LID. Once the mapping is known the same person reads as their
-  phone number, which is a different address.
+- Bare digits are a phone number and nothing else. Whoever has no known number
+  is addressed as their full JID wherever an address is canonical digits
+  otherwise (conversation_address, sender_address, mentions, members, external
+  id segments): a LID-only peer — one the store has no phone mapping for — as
+  `<lid>@lid`, one of WhatsApp's own assistants as `<id>@bot`. A dispatch to
+  such an address goes to it, and WhatsApp is not asked whether it is a number
+  on it. Once a LID's mapping is known the same person reads as their phone
+  number, which is a different address.
 
 Also working: group subjects → conversation names (on first sight and on
 renames), history sync import (messages + pushnames, chunked; a pairing asks

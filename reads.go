@@ -57,7 +57,7 @@ func callFailed(w http.ResponseWriter, r *http.Request, err error) {
 var errUnknownPeer = errors.New("unknown peer")
 
 // peerRef is a person as a path names them: the account itself, a phone number
-// (+E.164 or its digits), or a LID.
+// (+E.164 or its digits), or an address with its server, as items carry it.
 type peerRef struct {
 	self bool
 	jid  types.JID
@@ -72,14 +72,11 @@ func parsePeer(raw string) (peerRef, string, error) {
 	case strings.HasPrefix(raw, "@"):
 		return peerRef{}, "people.kinds", fmt.Errorf("%s: WhatsApp has no handles, name a person by number or LID", raw)
 	}
-	if number, ok := phoneNumber(raw); ok {
-		return peerRef{jid: types.NewJID(number, types.DefaultUserServer)}, "", nil
+	// a person is named as the direct chat with them is
+	if jid, ok := pathChat(raw); ok && !chatByJID(types.MessageSource{Chat: jid}) {
+		return peerRef{jid: jid}, "", nil
 	}
-	if jid, err := types.ParseJID(raw); err == nil && jid.User != "" &&
-		(jid.Server == types.HiddenUserServer || jid.Server == types.DefaultUserServer) {
-		return peerRef{jid: jid.ToNonAD()}, "", nil
-	}
-	return peerRef{}, "", fmt.Errorf("%q is no person: +<E.164>, digits, <lid>@lid or self", raw)
+	return peerRef{}, "", fmt.Errorf("%q is no person: +<E.164>, digits, <id>@<server> as items write it, or self", raw)
 }
 
 // peerOf reads {peer}, or writes the refusal.
@@ -104,12 +101,8 @@ func (m *Manager) resolvePeer(
 	switch {
 	case peer.self:
 		return session.Address, types.NewJID(session.Address, types.DefaultUserServer), true, nil
-	case peer.jid.Server == types.HiddenUserServer:
-		address := peer.jid.String()
-		if session.Client != nil {
-			address = canonicalUser(session, peer.jid, types.JID{})
-		}
-		return address, peer.jid, true, nil
+	case peer.jid.Server != types.DefaultUserServer:
+		return canonicalUser(session, peer.jid, types.JID{}), peer.jid, true, nil
 	}
 	named, known, err := resolveChatBy(ctx, session, peer.jid, ask)
 	if err != nil {

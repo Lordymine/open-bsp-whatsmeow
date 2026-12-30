@@ -114,7 +114,7 @@ func (m *Manager) meet(session *Session, jid, alt types.JID) {
 		return
 	}
 	queue.met[address] = true
-	m.enqueue(session, queuedPerson{address: address, jid: jid.ToNonAD()})
+	m.enqueue(session, queuedPerson{address: address, jid: plainJID(jid)})
 }
 
 // metHere answers whether the account met the person in this process: in a chat
@@ -310,8 +310,16 @@ func (m *Manager) postProfiles(ctx context.Context, session *Session, people []q
 	return profiles, nil
 }
 
-// readUserInfo asks WhatsApp what it says of people.
+// readUserInfo asks WhatsApp what it says of people. It can be asked of a number and
+// of a LID; whatsmeow fails the whole read for anybody else in it, so of them it says
+// nothing here, and the others are read.
 func (m *Manager) readUserInfo(ctx context.Context, session *Session, jids []types.JID) (map[types.JID]types.UserInfo, error) {
+	jids = slices.DeleteFunc(slices.Clone(jids), func(jid types.JID) bool {
+		return jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer
+	})
+	if len(jids) == 0 {
+		return nil, nil
+	}
 	if m.userInfo != nil {
 		return m.userInfo(ctx, session, jids)
 	}

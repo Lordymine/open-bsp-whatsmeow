@@ -106,7 +106,7 @@ func (r *filterRule) accept() error {
 	for list, refs := range map[string][]string{"watch": r.Watch, "ignore": r.Ignore} {
 		for _, ref := range refs {
 			if _, ok := pathChat(chatKey(ref)); !ok && chatKey(ref) != selfChat {
-				return fmt.Errorf("%w: %q in %s names no chat, as items and GET /chats write it: a number, <lid>@lid, <id>@g.us, <id>@newsletter or <id>@broadcast, or self", errInvalidRule, ref, list)
+				return fmt.Errorf("%w: %q in %s names no chat, as items and GET /chats write it: a number, <id>@<server>, one of WhatsApp's, or self", errInvalidRule, ref, list)
 			}
 		}
 	}
@@ -120,7 +120,8 @@ const selfChat = "self"
 // chatKey is the one spelling a chat reference is matched under, however it was
 // written: a number as bare digits (`+5491100000200` and
 // `5491100000200@s.whatsapp.net` are the same chat), any other chat as its JID
-// without a device (`<lid>@lid`, `<id>@g.us`, `<id>@newsletter`, `<id>@broadcast`).
+// without a device (`<lid>@lid`, `<id>@bot`, `<id>@g.us`, `<id>@newsletter`,
+// `<id>@broadcast`).
 func chatKey(ref string) string {
 	ref = strings.TrimSpace(ref)
 	if !strings.Contains(ref, "@") {
@@ -133,10 +134,11 @@ func chatKey(ref string) string {
 	return jidKey(jid)
 }
 
+// jidKey is chatKey of a JID: the address it has as it stands, a LID's number not
+// looked for (canonicalUser).
 func jidKey(jid types.JID) string {
-	jid = jid.ToNonAD()
-	switch jid.Server {
-	case types.DefaultUserServer, types.LegacyUserServer:
+	jid = plainJID(jid)
+	if jid.Server == types.DefaultUserServer {
 		return jid.User
 	}
 	return jid.String()
@@ -151,6 +153,26 @@ const (
 	chatChannel
 	chatList // a broadcast list
 )
+
+// chatServers is every server of WhatsApp's a chat is filed under (plainJID), and
+// what a chat there is.
+var chatServers = map[string]chatKind{
+	types.DefaultUserServer: chatDirect,
+	types.HiddenUserServer:  chatDirect,
+	types.BotServer:         chatDirect,
+	types.MessengerServer:   chatDirect,
+	types.InteropServer:     chatDirect,
+	types.GroupServer:       chatGroup,
+	types.NewsletterServer:  chatChannel,
+	types.BroadcastServer:   chatList,
+}
+
+// kindOfChat is what the chat a JID names is; ok is false for what is no chat:
+// Status, a server with nobody on it, a server that is none of WhatsApp's.
+func kindOfChat(jid types.JID) (kind chatKind, ok bool) {
+	kind, ok = chatServers[jid.Server]
+	return kind, ok && jid.User != "" && jid != types.StatusBroadcastJID
+}
 
 // itemLine is the kind of item judged, which decides how much of the rule it meets.
 type itemLine uint8
@@ -247,16 +269,12 @@ func names(list map[string]bool, refs []string) bool {
 // memory. An error is the LID map's: judged without it, a watch on the chat's other
 // spelling would miss.
 func (s *Session) filterChat(chat, alt types.JID, line itemLine) (filterItem, error) {
-	chat = chat.ToNonAD()
+	chat = plainJID(chat)
 	item := filterItem{line: line}
+	item.kind, _ = kindOfChat(chat)
 	switch chat.Server {
 	case types.GroupServer:
-		item.kind = chatGroup
 		item.members = s.groupSize(chat.String())
-	case types.NewsletterServer:
-		item.kind = chatChannel
-	case types.BroadcastServer:
-		item.kind = chatList
 	case types.DefaultUserServer, types.HiddenUserServer:
 		return s.directChat(item, chat, alt.ToNonAD())
 	}

@@ -121,32 +121,12 @@ type sighting struct {
 }
 
 // seenAddress is a chat's address as its items name it, and its kind; ok is
-// false for what is no chat (Status).
+// false for what is no chat (kindOfChat).
 func seenAddress(session *Session, chat, alt types.JID) (address string, kind chatKind, ok bool) {
-	chat = chat.ToNonAD()
-	switch chat.Server {
-	case types.GroupServer:
-		return chat.String(), chatGroup, true
-	case types.NewsletterServer:
-		return chat.String(), chatChannel, true
-	case types.BroadcastServer:
-		if chat == types.StatusBroadcastJID {
-			return "", chatList, false
-		}
-		return chat.String(), chatList, true
-	case types.DefaultUserServer, types.HiddenUserServer:
-		if session.Client == nil || session.Client.Store == nil || session.Client.Store.LIDs == nil {
-			if chat.Server == types.DefaultUserServer {
-				return chat.User, chatDirect, true
-			}
-			if alt.Server == types.DefaultUserServer {
-				return alt.User, chatDirect, true
-			}
-			return chat.String(), chatDirect, true
-		}
-		return canonicalUser(session, chat, alt), chatDirect, true
+	if kind, ok = kindOfChat(plainJID(chat)); !ok {
+		return "", kind, false
 	}
-	return "", chatDirect, false
+	return canonicalUser(session, chat, alt), kind, true
 }
 
 // knownName is the chat's name as the session holds it without a read: a

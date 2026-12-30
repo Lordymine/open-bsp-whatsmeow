@@ -169,7 +169,7 @@ func (s *Server) handleHistoryRequest(w http.ResponseWriter, r *http.Request) {
 	chat, ok := pathChat(raw)
 	if !ok {
 		apiError(w, r, http.StatusBadRequest, "bad_request",
-			fmt.Sprintf("%q is no chat: digits, <lid>@lid, or a group's, a list's or a channel's JID", raw), nil)
+			fmt.Sprintf("%q is no chat: digits, or <id>@<server> as its items write it", raw), nil)
 		return
 	}
 	verdict, err := s.manager.judgeChat(session, chat, types.JID{}, lineTraffic)
@@ -215,25 +215,19 @@ func (s *Server) handleHistoryRequest(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"request": req.id})
 }
 
-// pathChat reads {chat}: a chat as its items name it (a number's digits,
-// `<lid>@lid`, a group's, a list's or a channel's JID), or a person's JID; ok is
-// false for what names no chat.
+// pathChat reads {chat}: a chat as its items name it (a number's digits, or its JID,
+// `<id>@<server>`), or a number's JID; ok is false for what names no chat.
 func pathChat(raw string) (types.JID, bool) {
 	if number, ok := phoneNumber(raw); ok {
 		return types.NewJID(number, types.DefaultUserServer), true
 	}
 	jid, err := types.ParseJID(raw)
-	if err != nil || jid.User == "" {
+	if err != nil {
 		return types.JID{}, false
 	}
-	jid = jid.ToNonAD()
-	switch jid.Server {
-	case types.DefaultUserServer, types.HiddenUserServer, types.GroupServer, types.NewsletterServer:
-		return jid, true
-	case types.BroadcastServer:
-		return jid, jid != types.StatusBroadcastJID
-	}
-	return types.JID{}, false
+	jid = plainJID(jid)
+	_, ok := kindOfChat(jid)
+	return jid, ok
 }
 
 // anchorOf is a chat's anchor, and the address its record is kept under: the

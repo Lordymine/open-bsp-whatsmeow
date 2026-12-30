@@ -42,11 +42,17 @@ Chat references are each platform's native spelling:
 
 | | WhatsApp | Telegram |
 |---|---|---|
-| Direct chat | phone digits, or `<lid>@lid` when no number is known | the user's id, `777000111` |
+| Direct chat | phone digits for a phone number, `<id>@<server>` for anybody else | the user's id, `777000111` |
 | The account's own chat | its address: its own number | its address: its own user id (Saved Messages) |
 | Group | `<id>@g.us` | basic group `-4123456789` |
 | Channel | `<id>@newsletter` (one the account runs) | `-1001234567890` |
 | Broadcast list | `<id>@broadcast` | none |
+
+On WhatsApp **bare digits are a phone number and nothing else**. Whoever has no phone
+number the bridge knows keeps the server WhatsApp has them on: `<lid>@lid` when only
+their LID is known, `<id>@bot` for WhatsApp's own assistants. A person goes by the same
+address wherever they are named: a chat, a sender, a member, a mention. The bridge takes
+an address as it gave it: to send to, in a path, in a filter's rule.
 
 A reference in a path is percent-encoded as one segment.
 
@@ -1018,7 +1024,8 @@ Conventions:
 ### People
 
 `GET /sessions/{session}/people/{peer}`, the peer being `+<E.164>`, `@handle`,
-a native id (`people.kinds`), or `self` for the account itself:
+a native id (`people.kinds`), any other address the bridge gave for them, or `self` for
+the account itself:
 
 ```json
 {
@@ -1037,7 +1044,8 @@ and posts nothing). Its fields are the platform's: WhatsApp adds
 `verified_name`, `verified_level`, `lid` and `devices`, and sends every field,
 empty when WhatsApp says nothing, so a read replaces the one before it whole;
 Telegram adds `visibility: {personal, min, contact, mutual}`.
-`on_platform: false` answers a number with no account behind it.
+`on_platform: false` answers a number with no account behind it. WhatsApp has no profile
+to read of somebody with neither a number nor a LID: theirs is `null`.
 
 A line of the contacts feed is `{address, extra}`, and its `extra` holds a person's
 `profile`, or their `name` and `username`. `saved: true` beside the name says that it is

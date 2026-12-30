@@ -384,24 +384,45 @@ func (m *Manager) postSessionEvent(session *Session, event string, extra map[str
 }
 
 // canonicalUser resolves a JID to the canonical address used as
-// contact_address: bare phone digits. LID (hidden user) JIDs are mapped back
-// to the phone number via the alt JID the event carries, falling back to the
-// store's LID map. A LID-only peer the store has never seen a mapping for keeps
-// its server — `<lid>@lid` — because bare digits are a phone number to every
-// reader, this bridge's sends included, and a LID read as one addresses a
-// number that does not exist. addressJID reverses it.
+// contact_address, by one rule: bare digits are a phone number and nothing else,
+// because that is what every reader takes them for, this bridge's sends included.
+// So a number is its digits; a LID (hidden user) is the number it stands for, by
+// the alt JID the event carries, else by the store's LID map; and whatever is no
+// number keeps its server: a LID with no known number (`<lid>@lid`), and a user of
+// any other server of WhatsApp's (`<id>@bot`). addressJID reverses it. A JID with
+// no user names nobody, and has no address.
 func canonicalUser(session *Session, jid, alt types.JID) string {
-	if jid.Server != types.HiddenUserServer {
-		return jid.User
+	jid = plainJID(jid)
+	if jid.User == "" {
+		return ""
 	}
-	if alt.Server == types.DefaultUserServer && alt.User != "" {
-		return alt.User
+	if jid.Server == types.HiddenUserServer {
+		if alt.Server == types.DefaultUserServer && alt.User != "" {
+			return alt.User
+		}
+		if session.Client != nil && session.Client.Store != nil && session.Client.Store.LIDs != nil {
+			pn, err := session.Client.Store.LIDs.GetPNForLID(context.Background(), jid)
+			if err == nil && !pn.IsEmpty() {
+				return pn.User
+			}
+		}
 	}
-	pn, err := session.Client.Store.LIDs.GetPNForLID(context.Background(), jid.ToNonAD())
-	if err == nil && !pn.IsEmpty() {
-		return pn.User
+	return jidKey(jid)
+}
+
+// plainJID is whom or what a JID names, on the server WhatsApp files them under.
+// It takes off what only says the device: its number, and `hosted` and
+// `hosted.lid`, the servers of the devices a business's provider hosts for a phone
+// number and for a LID. `c.us` is a phone number's server under its old name.
+func plainJID(jid types.JID) types.JID {
+	jid = jid.ToNonAD()
+	switch jid.Server {
+	case types.LegacyUserServer, types.HostedServer:
+		jid.Server = types.DefaultUserServer
+	case types.HostedLIDServer:
+		jid.Server = types.HiddenUserServer
 	}
-	return jid.ToNonAD().String()
+	return jid
 }
 
 // addressJID is the JID a canonical address names: bare digits are a phone
@@ -429,7 +450,7 @@ func chatByJID(source types.MessageSource) bool {
 }
 
 // conversationAddressFor is the chat's address: the JID for a group, a
-// broadcast list and a channel, the peer's canonical bare number for direct
+// broadcast list and a channel, the peer's canonical address for direct
 // chats — the value of messages.conversation_address. senderAddressFor is the
 // message author — the participant, the DM peer, or the session's own number
 // when the account itself spoke (IsFromMe): we know our address, so we stamp
@@ -445,12 +466,13 @@ func conversationAddressFor(session *Session, source types.MessageSource) string
 	return canonicalUser(session, source.Chat, source.SenderAlt)
 }
 
-// chatSegment is the CHAT half of an external id, in the same canonical namespace as
-// conversationAddressFor (bare, since ids carry users not JIDs). A LID-addressed chat
-// speaks lids on the wire, and an id minted from one matches nothing the consumer stored
-// from the other side: our own sends address the peer by phone number, so a reply-to, a
-// reaction and a receipt all came back naming a chat that did not exist here (live,
-// 2026-08-18 — the quoted approval that answered nothing).
+// chatSegment is the CHAT half of an external id: a direct chat's canonical address, as
+// conversationAddressFor has it, and the id alone of a group, a list or a channel, which
+// nothing reads back as an address. A LID-addressed chat speaks lids on the wire, and an
+// id minted from one matches nothing the consumer stored from the other side: our own
+// sends address the peer by phone number, so a reply-to, a reaction and a receipt all
+// came back naming a chat that did not exist here (live, 2026-08-18 — the quoted
+// approval that answered nothing).
 func chatSegment(session *Session, source types.MessageSource) string {
 	if chatByJID(source) {
 		return source.Chat.User
@@ -633,8 +655,8 @@ func mentionsIn(session *Session, msg *waE2E.Message, text string) (string, []Me
 				continue
 			}
 			address := canonicalUser(session, jid, types.JID{})
-			// The inline token is digits; a LID-only address has no other
-			// digits to put there, so the wire's stay.
+			// The inline token is digits; an address with its server has no
+			// other digits to put there, so the wire's stay.
 			if address != jid.User && !strings.Contains(address, "@") {
 				text = strings.ReplaceAll(text, "@"+jid.User, "@"+address)
 			}
@@ -741,10 +763,7 @@ func keySender(session *Session, source types.MessageSource, author string, from
 			return canonicalUser(session, jid, types.JID{})
 		}
 	}
-	if source.IsGroup {
-		return canonicalUser(session, source.Chat, types.JID{})
-	}
-	if author != session.Address {
+	if !source.IsGroup && author != session.Address {
 		return session.Address
 	}
 	return chatSegment(session, source)
