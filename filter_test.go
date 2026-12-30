@@ -816,30 +816,68 @@ func TestARuleWrittenIsTheOneThatJudgesWhateverAnswerIsLost(t *testing.T) {
 	}
 }
 
-// From a write of a rule that failed until the store says which it has, nothing is judged,
-// by the one remembered or by none; nor is one read before the write failed remembered.
+// A rule written over the revision it names may be written twice, by a driver whose connection
+// was cut: the second finds the revision the first one left, and the consumer hears of a
+// conflict with its own rule. The store has it, so it judges, and the next is written over it.
+// Catches a bridge that believes the conflict, and goes on with the rule before. Runs with
+// TEST_POSTGRES_URL.
+func TestARuleInConflictWithItselfIsTheOneThatJudges(t *testing.T) {
+	if os.Getenv("TEST_POSTGRES_URL") == "" {
+		t.Skip("TEST_POSTGRES_URL is not set")
+	}
+	pooler := newPooler(t, storeToStartOn(t))
+	m, _ := startedBridge(t, pooler.dsn, nil, time.Hour)
+	session := m.Get(sessionKey{owner: "org", address: sealedNumber})
+	ctx, key, before, after := context.Background(), session.key().String(), "before", "after"
+	if err := m.store.SaveFilter(ctx, key, ruleOf(t, `{"revision":"before","mode":"all"}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	pooler.cuts("update bridge_filters")
+	said := m.store.SaveFilter(ctx, key, ruleOf(t, `{"revision":"after","mode":"none"}`), &before)
+	if kept, err := m.store.loadFilter(ctx, key); err != nil || kept.Revision != after {
+		t.Fatalf("the store has the rule %+v (%v), want the one whose answer was lost", kept, err)
+	}
+	if verdict, err := m.admit(session, sighting{chat: anaJID, line: lineTraffic, at: roomAt}); err != nil || verdict.admits() {
+		t.Errorf("the write said %q, and an item is judged %v (%v), want the new rule to turn it away", said, verdict, err)
+	}
+	if err := m.store.SaveFilter(ctx, key, ruleOf(t, `{"revision":"next","mode":"all"}`), &after); err != nil {
+		t.Errorf("the rule after it: %v", err)
+	}
+}
+
+// From a write or a drop of a rule that failed until the store says which it has, nothing is
+// judged, by the one remembered or by none; nor is one read before it failed remembered.
 func TestAfterARuleIsNotWrittenNothingIsJudgedUntilItReads(t *testing.T) {
-	m, session, _ := judgedHarness(t, `{"revision":"before","mode":"all"}`)
-	ctx, key := context.Background(), session.key().String()
-	if _, err := m.store.DB.Exec(`alter table bridge_filters rename to bridge_filters_away`); err != nil {
-		t.Fatal(err)
-	}
-	_, _, began := m.store.filters.remembered(key)
-	if err := m.store.SaveFilter(ctx, key, ruleOf(t, `{"revision":"after","mode":"none"}`), nil); err == nil {
-		t.Fatal("a rule is written to no table")
-	}
-	item := sighting{chat: anaJID, line: lineTraffic, at: roomAt}
-	if verdict, err := m.admit(session, item); !errors.Is(err, errUnjudged) {
-		t.Errorf("an item is judged %v (%v), want it held back", verdict, err)
-	}
-	if _, settled := m.store.filters.settle(key, ruleOf(t, `{"revision":"before","mode":"all"}`), began); settled {
-		t.Error("a rule read before the write failed is remembered after it")
-	}
-	if _, err := m.store.DB.Exec(`alter table bridge_filters_away rename to bridge_filters`); err != nil {
-		t.Fatal(err)
-	}
-	if verdict, err := m.admit(session, item); err != nil || !verdict.admits() {
-		t.Errorf("once the rule reads, an item is judged %v (%v)", verdict, err)
+	for what, fails := range map[string]func(context.Context, *Store, string) error{
+		"written": func(ctx context.Context, s *Store, key string) error {
+			return s.SaveFilter(ctx, key, ruleOf(t, `{"revision":"after","mode":"none"}`), nil)
+		},
+		"dropped": func(ctx context.Context, s *Store, key string) error { return s.ForgetFilter(ctx, key) },
+	} {
+		t.Run(what, func(t *testing.T) {
+			m, session, _ := judgedHarness(t, `{"revision":"before","mode":"all"}`)
+			ctx, key := context.Background(), session.key().String()
+			if _, err := m.store.DB.Exec(`alter table bridge_filters rename to bridge_filters_away`); err != nil {
+				t.Fatal(err)
+			}
+			_, _, began := m.store.filters.remembered(key)
+			if err := fails(ctx, m.store, key); err == nil {
+				t.Fatalf("a rule is %s in no table", what)
+			}
+			item := sighting{chat: anaJID, line: lineTraffic, at: roomAt}
+			if verdict, err := m.admit(session, item); !errors.Is(err, errUnjudged) {
+				t.Errorf("an item is judged %v (%v), want it held back", verdict, err)
+			}
+			if _, settled := m.store.filters.settle(key, ruleOf(t, `{"revision":"before","mode":"all"}`), began); settled {
+				t.Error("a rule read before it failed is remembered after it")
+			}
+			if _, err := m.store.DB.Exec(`alter table bridge_filters_away rename to bridge_filters`); err != nil {
+				t.Fatal(err)
+			}
+			if verdict, err := m.admit(session, item); err != nil || !verdict.admits() {
+				t.Errorf("once the rule reads, an item is judged %v (%v)", verdict, err)
+			}
+		})
 	}
 }
 
