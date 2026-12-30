@@ -153,8 +153,15 @@ func (l *line) wait() (through func()) {
 // five minutes, and a connection made again starts on its own while the last one's
 // handler runs. So an edit would come before the message whose file is still on its
 // way, and what a device hears while its pairing is being saved would be no one's.
+//
+// What a device that has no session hears (retired) is written nowhere, so it is left
+// unhandled as well: the device is on its way out, or the bridge stopped before its store
+// said whether it has the pairing, and the next start may find that it does.
 func (m *Manager) handleEvent(session *Session, evt any) bool {
 	defer session.events.wait()()
+	if session.retired.Load() {
+		return false
+	}
 	handled := m.heard(session, evt)
 	if !handled {
 		m.owesRedelivery(session)

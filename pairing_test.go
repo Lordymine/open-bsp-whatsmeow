@@ -469,8 +469,10 @@ func TestAPairingThatLandedIsTheSessions(t *testing.T) {
 
 // A bridge that stops before the store says whether it has a pairing leaves its device to
 // the next start, which goes by what it finds: a session, or a device to log out. Until then
-// the pairing is pending, with nothing to show. Catches a stop that waits for the store, one
-// that logs out a device it may have the session of, and a person shown the code they scanned.
+// the pairing is pending, with nothing to show, and what the device hears is WhatsApp's to
+// deliver again. Catches a stop that waits for the store, one that logs out a device it may
+// have the session of, a person shown the code they scanned, and a message said to be
+// received that nobody wrote.
 func TestAStopLeavesAPairingTheStoreSaysNothingOf(t *testing.T) {
 	m, _ := pullHarness(t)
 	m.ackedRetry = []time.Duration{}
@@ -492,6 +494,12 @@ func TestAStopLeavesAPairingTheStoreSaysNothingOf(t *testing.T) {
 	if state := session.Pending.state(); state.Status != "pending" || state.QRCode != "" || state.PairingCode != "" {
 		t.Errorf("while the store does not say, the pairing is %+v", state)
 	}
+	paired.Go(func() {
+		if m.handleEvent(session, textFrom("M1", "hola")) {
+			t.Error("the message heard meanwhile is said to be received, and is written nowhere")
+		}
+	})
+	time.Sleep(50 * time.Millisecond)
 	m.Stop()
 	paired.Wait()
 	if got := asked(); len(got) != 0 {
