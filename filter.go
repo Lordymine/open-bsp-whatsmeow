@@ -269,14 +269,14 @@ func names(list map[string]bool, refs []string) bool {
 // memory. An error is the LID map's: judged without it, a watch on the chat's other
 // spelling would miss.
 func (s *Session) filterChat(chat, alt types.JID, line itemLine) (filterItem, error) {
-	chat = plainJID(chat)
+	chat, alt = plainJID(chat), plainJID(alt)
 	item := filterItem{line: line}
 	item.kind, _ = kindOfChat(chat)
 	switch chat.Server {
 	case types.GroupServer:
 		item.members = s.groupSize(chat.String())
 	case types.DefaultUserServer, types.HiddenUserServer:
-		return s.directChat(item, chat, alt.ToNonAD())
+		return s.directChat(item, chat, alt)
 	}
 	item.refs = []string{jidKey(chat)}
 	return item, nil

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -53,6 +54,7 @@ func TestBareDigitsAreAPhoneNumberAndNothingElse(t *testing.T) {
 		{jid: types.JID{User: mapped.User, Device: 99, Server: types.HostedLIDServer}, address: anaJID.User, reaches: anaJID},
 		{jid: unmapped, alt: bobJID, address: bobJID.User, reaches: bobJID},
 		{jid: types.NewJID(unmapped.User, types.HostedLIDServer), alt: bobJID, address: bobJID.User, reaches: bobJID},
+		{jid: unmapped, alt: types.JID{User: bobJID.User, Device: 99, Server: types.HostedServer}, address: bobJID.User, reaches: bobJID},
 
 		{jid: unmapped, address: "100000000000077@lid", reaches: unmapped},
 		{jid: types.JID{User: unmapped.User, Device: 99, Server: types.HostedLIDServer}, address: "100000000000077@lid", reaches: unmapped},
@@ -68,6 +70,9 @@ func TestBareDigitsAreAPhoneNumberAndNothingElse(t *testing.T) {
 		}
 		if back := addressJID(address); back != c.reaches {
 			t.Errorf("%q reaches %s, want %s", address, back, c.reaches)
+		}
+		if judged, err := session.filterChat(c.jid, c.alt, lineTraffic); err != nil || !slices.Contains(judged.refs, address) {
+			t.Errorf("a rule knows the chat of %s (alt %s) as %q, and not as %q (%v)", c.jid, c.alt, judged.refs, address, err)
 		}
 		if _, chat, sender, id, err := parseExternalID(externalID(ownNumber, address, address, "3EB0.1")); err != nil ||
 			chat != address || sender != address || id != "3EB0.1" {
@@ -352,6 +357,27 @@ func TestASendReachesAnAddressWithItsServer(t *testing.T) {
 	}
 	if n := wire.asked("IsOnWhatsApp"); n != 0 {
 		t.Errorf("WhatsApp was asked %d time(s) whether an address of its own is a phone number on it", n)
+	}
+}
+
+// Somebody met on a device their provider hosts is asked about by who they are: WhatsApp
+// answers of a number and of a LID, and of no server of devices. Catches a business whose
+// profile is never read.
+func TestSomebodyMetOnAHostedDeviceIsReadByWhoTheyAre(t *testing.T) {
+	m, session, _ := judgedHarness(t, "")
+	lid := types.NewJID("100000000000077", types.HiddenUserServer)
+	for _, c := range []struct{ jid, alt, read types.JID }{
+		{jid: types.JID{User: anaJID.User, Device: 99, Server: types.HostedServer}, read: anaJID},
+		{jid: types.JID{User: lid.User, Device: 99, Server: types.HostedLIDServer}, read: lid},
+		{jid: types.NewJID("100000000000078", types.HiddenUserServer), alt: types.JID{User: bobJID.User, Device: 99, Server: types.HostedServer}, read: bobJID},
+	} {
+		m.meet(session, c.jid, c.alt)
+		session.profiles.mu.Lock()
+		waiting := session.profiles.waiting
+		if len(waiting) == 0 || waiting[len(waiting)-1].jid != c.read {
+			t.Errorf("%s (alt %s) waits to be read as %+v, want %s", c.jid, c.alt, waiting, c.read)
+		}
+		session.profiles.mu.Unlock()
 	}
 }
 

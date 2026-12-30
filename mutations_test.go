@@ -173,6 +173,11 @@ func TestKeySenderReadsFromMeInTheCarriersFrame(t *testing.T) {
 	if got := keySender(session, group, peer, false, other+"@s.whatsapp.net"); got != other {
 		t.Errorf("keyed participant = %q, want %q", got, other)
 	}
+	// one that names nobody says the group, by its bare id: with its server, the dot of
+	// `g.us` would cut the external id in two
+	if got := keySender(session, group, session.Address, false, ""); got != group.Chat.User {
+		t.Errorf("a key that names nobody = %q, want %q", got, group.Chat.User)
+	}
 }
 
 // A DM key names no participant, and the chat has two parties: a key that is not the

@@ -52,7 +52,9 @@ On WhatsApp **bare digits are a phone number and nothing else**. Whoever has no 
 number the bridge knows keeps the server WhatsApp has them on: `<lid>@lid` when only
 their LID is known, `<id>@bot` for WhatsApp's own assistants. A person goes by the same
 address wherever they are named: a chat, a sender, a member, a mention. The bridge takes
-an address as it gave it: to send to, in a path, in a filter's rule.
+an address as it gave it, in a path and in a filter's rule. It sends to a phone number, to
+a LID and to an assistant; somebody on any other server (`<id>@msgr`, `<id>@interop`) is
+heard and not written to: a send there answers `422`.
 
 A reference in a path is percent-encoded as one segment.
 

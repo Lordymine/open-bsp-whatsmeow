@@ -95,7 +95,8 @@ func (m *Manager) meet(session *Session, jid, alt types.JID) {
 		jid.Server == types.BroadcastServer || jid.Server == types.NewsletterServer {
 		return
 	}
-	address := canonicalUser(session, jid.ToNonAD(), alt)
+	jid, alt = plainJID(jid), plainJID(alt)
+	address := canonicalUser(session, jid, alt)
 	if address == session.Address {
 		return
 	}
@@ -114,7 +115,7 @@ func (m *Manager) meet(session *Session, jid, alt types.JID) {
 		return
 	}
 	queue.met[address] = true
-	m.enqueue(session, queuedPerson{address: address, jid: plainJID(jid)})
+	m.enqueue(session, queuedPerson{address: address, jid: jid})
 }
 
 // metHere answers whether the account met the person in this process: in a chat

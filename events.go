@@ -392,7 +392,7 @@ func (m *Manager) postSessionEvent(session *Session, event string, extra map[str
 // any other server of WhatsApp's (`<id>@bot`). addressJID reverses it. A JID with
 // no user names nobody, and has no address.
 func canonicalUser(session *Session, jid, alt types.JID) string {
-	jid = plainJID(jid)
+	jid, alt = plainJID(jid), plainJID(alt)
 	if jid.User == "" {
 		return ""
 	}
