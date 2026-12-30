@@ -1389,8 +1389,9 @@ the same bearer.
   `404 gone`, and so does every `GET` after it. A session that is not connected or is
   locked, a flood, and the wait for other reads are no tries at it.
 - On WhatsApp a profile's `picture` that cannot be had within 15 seconds is `404 gone`,
-  whatever for, and never a `429` or a `503`: it comes again with the person's next
-  profile.
+  whatever for, and never a `429` or a `503`. It comes again when the person's profile is
+  read again: when WhatsApp says their picture or their about changed, or when a consumer
+  asks for it (`GET …/people/{peer}`, [People](#people)).
 - `?max_bytes=N` answers `413 too_large` with `{size}` for anything larger, and nothing of
   it is downloaded. A file over the bridge's own `max_bytes` answers so to everybody. On
   WhatsApp a file's `size` is its sender's word: one that turns out larger than is taken

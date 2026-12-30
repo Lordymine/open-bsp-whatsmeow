@@ -1566,8 +1566,9 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 
 // mediumRefused answers a medium that is not served, by why: for good where nobody will
 // have it again, and else as what clears by itself, for its reader to ask again. A person's
-// picture is had at once or not at all: it is no content that is lost, it comes again with
-// their next profile, and what is asked again until it clears holds the messages after it.
+// picture is had at once or not at all: it is no content that is lost, it comes again when
+// their profile is read again, and what is asked again until it clears holds the messages
+// after it.
 func (s *Server) mediumRefused(w http.ResponseWriter, r *http.Request, session *Session, key string, medium *StreamMedium, err error) {
 	var large tooLarge
 	switch {
