@@ -40,9 +40,9 @@ type Server struct {
 	manager *Manager
 	log     waLog.Logger
 
-	// Whether another process holds the store (One process per store, API.md):
-	// until this one does, every call answers 503 standby, and manager is not
-	// there yet.
+	// Whether the bridge starts, or another process holds the store (One process per
+	// store, API.md): until it has its sessions, every call answers 503 standby, and
+	// manager is not there yet.
 	standby atomic.Bool
 
 	// The idempotency keys of the dispatches this process is sending
@@ -197,7 +197,7 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		if s.standby.Load() {
 			apiError(w, r, http.StatusServiceUnavailable, "standby",
-				"another process holds the store: this one serves once it holds it", nil)
+				"this process does not serve yet: it is starting, or another one holds the store", nil)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, BODY_MAX)
