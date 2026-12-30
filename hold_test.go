@@ -434,20 +434,20 @@ func TestAHoldThatIsLostIsNotTakenWhileItsHolderStillRuns(t *testing.T) {
 	first()
 }
 
-// pooler is a small Postgres pooler, before a server's sessions it opened itself. In session
+// lender is a small Postgres pooler, before a server's sessions it opened itself. In session
 // mode each client keeps the one it was lent; in transaction mode it lends one for each
 // statement, or each transaction, the last it got back unless it goes by turns.
-type pooler struct {
+type lender struct {
 	bySession, byTurns atomic.Bool
 
 	mu   sync.Mutex
 	idle []*pgconn.PgConn
 }
 
-// newPooler is a pooler of as many sessions of the server at url, and the URL through it.
-func newPooler(t *testing.T, url string, sessions int) (*pooler, string) {
+// newLender is a pooler of as many sessions of the server at url, and the URL through it.
+func newLender(t *testing.T, url string, sessions int) (*lender, string) {
 	t.Helper()
-	p := &pooler{}
+	p := &lender{}
 	database, err := pgconn.ParseConfig(url)
 	if err != nil {
 		t.Fatal(err)
@@ -478,7 +478,7 @@ func newPooler(t *testing.T, url string, sessions int) (*pooler, string) {
 	return p, fmt.Sprintf("postgres://%s@%s/%s?sslmode=disable", database.User, listener.Addr(), database.Database)
 }
 
-func (p *pooler) lend() *pgconn.PgConn {
+func (p *lender) lend() *pgconn.PgConn {
 	for ; ; time.Sleep(time.Millisecond) {
 		p.mu.Lock()
 		if n := len(p.idle); n > 0 {
@@ -495,13 +495,13 @@ func (p *pooler) lend() *pgconn.PgConn {
 	}
 }
 
-func (p *pooler) takeBack(session *pgconn.PgConn) {
+func (p *lender) takeBack(session *pgconn.PgConn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.idle = append(p.idle, session)
 }
 
-func (p *pooler) serve(client net.Conn) {
+func (p *lender) serve(client net.Conn) {
 	defer client.Close()
 	ours := pgproto3.NewBackend(client, client)
 	if _, err := ours.ReceiveStartupMessage(); err != nil {
@@ -581,7 +581,7 @@ func TestAPoolerInTransactionModeIsRefused(t *testing.T) {
 		t.Helper()
 		for _, sessions := range []int{1, 2, 3, 7} {
 			for _, byTurns := range []bool{false, true} {
-				p, through := newPooler(t, url, sessions)
+				p, through := newLender(t, url, sessions)
 				p.byTurns.Store(byTurns)
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				_, err := holdStore(ctx, through, waLog.Noop, func() {})
@@ -600,7 +600,7 @@ func TestAPoolerInTransactionModeIsRefused(t *testing.T) {
 		t.Errorf("refused, it leaves %d locks with the pooler: %v", locks, err)
 	}
 
-	p, through := newPooler(t, url, 3)
+	p, through := newLender(t, url, 3)
 	p.bySession.Store(true)
 	release, err := holdStore(context.Background(), through, waLog.Noop, kept)
 	if err != nil {
@@ -638,7 +638,7 @@ func TestAHoldBehindAnotherSessionIsLost(t *testing.T) {
 	t.Cleanup(func() { HOLD_CHECK = check })
 	HOLD_CHECK = 20 * time.Millisecond
 
-	p, through := newPooler(t, freshDatabase(t, server), 3)
+	p, through := newLender(t, freshDatabase(t, server), 3)
 	p.bySession.Store(true)
 	p.byTurns.Store(true)
 	lost := make(chan struct{})

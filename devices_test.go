@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -328,6 +329,34 @@ func testLockedAndKeptIntact(t *testing.T, newStore func() string) {
 				t.Errorf("the locked session keeps rule %q and window %s", got, session.window())
 			}
 		})
+	}
+}
+
+// A start that the store does not let read a device's sealed keys ends, as for any other
+// answer it is owed, whether a session has the device or it is to be logged out. Catches a
+// session locked for KEYS_RETRY, and its consumer told so, though its keys are in order.
+func TestAStartThatDoesNotReadSealedKeysEnds(t *testing.T) {
+	for what, store := range map[string][]string{
+		"a session's": nil,
+		"one to log out": {
+			`delete from bridge_sessions`,
+			`insert into bridge_unheld (device_jid, owner) select jid, 'org' from whatsmeow_device`,
+		},
+	} {
+		path, sealer := filepath.Join(t.TempDir(), "bridge.db"), &fileSealer{path: writeKey(t, t.TempDir(), "a")}
+		pairedSealed(t, path, sealer, "org")
+		st := openStore(t, path)
+		st.UseSealer(sealer)
+		for _, statement := range append(store, `alter table bridge_sealed_keys rename to bridge_sealed_keys_away`) {
+			if _, err := st.DB.Exec(statement); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m := NewManager(st, NewOpenBSP(&Config{BridgeToken: "t"}), waLog.Noop)
+		t.Cleanup(m.outbox.Close)
+		if err := m.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "reading the sealed keys") {
+			t.Errorf("the device is %s: a start that does not read its keys says %v", what, err)
+		}
 	}
 }
 

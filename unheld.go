@@ -93,11 +93,14 @@ func (s *Store) Unheld(ctx context.Context) (map[string]string, error) {
 
 // endUnheld logs out a device an earlier process left to be, once it is connected, unless
 // a session was saved for it meanwhile. One whose keys do not open is left to the next
-// start.
-func (m *Manager) endUnheld(ctx context.Context, device *store.Device, owner string) {
-	if err := m.store.keys.open(ctx, device, owner); err != nil {
+// start. An error is the store's.
+func (m *Manager) endUnheld(ctx context.Context, device *store.Device, owner string) error {
+	switch err := m.store.keys.open(ctx, device, owner); {
+	case errors.Is(err, errKeysUnavailable):
 		m.log.Errorf("Device %s, which no session holds, is not logged out, again on the next start: %v", device.ID, err)
-		return
+		return nil
+	case err != nil:
+		return err
 	}
 	jid := device.ID.String() // a device the phone removed has none, once it connects
 	session := &Session{Client: newClient(device, m.log.Sub("client/unheld")), OrganizationID: owner}
@@ -119,4 +122,5 @@ func (m *Manager) endUnheld(ctx context.Context, device *store.Device, owner str
 		}
 		session.Client.Disconnect()
 	})
+	return nil
 }

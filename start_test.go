@@ -44,9 +44,13 @@ func TestTheBridgeItself(t *testing.T) {
 	// The hold is not asked after meanwhile, so a start's questions are the same each time.
 	HOLD_RETRY, HOLD_CHECK, HOLD_ANSWER, HOLD_GRACE = 10*time.Millisecond, time.Hour, START_LIMIT, START_LIMIT/10
 	STORE_ANSWER, STORE_CONNECT = START_LIMIT, START_LIMIT
+	sealer, err := sealerConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
-	if err := serve(ctx, stop, &Config{DatabaseURL: dsn, BridgeToken: "t", ListenAddr: "unix:" + socket,
+	if err := serve(ctx, stop, &Config{DatabaseURL: dsn, BridgeToken: "t", ListenAddr: "unix:" + socket, Sealer: sealer,
 		WindowHours: 12, WindowMaxHours: 168}, waLog.Stdout("bridge", "INFO", false)); err != nil {
 		fmt.Println(err)
 		os.Exit(1)
@@ -72,6 +76,14 @@ func storeToStartOn(t *testing.T) (dsn string) {
 	dsn = freshDatabase(t, os.Getenv(testPostgresEnv))
 	pairedSealed(t, dsn, &fileSealer{path: writeKey(t, t.TempDir(), "a")}, "org")
 	return dsn
+}
+
+// keysInTheClear gives the session of storeToStartOn keys nobody sealed, and answers what
+// the write that seals them says.
+func keysInTheClear(t *testing.T, dsn string) (sealing string) {
+	t.Helper()
+	pairedSealed(t, dsn, nil, "org")
+	return "insert into bridge_sealed_keys"
 }
 
 func onSocket(path string) *http.Client {
@@ -204,6 +216,33 @@ func TestAStartWaitsForNoAnswerForEver(t *testing.T) {
 	}
 }
 
+// A start that cannot tell whether it sealed the keys it found in the clear ends, as for any
+// other answer it is owed, and the next one goes by what it finds. Catches a bridge that
+// says so in its log alone, and serves until the next start with keys anybody who reads the
+// store can take. Runs with TEST_POSTGRES_URL.
+func TestAStartThatDoesNotSealEnds(t *testing.T) {
+	if os.Getenv("TEST_POSTGRES_URL") == "" {
+		t.Skip("TEST_POSTGRES_URL is not set")
+	}
+	dsn := storeToStartOn(t)
+	sealing := keysInTheClear(t, dsn)
+	t.Setenv("SEALER", "file")
+	t.Setenv("SEALER_KEY_FILE", writeKey(t, t.TempDir(), "key"))
+	pooler := newPooler(t, dsn)
+	pooler.loses(sealing, 0)
+	bridge := startBridge(t, pooler.dsn)
+	if bridge.serves(t, "a seal whose answer is lost", time.Minute) {
+		t.Fatalf("it serves with what it did not seal:\n%s", bridge.said.String())
+	}
+	if code, said := bridge.process.ProcessState.ExitCode(), bridge.said.String(); code != 1 || !strings.Contains(said, "sealing") {
+		t.Errorf("it ends with %d:\n%s", code, said)
+	}
+	<-pooler.lost
+	if again := startBridge(t, pooler.dsn); !again.serves(t, "started again", time.Minute) {
+		t.Errorf("started again, it ends:\n%s", again.said.String())
+	}
+}
+
 // bridgeProcess is a bridge in a process of its own.
 type bridgeProcess struct {
 	process *exec.Cmd
@@ -317,6 +356,117 @@ func losing(t *testing.T, dsn string, lost int64) (through string, asked *atomic
 			}
 		}()
 	}), asked
+}
+
+// pooler is a way to a Postgres that takes one write to its end and loses the answer, and
+// the connection with it. It is then away for a while to whatever names a table of the
+// bridge's, whose hold goes on.
+type pooler struct {
+	dsn  string
+	lost chan struct{} // told once the answer is
+
+	mu   sync.Mutex
+	says string        // what is in the write whose answer it is to lose, "" for none
+	away time.Duration // how long it is away after it
+	back time.Time     // and so when it is back
+	cut  bool          // the connection is closed, and nothing said of it
+}
+
+func newPooler(t *testing.T, dsn string) *pooler {
+	t.Helper()
+	p := &pooler{lost: make(chan struct{}, 1)}
+	p.dsn = between(t, dsn, func(near, far net.Conn) {
+		var losing atomic.Bool
+		go func() {
+			defer far.Close()
+			defer near.Close()
+			for started, inside, said := false, false, false; ; started = true {
+				words, _, err := nextWords(near, started)
+				if err != nil {
+					return
+				}
+				says := string(bytes.TrimRight(words[5:], "\x00"))
+				if p.isAway() && strings.Contains(says, "bridge_") {
+					return
+				}
+				switch says {
+				case "begin":
+					inside = true
+				case "commit":
+					inside = false
+				case "rollback":
+					inside, said = false, false
+				default:
+					said = said || p.isToLose(says)
+				}
+				if said && !inside {
+					losing.Store(true)
+					p.leaves()
+				}
+				_, _ = far.Write(words)
+			}
+		}()
+		go func() {
+			defer near.Close()
+			piece := make([]byte, 32<<10)
+			for {
+				n, err := far.Read(piece)
+				if losing.Load() {
+					if p.saysSo() {
+						gone, _ := (&pgproto3.ErrorResponse{Severity: "FATAL", Code: "08006", Message: "the server is gone"}).Encode(nil)
+						_, _ = near.Write(gone)
+					}
+					p.lost <- struct{}{}
+					return
+				}
+				if err != nil {
+					return
+				}
+				_, _ = near.Write(piece[:n])
+			}
+		}()
+	}) + "&default_query_exec_mode=simple_protocol" // a statement is one message, with what it says
+	return p
+}
+
+// loses has the pooler lose the answer to the next write that says what, and be away then.
+func (p *pooler) loses(what string, away time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.says, p.away, p.cut = what, away, false
+}
+
+// cuts has it lose the answer to the next write that says what with no word of its own, and
+// be there all the while. The driver then takes it that nothing was sent, and runs the write
+// again.
+func (p *pooler) cuts(what string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.says, p.away, p.cut = what, 0, true
+}
+
+func (p *pooler) saysSo() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.cut
+}
+
+func (p *pooler) isToLose(says string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.says != "" && strings.Contains(says, p.says)
+}
+
+func (p *pooler) leaves() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.says, p.back = "", time.Now().Add(p.away)
+}
+
+func (p *pooler) isAway() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return time.Now().Before(p.back)
 }
 
 // nextWords reads one message of a client's to Postgres, and whether it waits for an answer

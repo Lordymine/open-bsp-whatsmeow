@@ -581,7 +581,9 @@ func (m *Manager) Start(ctx context.Context) error {
 			return fmt.Errorf("load mapping for %s: %w", device.ID, err)
 		}
 		if owner, left := unheld[device.ID.String()]; left {
-			m.endUnheld(ctx, device, owner)
+			if err := m.endUnheld(ctx, device, owner); err != nil {
+				return err
+			}
 			continue
 		}
 		if mapping == nil {
@@ -593,7 +595,10 @@ func (m *Manager) Start(ctx context.Context) error {
 			continue
 		}
 
-		session, open := m.resume(ctx, device, mapping)
+		session, open, err := m.resume(ctx, device, mapping)
+		if err != nil {
+			return err
+		}
 		// what the last process held is owed whether or not the keys open: releasing
 		// it needs none
 		if err := m.flushOffline(session); err != nil {

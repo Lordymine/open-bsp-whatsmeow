@@ -192,42 +192,66 @@ func (k *keyring) initialize(device *store.Device, container store.DeviceContain
 
 // open readies a device the store holds for its session, owner's: its keys
 // restored from their sealed copy, or, in the clear, sealed now when a sealer is
-// set. With no sealer and keys in the clear it writes nothing, as v0.3.0. An
-// error is a device whose keys do not open: it is locked, and keeps its
-// placeholders, which nothing connects, saves or deletes.
+// set. With no sealer and keys in the clear it writes nothing, as v0.3.0.
+//
+// errKeysUnavailable is a device whose keys do not open: it is locked, and keeps
+// its placeholders, which nothing connects, saves or deletes. Any other error is
+// the store's, and ends the start.
 func (k *keyring) open(ctx context.Context, device *store.Device, owner string) error {
-	if !holdsPlaceholders(device) {
-		device.Container = k.clearContainer()
-		if k.sealer == nil {
-			return nil
+	if holdsPlaceholders(device) {
+		err := k.restore(ctx, device, owner)
+		if err != nil {
+			k.lock(device, owner)
 		}
-		// In the clear, under a sealer: sealed on this start. One that fails
-		// stays in the clear and works; the next start seals it.
-		if err := k.sealInPlace(ctx, device, owner); err != nil {
-			k.log.Errorf("Seal the keys of %s failed, they stay in the clear until the next start: %v", device.ID, err)
-			return nil
-		}
-		k.log.Infof("Sealed the keys of %s", device.ID)
-		device.Container = k.container(owner)
+		return err
+	}
+	device.Container = k.clearContainer()
+	if k.sealer == nil {
 		return nil
 	}
-	if err := k.restore(ctx, device, owner); err != nil {
-		k.lock(device, owner)
-		return fmt.Errorf("%w: %v", errKeysUnavailable, err)
+	// In the clear, under a sealer: sealed on this start. One whose seal fails, or
+	// whose row changed meanwhile, stays in the clear and works; the next start
+	// seals it.
+	copied, err := k.seal(ctx, device, owner)
+	if err != nil {
+		k.log.Errorf("Seal the keys of %s failed, they stay in the clear until the next start: %v", device.ID, err)
+		return nil
+	}
+	sealed, err := k.sealInPlace(ctx, device, copied)
+	switch {
+	case err != nil:
+		return fmt.Errorf("sealing the keys of %s, found in the clear: %w", device.ID, err)
+	case !sealed:
+		k.log.Errorf("The row of %s no longer holds the keys that were sealed, which stay in the clear until the next start", device.ID)
+	default:
+		k.log.Infof("Sealed the keys of %s", device.ID)
+		device.Container = k.container(owner)
 	}
 	return nil
 }
 
-// restore opens device's sealed copy, under owner's session, onto it.
+// restore opens device's sealed copy, under owner's session, onto it. One that does
+// not open is errKeysUnavailable; any other error is the store's.
 func (k *keyring) restore(ctx context.Context, device *store.Device, owner string) error {
 	jid := device.ID.String()
 	var sealed []byte
 	err := k.db.QueryRowContext(ctx, `select sealed from bridge_sealed_keys where jid = $1`, jid).Scan(&sealed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return errors.New("its keys are sealed away and no sealed copy is kept")
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("reading the sealed keys of %s: %w", jid, err)
 	}
-	if err != nil {
-		return fmt.Errorf("read its sealed copy: %w", err)
+	if err := k.openCopy(ctx, device, owner, sealed); err != nil {
+		return fmt.Errorf("%w: %v", errKeysUnavailable, err)
+	}
+	k.initialize(device, k.container(owner))
+	k.current.Store(carriedBy(device), struct{}{})
+	return nil
+}
+
+// openCopy opens sealed, the copy the store holds of device's keys, nil for none,
+// onto it.
+func (k *keyring) openCopy(ctx context.Context, device *store.Device, owner string, sealed []byte) error {
+	if sealed == nil {
+		return errors.New("its keys are sealed away and no sealed copy is kept")
 	}
 	if k.sealer == nil {
 		return errors.New("its keys are sealed and SEALER is unset: set the sealer that sealed them")
@@ -240,12 +264,7 @@ func (k *keyring) restore(ctx context.Context, device *store.Device, owner strin
 	if err := json.Unmarshal(plaintext, &opened); err != nil {
 		return errors.New("its sealed copy opens to something unreadable")
 	}
-	if err := opened.apply(device); err != nil {
-		return err
-	}
-	k.initialize(device, k.container(owner))
-	k.current.Store(carriedBy(device), struct{}{})
-	return nil
+	return opened.apply(device)
 }
 
 // lock leaves device unable to touch the store: its stores refuse, and its
@@ -256,25 +275,21 @@ func (k *keyring) lock(device *store.Device, owner string) {
 	device.Container = k.container(owner)
 }
 
-// sealInPlace seals the keys of a device whose row holds them in the clear:
-// the sealed copy is written and the row's keys are zeroed together, the row
-// only if it still holds the keys the copy was made of.
-func (k *keyring) sealInPlace(ctx context.Context, device *store.Device, owner string) error {
-	sealed, err := k.seal(ctx, device, owner)
-	if err != nil {
-		return err
-	}
+// sealInPlace seals the keys of a device whose row holds them in the clear: copied,
+// their sealed copy, is written and the row's keys are zeroed together. Neither is,
+// and sealed is false, when the row no longer holds the keys the copy was made of.
+func (k *keyring) sealInPlace(ctx context.Context, device *store.Device, copied []byte) (sealed bool, err error) {
 	jid := device.ID.String()
 	zero := make([]byte, 32)
 	k.writes.Lock()
 	defer k.writes.Unlock()
 	tx, err := k.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
-	if err := keepSealed(ctx, tx, jid, sealed); err != nil {
-		return err
+	if err := keepSealed(ctx, tx, jid, copied); err != nil {
+		return false, err
 	}
 	result, err := tx.ExecContext(ctx, `
 		update whatsmeow_device
@@ -282,16 +297,16 @@ func (k *keyring) sealInPlace(ctx context.Context, device *store.Device, owner s
 		where jid = $2 and noise_key = $3 and identity_key = $4 and signed_pre_key = $5`,
 		zero, jid, device.NoiseKey.Priv[:], device.IdentityKey.Priv[:], device.SignedPreKey.Priv[:])
 	if err != nil {
-		return err
+		return false, err
 	}
-	if n, _ := result.RowsAffected(); n != 1 {
-		return errors.New("its row no longer holds the keys that were sealed")
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return false, err
 	}
 	k.current.Store(carriedBy(device), struct{}{})
-	return nil
+	return true, nil
 }
 
 // keepSealed writes the sealed copy of the device jid names, over any it had.
@@ -503,15 +518,18 @@ const KEYS_RETRY = 5 * time.Minute
 
 // resume holds a device the store holds as its session, its keys opened first.
 // open is false for a session whose keys do not open: it is held locked, and is
-// not to be connected.
-func (m *Manager) resume(ctx context.Context, device *store.Device, mapping *SessionMapping) (session *Session, open bool) {
-	err := m.store.keys.open(ctx, device, mapping.OrganizationID)
-	session = m.register(device, mapping) // locked while the device holds placeholders
-	if err != nil {
-		m.keysUnavailable(session, err)
-		return session, false
+// not to be connected. An error is the store's.
+func (m *Manager) resume(ctx context.Context, device *store.Device, mapping *SessionMapping) (session *Session, open bool, err error) {
+	err = m.store.keys.open(ctx, device, mapping.OrganizationID)
+	locked := errors.Is(err, errKeysUnavailable)
+	if err != nil && !locked {
+		return nil, false, err
 	}
-	return session, true
+	session = m.register(device, mapping) // locked while the device holds placeholders
+	if locked {
+		m.keysUnavailable(session, err)
+	}
+	return session, !locked, nil
 }
 
 // keysUnavailable tells a locked session's consumer, once, and tries its keys
