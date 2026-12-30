@@ -1049,14 +1049,15 @@ func (p *PendingSession) state() *PairingState {
 
 	p.expire()
 	state := &PairingState{
-		Pairing:     p.ID,
-		SessionID:   p.ID,
-		Status:      p.status,
-		QRCode:      p.qrCode,
-		PairingCode: p.pairingCode,
-		Address:     p.Session.Address,
-		Phone:       p.Session.Address,
-		Error:       p.errMessage,
+		Pairing:   p.ID,
+		SessionID: p.ID,
+		Status:    p.status,
+		Address:   p.Session.Address,
+		Phone:     p.Session.Address,
+		Error:     p.errMessage,
+	}
+	if p.status == "pending" && !p.linking { // else its person did their part, or can do it no more
+		state.QRCode, state.PairingCode = p.qrCode, p.pairingCode
 	}
 	if p.status == "error" {
 		state.Reason = p.reason

@@ -449,14 +449,18 @@ func TestAPairingThatLandedIsTheSessions(t *testing.T) {
 }
 
 // A bridge that stops before the store says whether it has a pairing leaves its device to
-// the next start, which goes by what it finds: a session, or a device to log out. Catches
-// a stop that waits for the store, and one that logs out a device it may have the session
-// of.
+// the next start, which goes by what it finds: a session, or a device to log out. Until then
+// the pairing is pending, with nothing to show. Catches a stop that waits for the store, one
+// that logs out a device it may have the session of, and a person shown the code they scanned.
 func TestAStopLeavesAPairingTheStoreSaysNothingOf(t *testing.T) {
 	m, _ := pullHarness(t)
 	m.ackedRetry = []time.Duration{}
 	asked := logsOut(m)
 	session := sealedPairing(t, m, "org", 2, nil)
+	session.Pending.qrCode, session.Pending.pairingCode = "2@made-up", "MADE-UP1"
+	if state := session.Pending.state(); state.QRCode == "" || state.PairingCode == "" {
+		t.Errorf("before its code is scanned, the pairing is %+v", state)
+	}
 	if !m.mayLink(session.Pending, *session.Client.Store.ID) {
 		t.Fatal("a code scanned in time links no device")
 	}
@@ -466,7 +470,7 @@ func TestAStopLeavesAPairingTheStoreSaysNothingOf(t *testing.T) {
 	var paired sync.WaitGroup
 	paired.Go(func() { m.handleEvent(session, &events.PairSuccess{ID: *session.Client.Store.ID}) })
 	time.Sleep(50 * time.Millisecond)
-	if state := session.Pending.state(); state.Status != "pending" {
+	if state := session.Pending.state(); state.Status != "pending" || state.QRCode != "" || state.PairingCode != "" {
 		t.Errorf("while the store does not say, the pairing is %+v", state)
 	}
 	m.Stop()
