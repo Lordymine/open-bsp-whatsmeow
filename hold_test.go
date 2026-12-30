@@ -239,20 +239,8 @@ func TestAHolderThatStoodStillHoldsNothing(t *testing.T) {
 // nothing, and neither end hears of it.
 func lineTo(t *testing.T, dsn string) (through string, cut func()) {
 	t.Helper()
-	to, err := pgconn.ParseConfig(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	network, address := pgconn.NetworkAddress(to.Host, to.Port)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	var isCut atomic.Bool
-	over, end := context.WithCancel(context.Background())
-	t.Cleanup(func() { listener.Close(); end() })
 	carry := func(to, from net.Conn) {
-		context.AfterFunc(over, func() { from.Close() })
 		piece := make([]byte, 32<<10)
 		for {
 			n, err := from.Read(piece)
@@ -266,6 +254,27 @@ func lineTo(t *testing.T, dsn string) (through string, cut func()) {
 			_, _ = to.Write(piece[:n])
 		}
 	}
+	return between(t, dsn, func(near, far net.Conn) {
+		go carry(near, far)
+		go carry(far, near)
+	}), func() { isCut.Store(true) }
+}
+
+// between is dsn through this process, which joins each connection made to it, near, with
+// one of its own to the database, far. They are closed when the test ends.
+func between(t *testing.T, dsn string, join func(near, far net.Conn)) (through string) {
+	t.Helper()
+	to, err := pgconn.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	network, address := pgconn.NetworkAddress(to.Host, to.Port)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	over, end := context.WithCancel(context.Background())
+	t.Cleanup(func() { listener.Close(); end() })
 	go func() {
 		for {
 			near, err := listener.Accept()
@@ -277,11 +286,11 @@ func lineTo(t *testing.T, dsn string) (through string, cut func()) {
 				near.Close()
 				continue
 			}
-			go carry(near, far)
-			go carry(far, near)
+			context.AfterFunc(over, func() { near.Close(); far.Close() })
+			join(near, far)
 		}
 	}()
-	return fmt.Sprintf("postgres://%s@%s/%s?sslmode=disable", to.User, listener.Addr(), to.Database), func() { isCut.Store(true) }
+	return fmt.Sprintf("postgres://%s@%s/%s?sslmode=disable", to.User, listener.Addr(), to.Database)
 }
 
 // The line between the process that holds the store and Postgres is cut, and neither hears

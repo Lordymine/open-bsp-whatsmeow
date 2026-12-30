@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,6 +92,38 @@ func TestSQLiteStoreRoundTrip(t *testing.T) {
 	} else if got != nil {
 		t.Fatalf("GetMapping after forget = %+v, want nil", got)
 	}
+}
+
+// A table that lacks a column of a later version is given it, and one that cannot be ends
+// the start, saying which. Catches a bridge that starts all the same, and fails at each
+// statement that names the column.
+func TestAColumnThatCannotBeAddedEndsTheStart(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		path := newStore()
+		reopened := func(statements ...string) error {
+			st := openStore(t, path)
+			for _, statement := range statements {
+				if _, err := st.DB.Exec(statement); err != nil {
+					t.Fatalf("%s: %v", statement, err)
+				}
+			}
+			st.DB.Close()
+			st, err := OpenStore(context.Background(), storeURL(path), waLog.Noop)
+			if err == nil {
+				defer st.DB.Close()
+				_, err = st.DB.Exec(`select items from bridge_pushes`)
+			}
+			return err
+		}
+		if err := reopened(`alter table bridge_pushes drop column items`); err != nil {
+			t.Errorf("a store of an earlier version: %v", err)
+		}
+		// A view takes no column, and is there for a table of its name.
+		err := reopened(`drop table bridge_pushes`, `create view bridge_pushes as select '' as session, '' as device_jid, '' as url`)
+		if err == nil || !strings.Contains(err.Error(), "add items to bridge_pushes") {
+			t.Errorf("a column that cannot be added: %v", err)
+		}
+	})
 }
 
 // A logged-out session leaves nothing in the bridge's tables but the batches it

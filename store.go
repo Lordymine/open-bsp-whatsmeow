@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -76,11 +75,11 @@ func postgresPool(databaseURL string) (*sql.DB, error) {
 	if !strings.Contains(dsn, "default_query_exec_mode") {
 		appendParam("default_query_exec_mode=simple_protocol")
 	}
-	connector, err := stdlib.GetDefaultDriver().(driver.DriverContext).OpenConnector(dsn)
+	config, err := answeredInTime(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
-	return sql.OpenDB(plainPostgres{connector}), nil
+	return sql.OpenDB(plainPostgres{stdlib.GetConnector(*config)}), nil
 }
 
 func openPostgres(ctx context.Context, databaseURL string, log waLog.Logger) (*Store, error) {
@@ -346,7 +345,8 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 	}
 
 	// Existing databases predate these columns; neither engine has a portable
-	// IF NOT EXISTS for one, so the duplicate-column error is the no-op path.
+	// IF NOT EXISTS for one, so each is read first, and one that is not there and cannot be
+	// added ends the start: a bridge without it would fail at each statement that names it.
 	for _, column := range []struct{ table, name, is string }{
 		{"bridge_sessions", "agent_id", "text not null default ''"},
 		{"bridge_sessions", "webhook_url", "text not null default ''"},
@@ -360,9 +360,14 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 		{"bridge_stream_media", "tries", "integer not null default 0"},
 		{"bridge_pushes", "items", fmt.Sprintf("integer not null default %d", STREAM_LIMIT)},
 	} {
-		if _, err := db.ExecContext(ctx, `alter table `+column.table+` add column `+column.name+` `+column.is); err == nil {
-			log.Infof("Added %s.%s", column.table, column.name)
+		_, missing := db.ExecContext(ctx, `select `+column.name+` from `+column.table+` where 1 = 0`)
+		if missing == nil {
+			continue
 		}
+		if _, err := db.ExecContext(ctx, `alter table `+column.table+` add column `+column.name+` `+column.is); err != nil {
+			return nil, fmt.Errorf("add %s to %s: %w, after %w", column.name, column.table, err, missing)
+		}
+		log.Infof("Added %s.%s", column.table, column.name)
 	}
 
 	if err := keySessionRows(ctx, db, log); err != nil {

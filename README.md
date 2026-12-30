@@ -100,6 +100,14 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   check over HTTP that the new container has to pass before the old one is stopped
   blocks the deploy, since the one that waits answers `503`: check that its port takes
   a TCP connection. On SQLite it takes none, so there the old one is stopped first.
+- **It never waits without limit for its database** — what the bridge asked of Postgres
+  has failed once nothing has come back for 5 minutes. The answer may be lost for good,
+  behind a pooler most of all, while every connection looks in order. At the start that
+  ends the bridge with exit code 1 and says why, and whatever runs it has to start it
+  again; later it is an error like any other of the store's. An answer that keeps coming
+  is never cut, however long it is, nor a connection nobody uses. But **a single
+  statement that takes over 5 minutes is cut**, and at a start each time: a migration that
+  may take as long goes in smaller steps.
 - **Posts everything** — what the account sends from its phone becomes outgoing rows.
   What the bridge sends does not come back, only its statuses do: WhatsApp returns nothing
   to the device that sent it. That is certain of a direct chat, where the library encrypts
@@ -111,7 +119,7 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 
 | Env             | Required | Description                                             |
 | --------------- | -------- | ------------------------------------------------------- |
-| `DATABASE_URL`  | yes      | Database DSN; the engine follows the scheme. `postgres://…` — `search_path=whatsmeow` and `default_query_exec_mode=simple_protocol` appended if absent; connect directly, or through a pooler in session mode: behind one in transaction mode no lock on the store holds, and the bridge says so and does not start. `file:…` / `sqlite:…` — embedded SQLite, no server to run; `foreign_keys`, `journal_mode=WAL` and `busy_timeout` pragmas appended if absent. Put the file on a persistent volume: it holds the session. The bridge keeps it, and what SQLite writes beside it, readable by its own user only, whatever the umask, one an earlier version made too |
+| `DATABASE_URL`  | yes      | Database DSN; the engine follows the scheme. `postgres://…` — `search_path=whatsmeow` and `default_query_exec_mode=simple_protocol` appended if absent, and 30 seconds for a connection to open (`connect_timeout`, in seconds, says another time); connect directly, or through a pooler in session mode: behind one in transaction mode no lock on the store holds, and the bridge says so and does not start. `file:…` / `sqlite:…` — embedded SQLite, no server to run; `foreign_keys`, `journal_mode=WAL` and `busy_timeout` pragmas appended if absent. Put the file on a persistent volume: it holds the session. The bridge keeps it, and what SQLite writes beside it, readable by its own user only, whatever the umask, one an earlier version made too |
 | `OPENBSP_URL`   | no       | Where a session paired under contract 1 delivers when its pairing named no `webhook_url`, e.g. `http://kong:8000/functions/v1`. Unset ⇒ every such pairing must name one. Contract 2's push always names its own, and a pull pairing names none |
 | `BRIDGE_TOKEN`  | yes      | Shared bearer token (must match `WHATSAPP_WEB_TOKEN` in OpenBSP), both ways: the bridge posts with it, and every call to the bridge, the reads of a stream and its files included, carries it |
 | `LISTEN_ADDR`   | no       | Default `:$PORT` (PaaS convention) or `127.0.0.1:8081`. `unix:<path>` listens on a Unix socket that only the bridge's own user may open; a live bridge already on the path is refused |
