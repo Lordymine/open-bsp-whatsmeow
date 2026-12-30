@@ -192,12 +192,12 @@ func TestAMessageNotWrittenIsLeftForItsReplay(t *testing.T) {
 }
 
 // A message that can never be written is let go on its fifth try, the count kept
-// across a restart, with a gap of cause intake that names its chat. Catches a
+// across a restart, with a gap of cause intake that names its chat, once. Catches a
 // poison message owed forever, its plaintext at rest in the buffer, when every
-// replay comes with a restart that forgets the count.
+// replay comes with a restart that forgets the count, or when its tries begin again.
 func TestAMessageNeverWrittenIsLetGoWithAGap(t *testing.T) {
 	m, session, mapping := intakeHarness(t)
-	failInserts(t, m.store, "POISON")
+	restore := failInserts(t, m.store, "POISON")
 	poison := textFrom("P1", "POISON")
 
 	for try := 1; try <= 2; try++ {
@@ -224,9 +224,65 @@ func TestAMessageNeverWrittenIsLetGoWithAGap(t *testing.T) {
 		!strings.Contains(string(items[0].Body), `"chats":["`+anaJID.User+`"]`) {
 		t.Errorf("the gap says %v", gap)
 	}
-	var tries int
-	if err := m.store.DB.QueryRow(`select count(*) from bridge_intake_tries`).Scan(&tries); err != nil || tries != 0 {
-		t.Errorf("a message let go keeps its tries: %d (%v)", tries, err)
+
+	// WhatsApp brings it again all the same, to this process and to the next
+	for range 2 {
+		if !m.handleEvent(session, poison) {
+			t.Error("a message let go is owed again")
+		}
+		m, session = restarted(t, m, mapping)
+	}
+	if n := len(readStream(t, m.stream, session.key().String(), "", 0)); n != 1 {
+		t.Errorf("%d items for a message let go once", n)
+	}
+	if lost, err := m.unwrittenLoss(context.Background(), session.key().String()); err != nil || lost.count != 0 {
+		t.Errorf("a message whose gap was written is %d lost if the device is replaced (%v)", lost.count, err)
+	}
+	restore()
+	if handled(t, m, session, poison); len(triesOf(t, m)) != 0 {
+		t.Errorf("a message written after all keeps the tries %v", triesOf(t, m))
+	}
+}
+
+// A message is let go once its gap is written, and not before. Catches one lost in silence
+// because its last try was counted, and its gap refused.
+func TestAMessageWhoseGapIsNotWrittenIsOwed(t *testing.T) {
+	m, session, _ := intakeHarness(t)
+	restore := failInserts(t, m.store, "")
+	for try := range 2 * INTAKE_TRIES {
+		if m.handleEvent(session, textFrom("M1", "hola")) {
+			t.Fatalf("try %d was reported handled, with nothing written", try+1)
+		}
+	}
+	restore()
+	failInserts(t, m.store, "hola")
+	if !m.handleEvent(session, textFrom("M1", "hola")) {
+		t.Error("a message is owed for ever")
+	}
+	if words := wordsOf(t, m.stream, session.key().String()); fmt.Sprint(words) != "[gap/org/intake]" {
+		t.Errorf("the stream says %v, want the gap", words)
+	}
+}
+
+// The tries at the messages let go are kept for as long as WhatsApp keeps a message, and
+// no longer, however long the process runs. Catches a table that only grows.
+func TestTheTriesOfOldMessagesAreForgotten(t *testing.T) {
+	m, session, _ := intakeHarness(t)
+	failInserts(t, m.store, "POISON")
+	for i, id := range []string{"P1", "P2"} {
+		for range INTAKE_TRIES {
+			m.handleEvent(session, textFrom(id, "POISON"))
+		}
+		if tries := triesOf(t, m); fmt.Sprint(tries) != "[5]" {
+			t.Errorf("with %d messages let go the tries %v are kept, want the last one's", i+1, tries)
+		}
+		if _, err := m.store.DB.Exec(`update bridge_intake_tries set at = $1`,
+			time.Now().Add(-INTAKE_TRIES_KEPT-time.Minute).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m.tries.failed(session.key().String(), "P1") || !m.tries.failed(session.key().String(), "P2") {
+		t.Error("the process remembers other messages than the store")
 	}
 }
 

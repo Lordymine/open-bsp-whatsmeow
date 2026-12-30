@@ -173,6 +173,9 @@ func (m *Manager) handle(session *Session, evt any) error {
 	case *events.Message:
 		return m.handleMessage(session, v)
 
+	case *unbuffered:
+		return fmt.Errorf("whatsmeow could not keep it: %w", v.err)
+
 	case *events.Receipt:
 		return m.handleReceipt(session, v)
 

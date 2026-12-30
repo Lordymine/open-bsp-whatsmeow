@@ -1452,16 +1452,17 @@ silence.
 | | WhatsApp (whatsmeow) | Telegram (gotd) |
 |---|---|---|
 | Where intake is | A message decrypted | An update applied |
-| What holds it until it is written | whatsmeow's decrypted-event buffer: the plaintext waits in the store, for seconds, until the bridge's handler reports it written. A failed write leaves it there, and the platform's redelivery replays it: the session reconnects once the store takes writes again, so it comes then. | The update state (pts, qts, seq, a channel's pts), stored only after the handler. The handler retries its write until it lands, and never fails. |
+| What holds it until it is written | whatsmeow's decrypted-event buffer: the plaintext waits in the store, for seconds, until the bridge's handler reports it written. A failed write leaves it there, and the platform's redelivery replays it: the session reconnects once the store takes writes again, so it comes then. So does one the buffer could not take. | The update state (pts, qts, seq, a channel's pts), stored only after the handler. The handler retries its write until it lands, and never fails. |
 | Acknowledged on receipt | Receipts, a group's notifications, calls, app state, the blocklist: retried, then an `intake` gap | Nothing |
 | Held in memory only | Nothing: a reconnect's offline queue is held in the store | Nothing |
 | Plaintext at rest | Seconds, in the buffer, on the bridge's disk | None outside the stream, but for what waits until its chat can be judged ([How a rule judges](#how-a-rule-judges)), for the session's window at most |
 
 One event that can never be written (its conversion fails every time) is
 dropped after five tries, with an `intake` gap naming its chat, so it never
-holds up the events behind it. A history sync let go the same way names the
-chats it held and how many messages when it was fetched; one never fetched
-names only when, in any chat.
+holds up the events behind it. A WhatsApp message lost before the bridge read
+whose it is may be in any chat, and the gap names none; WhatsApp still has it, so it
+may come after its gap. A history sync let go the same way names the chats it held and
+how many messages when it was fetched; one never fetched names only when, in any chat.
 
 A consumer deduplicates:
 

@@ -25,11 +25,12 @@ import (
 // outbox, the offline hold or the kept history. A write that fails leaves the
 // message unacknowledged and its plaintext in the buffer; WhatsApp delivers it
 // again, on the next connection, and whatsmeow replays it from the buffer
-// without decrypting twice. Nothing waits in memory alone.
+// without decrypting twice. One the buffer itself refuses is owed the same way,
+// though the handler never sees it (unwritten.go). Nothing waits in memory alone.
 //
 // A message that is never written, however often it comes back (its conversion
 // panics, the store refuses its row), is let go after INTAKE_TRIES, with a gap
-// of cause "intake" that names its chat, so it is not owed forever.
+// of cause "intake" that names its chat, when it is known, so it is not owed forever.
 
 // INTAKE_TRIES is how many times one message is tried before it is let go.
 const INTAKE_TRIES = 5
@@ -91,12 +92,22 @@ func (t *intakeTries) failed(session, id string) bool {
 // loadIntakeTries reads the messages a previous process failed to write, past
 // those WhatsApp will not deliver again.
 func (m *Manager) loadIntakeTries(ctx context.Context) error {
-	if _, err := m.store.DB.ExecContext(ctx, `
-		delete from bridge_intake_tries where at < $1`,
-		time.Now().Add(-INTAKE_TRIES_KEPT).UnixMilli()); err != nil {
+	if err := m.forgetOldTries(ctx); err != nil {
 		return err
 	}
-	rows, err := m.store.DB.QueryContext(ctx, `select address, message_id from bridge_intake_tries`)
+	return m.noteTries(ctx, true, `select address, message_id from bridge_intake_tries`)
+}
+
+// forgetOldTries forgets the tries at messages WhatsApp will not deliver again.
+func (m *Manager) forgetOldTries(ctx context.Context) error {
+	return m.noteTries(ctx, false, `
+		delete from bridge_intake_tries where at < $1 returning address, message_id`,
+		time.Now().Add(-INTAKE_TRIES_KEPT).UnixMilli())
+}
+
+// noteTries notes the messages query answers.
+func (m *Manager) noteTries(ctx context.Context, failing bool, query string, args ...any) error {
+	rows, err := m.store.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -106,7 +117,7 @@ func (m *Manager) loadIntakeTries(ctx context.Context) error {
 		if err := rows.Scan(&session, &id); err != nil {
 			return err
 		}
-		m.tries.note(session, id, true)
+		m.tries.note(session, id, failing)
 	}
 	return rows.Err()
 }
@@ -157,8 +168,8 @@ func (m *Manager) heard(session *Session, evt any) bool {
 	session.handing.RLock()
 	defer session.handing.RUnlock()
 	err := m.handleSafely(session, evt)
-	message, ok := evt.(*events.Message)
-	if !ok {
+	id, message := messageID(evt)
+	if !message {
 		if err == nil {
 			return true
 		}
@@ -169,7 +180,7 @@ func (m *Manager) heard(session *Session, evt any) bool {
 		return false
 	}
 
-	key, id := session.key().String(), message.Info.ID
+	key := session.key().String()
 	if errors.Is(err, errUnjudged) {
 		// nothing is wrong with the message: it waits for its rule, uncounted
 		m.log.Errorf("Message %s for %s held back until its rule reads: %v", id, key, err)
@@ -181,36 +192,82 @@ func (m *Manager) heard(session *Session, evt any) bool {
 		return true
 	}
 
-	tries, terr := m.countTry(key, id)
+	tries, terr := m.triesAt(key, id)
+	switch {
+	case terr != nil:
+	case tries >= INTAKE_TRIES:
+		m.log.Warnf("Message %s for %s came again and is not written, as its gap said: %v", id, key, err)
+		return true
+	case tries == INTAKE_TRIES-1:
+		return m.letGo(session, evt, id, err)
+	default:
+		tries, terr = m.countTry(key, id)
+	}
 	if terr != nil {
 		m.log.Errorf("Message %s for %s not written, left for WhatsApp to deliver again: %v (its try not counted: %v)",
 			id, key, err, terr)
 		return false
 	}
-	if tries < INTAKE_TRIES {
-		m.log.Errorf("Message %s for %s not written (try %d of %d), left for WhatsApp to deliver again: %v",
-			id, key, tries, INTAKE_TRIES, err)
-		return false
-	}
+	m.log.Errorf("Message %s for %s not written (try %d of %d), left for WhatsApp to deliver again: %v",
+		id, key, tries, INTAKE_TRIES, err)
+	return false
+}
 
-	at := message.Info.Timestamp
-	if at.IsZero() {
-		at = time.Now()
-	}
-	lost := loss{from: at, to: at, count: 1}
-	if chat := conversationOf(session, message.Info.MessageSource); chat != "" {
-		lost.chat(chat)
-	} else {
-		lost.anyChat = true
-	}
+// letGo lets a message go that failed its last try with err, with a gap. The try is
+// counted once the gap is written, so a message with INTAKE_TRIES counted has been let go
+// and said. They are kept, for WhatsApp may bring it at every connection all the same:
+// whatsmeow acknowledges nothing it could not keep. What forgets them is the message
+// written after all, or INTAKE_TRIES_KEPT.
+func (m *Manager) letGo(session *Session, evt any, id string, err error) bool {
+	key, lost := session.key().String(), messageLoss(session, evt)
 	if gerr := m.writeGap(session, lost.extra(gapIntake)); gerr != nil {
-		m.log.Errorf("Message %s for %s failed %d times, and its gap with it: %v", id, key, tries, gerr)
+		m.log.Errorf("Message %s for %s failed %d times, and its gap with it: %v", id, key, INTAKE_TRIES, gerr)
 		return false
 	}
-	m.log.Errorf("Message %s for %s failed %d times, let go with a gap: %v", id, key, tries, err)
-	m.forgetTry(key, id)
+	m.log.Errorf("Message %s for %s failed %d times, let go with a gap: %v", id, key, INTAKE_TRIES, err)
 	m.forgetTry(key, mediaTry(id))
+	if _, err := m.countTry(key, id); err != nil {
+		m.log.Warnf("Count the last try of message %s for %s failed, its gap is said again if it comes: %v", id, key, err)
+	}
+	if err := m.forgetOldTries(context.Background()); err != nil {
+		m.log.Warnf("Forget the tries of old messages failed: %v", err)
+	}
 	return true
+}
+
+// messageID is what the tries at a message are counted under: its id or, of one
+// whatsmeow could not keep, its hash. ok is false for an event that is no message.
+func messageID(evt any) (id string, ok bool) {
+	switch v := evt.(type) {
+	case *events.Message:
+		return v.Info.ID, true
+	case *unbuffered:
+		return v.hash, true
+	}
+	return "", false
+}
+
+// messageLoss is the loss of a message let go: when it was sent and in which chat, or
+// now and in any chat when it does not say.
+func messageLoss(session *Session, evt any) loss {
+	at, chat := time.Now(), ""
+	if message, ok := evt.(*events.Message); ok {
+		chat = conversationOf(session, message.Info.MessageSource)
+		if !message.Info.Timestamp.IsZero() {
+			at = message.Info.Timestamp
+		}
+	}
+	lost := loss{from: at, to: at, count: 1, anyChat: chat == ""}
+	lost.chat(chat)
+	return lost
+}
+
+// triesAt is how many tries at id are counted.
+func (m *Manager) triesAt(session, id string) (tries int, err error) {
+	err = m.store.DB.QueryRow(`
+		select coalesce(max(tries), 0) from bridge_intake_tries where address = $1 and message_id = $2`,
+		session, id).Scan(&tries)
+	return tries, err
 }
 
 // countTry counts one more try at id, a message's or its file's (mediaTry), and
@@ -810,8 +867,8 @@ func (m *Manager) letHistoryGo(session *Session) {
 
 // unwrittenLoss is what the tries kept under a session's key stand for: messages
 // its device failed to write and left for WhatsApp to deliver again, which a
-// device replaced never is. Their chats are not kept, so the loss may be in any
-// chat; count is 0 when there are none.
+// device replaced never is. One let go was said already. Their chats are not kept, so
+// the loss may be in any chat; count is 0 when there are none.
 func (m *Manager) unwrittenLoss(ctx context.Context, key string) (loss, error) {
 	var (
 		count    int
@@ -819,9 +876,9 @@ func (m *Manager) unwrittenLoss(ctx context.Context, key string) (loss, error) {
 	)
 	// a message whose file the process stopped over may have a row for each
 	if err := m.store.DB.QueryRowContext(ctx, `
-		select count(*), min(at), max(at) from bridge_intake_tries tried where address = $1
+		select count(*), min(at), max(at) from bridge_intake_tries tried where address = $1 and tries < $3
 		and not exists (select 1 from bridge_intake_tries other
-			where other.address = tried.address and tried.message_id = $2 || other.message_id)`, key, mediaTry(""),
+			where other.address = tried.address and tried.message_id = $2 || other.message_id)`, key, mediaTry(""), INTAKE_TRIES,
 	).Scan(&count, &from, &to); err != nil {
 		return loss{}, err
 	}

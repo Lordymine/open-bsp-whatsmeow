@@ -46,6 +46,10 @@ type keyring struct {
 	// Held while a device's row and its sealed copy are written or dropped: they
 	// are kept by JID, which two devices of a number can have had in turn.
 	writes sync.Mutex
+
+	// The stores a device is given, as its session hears of them (Manager.told); nil
+	// with no manager, which leaves them as they are.
+	told func(*store.Device, store.AllSessionSpecificStores) store.AllSessionSpecificStores
 }
 
 // carried names a device by the keys it carries: its JID, which WhatsApp may give
@@ -180,11 +184,15 @@ func (k *keyring) seal(ctx context.Context, device *store.Device, owner string) 
 	return sealed, nil
 }
 
-// initialize gives device the stores sqlstore gives a device it builds itself:
-// sqlstore initializes only the object it is handed, and a sealed device's row is
-// written from a copy.
+// initialize gives device its stores and its container. They are those sqlstore gives a
+// device it builds itself, but that a write of whatsmeow's that fails is told to the
+// device's session (unwritten.go).
 func (k *keyring) initialize(device *store.Device, container store.DeviceContainer) {
-	device.SetAllStores(sqlstore.NewSQLStore(k.inner, *device.ID))
+	var stores store.AllSessionSpecificStores = sqlstore.NewSQLStore(k.inner, *device.ID)
+	if k.told != nil {
+		stores = k.told(device, stores)
+	}
+	device.SetAllStores(stores)
 	device.LIDs = k.inner.LIDMap
 	device.Container = container
 	device.Initialized = true
@@ -206,7 +214,7 @@ func (k *keyring) open(ctx context.Context, device *store.Device, owner string) 
 		}
 		return nil
 	}
-	device.Container = k.clearContainer()
+	k.initialize(device, k.clearContainer())
 	if k.sealer == nil {
 		return nil
 	}
@@ -399,7 +407,7 @@ func (c *deviceContainer) PutDevice(ctx context.Context, device *store.Device) e
 	if c.clear {
 		err := k.inner.PutDevice(ctx, device)
 		if first {
-			device.Container = c // sqlstore gives a device it saves first its own
+			k.initialize(device, c) // over what sqlstore gives a device it saves first
 		}
 		return err
 	}

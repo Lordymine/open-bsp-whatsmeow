@@ -524,7 +524,7 @@ func (m *Manager) dialResumed(session *Session) {
 }
 
 func NewManager(st *Store, openbsp *OpenBSP, log waLog.Logger) *Manager {
-	return &Manager{
+	m := &Manager{
 		store:      st,
 		openbsp:    openbsp,
 		outbox:     NewOutbox(st.DB, openbsp, log.Sub("outbox")),
@@ -534,6 +534,8 @@ func NewManager(st *Store, openbsp *OpenBSP, log waLog.Logger) *Manager {
 		pending:    make(map[string]*PendingSession),
 		redelivery: REDELIVER_PROBE,
 	}
+	st.keys.told = m.told
+	return m
 }
 
 func randomID() string {
