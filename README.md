@@ -46,9 +46,9 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 - **A file stays on WhatsApp's servers until it is asked for** — of one in a
   stream the bridge keeps where it is, the key that opens it and what its sender
   says of it, and downloads it on the consumer's `GET`: no file goes through the
-  database. WhatsApp signs a file's link for some 30 days from its message, and an
-  item waits a week at most, unless `WINDOW_MAX_HOURS` says otherwise. Contract 1's
-  push takes each file as its message comes.
+  database. WhatsApp usually signs a file's link for some 30 days from its message,
+  and an item waits a week at most, unless `WINDOW_MAX_HOURS` says otherwise.
+  Contract 1's push takes each file as its message comes.
 - **Files fit in memory** — a file is held whole while it is handled, so the
   ones handled at once, over every session, have room for 364 MB, each counted
   twice, and one that does not fit waits. The files carried (sent, or handed to
@@ -61,16 +61,17 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   sessions, 15 minutes at a time.
 - **A file has a limit** — 50 MB in a stream, 100 MB for contract 1's push. One
   its sender declares over it is not downloaded, and none is read past it
-  whatever it declared: a stream's answers `413`. One that stopped the process
-  three times, as it was read, answers `404 gone`. Under contract 1 the message
-  of either arrives as a `media_placeholder` with the reason.
+  whatever it declared: a stream's answers `413`. One that failed or stopped the
+  process five times, as it was read, answers `404 gone`. Under contract 1 the
+  message of one too large, or that stopped the process three times, arrives as a
+  `media_placeholder` with the reason.
 - **A file that stops moving is let go** — a server of WhatsApp's that sends
-  nothing for 20 seconds is left for the next one. A download that stalls, or is
-  still coming after 15 minutes, answers `503` to whoever asked for the file, who
-  asks again. Contract 1's is tried five times over some seven minutes, then its
-  message arrives as a `media_placeholder`, as does one still coming after 15
-  minutes. What the session hears meanwhile waits behind it, in its order; no
-  other session's does. A consumer that reads nothing of a file for 10 seconds is
+  nothing for 20 seconds is left for the next one. A download that stalls answers
+  `503` to whoever asked for the file, who asks again, and one still coming after 15
+  minutes is given up: `404 gone`. Contract 1's is tried five times over some seven
+  minutes, then its message arrives as a `media_placeholder`, as does one still
+  coming after 15 minutes. What the session hears meanwhile waits behind it, in its
+  order; no other session's does. A consumer that reads nothing of a file for 10 seconds is
   let go, and so is contract 1's receiver when it takes nothing for 30. A receiver
   that is slow and takes the file has up to 5 minutes for it. One receiver has half
   the room at most, so beside a slow one the others' files up to 50 MB go on, until
@@ -118,7 +119,7 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 | `LOG_LEVEL`     | no       | Default `INFO`. Levels are colored on a terminal unless `NO_COLOR` is set |
 | `HISTORY_MAX_MB` | no      | The largest history sync the bridge imports, in MB as it inflates. Default `128`. What one takes in memory is many times that. See [History and memory](#history-and-memory) |
 | `WINDOW_HOURS`  | no       | How long an item stays owed, pulled or posted, for a session that asks no `window_hours` of its own. Default `12`, v0.3.0's. Past it the item is dropped and a `gap` word says so |
-| `WINDOW_MAX_HOURS` | no    | The longest window a session may ask; more is `422 invalid`. Default `168` (a week), and never shorter than `WINDOW_HOURS`. WhatsApp serves a file for some 30 days from its message, so with more than `720` one may be gone before its item is read |
+| `WINDOW_MAX_HOURS` | no    | The longest window a session may ask; more is `422 invalid`. Default `168` (a week), and never shorter than `WINDOW_HOURS`. WhatsApp usually serves a file for some 30 days from its message, so with more than `720` one may be gone before its item is read |
 | `DEVICE_NAME`   | no       | The name the phone lists the bridge under in Linked devices. Default `OpenBSP`. Fixed at pairing: a device already linked keeps its name |
 | `SEALER`        | no       | What seals each session's long-term keys: `kms`, `file`, or unset for none, as before. See [Sealing](#sealing) |
 | `SEALER_KMS_KEY` | with `kms` | The Cloud KMS key's resource name, `projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`. The process calls it with its application default credentials, which must be allowed to encrypt and decrypt with it |
@@ -192,12 +193,14 @@ where it was; there is no step to run. It serves contract 2.2, as v0.6.0 does.
 ([Media](API.md#media)), where v0.6.0 downloaded each as its message came and kept its
 bytes in the database. For a consumer that reads a stream:
 
-- **A `GET` of a file takes as long as WhatsApp's servers do**, and its first byte comes
-  once the last one is downloaded. Give it minutes, and look at how long a proxy in
-  between waits for an answer to start.
-- **It may be refused for now**, with `503 not_connected` or `upstream`, or `429`: ask
-  again before acknowledging its item. `404 gone` is for good, and a session that ends
-  takes with it the files nobody read.
+- **A `GET` of a file waits for WhatsApp's servers**, and its first byte comes once the
+  last one is downloaded. It answers within 90 seconds: a file that takes longer is a
+  `503 upstream`, its download goes on, and whoever asks again has it.
+- **It may be refused for now**, with `503 not_connected`, `upstream` or
+  `keys_unavailable`, or `429`: ask again before acknowledging its item. `404 gone` is for
+  good, what a file answers from its fifth try that fails on, and a session that ends takes
+  with it the files nobody read.
+- **A profile's picture that cannot be had now is `404 gone`** at once: go on without it.
 - **A file over 50 MB arrives as a `file`**, where it was a `media_placeholder`, and
   asking for it answers `413 too_large`. So does one that WhatsApp's servers no longer
   have, which answers `404 gone`.

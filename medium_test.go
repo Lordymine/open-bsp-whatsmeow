@@ -379,7 +379,7 @@ func TestAMediumLargerThanIsTakenIsNeverAnswered(t *testing.T) {
 		"larger than it declared, and taken": {declared: 10, asks: "?max_bytes=400", status: http.StatusOK, asked: 2},
 		"undeclared, and taken":              {declared: 0, status: http.StatusOK, asked: 1},
 		"larger than it declared and than is taken": {declared: 10, asks: "?max_bytes=300",
-			status: http.StatusRequestEntityTooLarge, size: 301, asked: 2},
+			status: http.StatusRequestEntityTooLarge, size: 400, asked: 2},
 		"without end": {declared: 10, length: -1, status: http.StatusRequestEntityTooLarge, size: STREAM_MEDIA_MAX + 1, asked: 2},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -524,8 +524,12 @@ func TestAMediumIsGoneOnlyForGood(t *testing.T) {
 			if bytes.Contains(data, []byte(signature)) || bytes.Contains(data, []byte("127.0.0.1")) {
 				t.Errorf("the answer says the file's link: %s", data)
 			}
-			if tries := triesAt(t, m); tries != 0 {
-				t.Errorf("a try that ended is counted as %d the process stopped in", tries)
+			failed := 0 // a try that says something of the file, and not that it is gone, stays counted
+			if test.want == upstream && name != "too many asks" {
+				failed = 1
+			}
+			if tries := triesAt(t, m); tries != failed {
+				t.Errorf("%d tries are counted, want %d", tries, failed)
 			}
 			if test.want != upstream {
 				return
@@ -626,7 +630,7 @@ func TestAMediumsSessionSaysWhatItsAnswerIs(t *testing.T) {
 }
 
 // A file that stops the process (out of memory, killed) is asked for again after every
-// start, and is gone once it has done so MEDIA_TRIES times: each try is in the store before
+// start, and is gone once it has done so MEDIUM_TRIES times: each try is in the store before
 // the file is touched. Catches a poison file that stops the bridge for as long as its item is
 // owed, and its reader never gets past it.
 func TestAMediumThatStopsTheProcessIsGone(t *testing.T) {
@@ -644,7 +648,7 @@ func TestAMediumThatStopsTheProcessIsGone(t *testing.T) {
 	handled(t, m, session, documentFrom("D1", 400))
 	uri := uriOf(t, m, session)
 	setFor(t, &readBudget, readBudget)
-	for try := 1; try <= MEDIA_TRIES; try++ {
+	for try := 1; try <= MEDIUM_TRIES; try++ {
 		readBudget = &budget{small: newLane(READ_SMALL), large: newLane(READ_LARGE)} // each process's own
 		m.wire = stops
 		server := serverOf(t, m)
@@ -673,8 +677,8 @@ func TestAMediumThatStopsTheProcessIsGone(t *testing.T) {
 	for range 2 { // and stays so
 		resp, data := getMedium(t, server, session, uri)
 		if code, _ := refusalOf(t, data); resp.StatusCode != http.StatusNotFound || code != "gone" ||
-			!strings.Contains(string(data), "the bridge stopped 3 times while it handled this file") {
-			t.Errorf("a file that stopped the process %d times: %d %s", MEDIA_TRIES, resp.StatusCode, data)
+			!strings.Contains(string(data), "5 tries at it failed, or stopped the bridge") {
+			t.Errorf("a file that stopped the process %d times: %d %s", MEDIUM_TRIES, resp.StatusCode, data)
 		}
 	}
 	if n := wire.asked("Download"); n != 0 {
@@ -682,9 +686,95 @@ func TestAMediumThatStopsTheProcessIsGone(t *testing.T) {
 	}
 }
 
-// A file asked for by several at once, or that waits for its room, was not one more the
-// process stopped over. Catches a reader that asks again before its first try is over, or a
-// busy bridge that restarts, taking an ordinary file for a poison one.
+// A file that keeps failing is gone after MEDIUM_TRIES tries, at the last of them and
+// whatever restarts in between, and one that crawls at the first. A failure that says nothing
+// of the file is no try at it: the session has no link, the servers take no more asks, the
+// store does not take the try back. Catches a file nobody can have that holds all that comes
+// after it until the window ends, and a good one lost for an account offline a while.
+func TestAMediumThatKeepsFailingIsGone(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		file := bytes.Repeat([]byte("%PDF"), 100)
+		sent := sealFile(whatsmeow.MediaDocument, "/v/file", file)
+		m, session, server, servers := lazyHarness(t, newStore())
+		answers := func(code int) http.HandlerFunc {
+			return func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(code)
+			}
+		}
+		instead := func(answer http.HandlerFunc) {
+			servers.mu.Lock()
+			defer servers.mu.Unlock()
+			servers.instead = answer
+		}
+		says := func(uri, when string, status int, says string) {
+			t.Helper()
+			if resp, data := getMedium(t, server, session, uri); resp.StatusCode != status || !strings.Contains(string(data), says) {
+				t.Fatalf("%s: %d %.200s, want %d %s", when, resp.StatusCode, data, status, says)
+			}
+		}
+		execs := func(statement string) {
+			if _, err := m.store.DB.Exec(statement); err != nil {
+				t.Error(err)
+			}
+		}
+		servers.has(sent)
+		handled(t, m, session, sent.document("D1", len(file)))
+		uri := uriOf(t, m, session)
+
+		instead(answers(http.StatusInternalServerError))
+		for range MEDIUM_TRIES + 1 {
+			says(uri, "with no link", http.StatusServiceUnavailable, `"not_connected"`)
+		}
+		m.wire = func(*Session) waWire { return linkedClient{session.Client} }
+		instead(answers(http.StatusTooManyRequests))
+		for range MEDIUM_TRIES + 1 {
+			says(uri, "too many asks", http.StatusServiceUnavailable, `"upstream"`)
+		}
+		instead(func(w http.ResponseWriter, _ *http.Request) {
+			execs(`alter table bridge_stream_media rename to out_a_while`)
+			_, _ = w.Write(sent.bytes)
+		})
+		for range MEDIUM_TRIES + 1 {
+			says(uri, "a store that fails meanwhile", http.StatusOK, string(file))
+			execs(`alter table out_a_while rename to bridge_stream_media`)
+			if tries := triesAt(t, m); tries != 1 {
+				t.Fatalf("the try the store did not take back, and no other, is counted: %d", tries)
+			}
+		}
+
+		instead(answers(http.StatusInternalServerError))
+		for range MEDIUM_TRIES - 1 {
+			says(uri, "a file that fails", http.StatusServiceUnavailable, `"upstream"`)
+			m.stream = &Stream{db: m.store.DB, log: waLog.Noop, lanes: m.stream.lanes, untaken: map[string]int{}} // the count is on its row
+		}
+		says(uri, "at the last try", http.StatusNotFound, `"gone"`)
+		instead(nil)
+		asked := servers.asked.Load()
+		says(uri, "from then on", http.StatusNotFound, `"gone"`)
+		if servers.asked.Load() != asked {
+			t.Error("a file that is gone was asked for")
+		}
+
+		setFor(t, &DOWNLOAD_LONGEST, 300*time.Millisecond)
+		instead(func(w http.ResponseWriter, r *http.Request) {
+			for r.Context().Err() == nil {
+				_, _ = w.Write([]byte("%"))
+				w.(http.Flusher).Flush()
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
+		handled(t, m, session, sent.document("D2", len(file)))
+		crawls := uriOf(t, m, session)
+		says(crawls, "a file that crawls", http.StatusNotFound, `"gone"`)
+		instead(nil)
+		says(crawls, "from then on", http.StatusNotFound, `"gone"`)
+	})
+}
+
+// A file asked for by several at once is downloaded once, for them all, and one that waits
+// for its room is no try yet. Catches a reader that asks again before its first try is over,
+// or a busy bridge that restarts, taking an ordinary file for a poison one.
 func TestReadersOfOneMediumAreOneTry(t *testing.T) {
 	m, session, _ := intakeHarness(t)
 	touched, let := make(chan struct{}, 10), make(chan struct{})
@@ -700,7 +790,15 @@ func TestReadersOfOneMediumAreOneTry(t *testing.T) {
 
 	empty := filled(t, readBudget.small)
 	var readers sync.WaitGroup
-	const at = MEDIA_TRIES + 2
+	const at = MEDIUM_TRIES + 2
+	asking := func() (n int) {
+		m.fetches.mu.Lock()
+		defer m.fetches.mu.Unlock()
+		for _, it := range m.fetches.of {
+			n += it.asking
+		}
+		return n
+	}
 	for range at {
 		readers.Go(func() {
 			if resp, data := getMedium(t, server, session, uri); resp.StatusCode != http.StatusOK || string(data) != "%PDF" {
@@ -708,55 +806,129 @@ func TestReadersOfOneMediumAreOneTry(t *testing.T) {
 			}
 		})
 	}
-	time.Sleep(100 * time.Millisecond)
+	for deadline := time.Now().Add(10 * time.Second); asking() != at; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d readers wait for it", asking(), at)
+		}
+	}
 	if tries := triesAt(t, m); tries != 0 {
 		t.Errorf("a file that waits has %d tries", tries)
 	}
 	empty()
-	for range at {
-		<-touched
-	}
+	<-touched
 	if tries := triesAt(t, m); tries != 1 {
 		t.Errorf("%d readers at once are %d tries", at, tries)
 	}
 	close(let)
 	readers.Wait()
-	if tries := triesAt(t, m); tries != 0 {
-		t.Errorf("a file everybody has read keeps %d tries", tries)
+	if tries := triesAt(t, m); tries != 0 || len(touched) != 0 {
+		t.Errorf("a file everybody has read keeps %d tries, and was downloaded %d times more", tries, len(touched))
 	}
 }
 
-// A reader that hangs up ends the download, and its room is given back. Catches a consumer
-// that asks again every time it gives up, each time leaving a download behind.
-func TestAReaderThatHangsUpEndsTheDownload(t *testing.T) {
+// An answer begins within MEDIUM_ANSWER, whatever the file waits for, its room or its bytes,
+// and the download goes on: whoever asks again has the file, downloaded once and none of its
+// tries spent. One nobody comes back for is let go. Catches a proxy in between that gives up
+// on a slow file, which starts over at each ask and is never had.
+func TestASlowMediumIsThereWhenItIsAskedForAgain(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		file := bytes.Repeat([]byte("%PDF"), 100)
+		sent := sealFile(whatsmeow.MediaDocument, "/v/file", file)
+		for name, test := range map[string]struct {
+			room, hangsUp, left bool
+		}{
+			"it waits for its room":  {room: true},
+			"its bytes are slow":     {},
+			"its reader hangs up":    {hangsUp: true},
+			"nobody comes back":      {left: true},
+			"no more than the bytes": {room: true, left: true},
+		} {
+			t.Run(name, func(t *testing.T) {
+				setFor(t, &MEDIUM_ANSWER, 300*time.Millisecond)
+				if test.left {
+					setFor(t, &MEDIUM_KEPT, 50*time.Millisecond)
+				}
+				m, session, server, servers := lazyHarness(t, newStore())
+				m.wire = func(*Session) waWire { return linkedClient{session.Client} }
+				come, let := make(chan struct{}), func() {}
+				if test.room {
+					let = filled(t, readBudget.small)
+					close(come)
+				}
+				servers.instead = func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Length", fmt.Sprint(len(sent.bytes)))
+					_, _ = w.Write(sent.bytes[:100])
+					w.(http.Flusher).Flush()
+					<-come
+					_, _ = w.Write(sent.bytes[100:])
+				}
+				handled(t, m, session, sent.document("D1", len(file)))
+				uri := uriOf(t, m, session)
+				if test.hangsUp {
+					ctx, hangUp := context.WithTimeout(context.Background(), 100*time.Millisecond)
+					defer hangUp()
+					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/sessions/"+session.key().String()+"/"+uri, nil)
+					req.Header.Set("Authorization", "Bearer t")
+					if resp, err := http.DefaultClient.Do(req); err == nil {
+						resp.Body.Close()
+						t.Fatalf("a file that has not come answered %d", resp.StatusCode)
+					}
+				} else {
+					for range 2 {
+						resp, data := getMedium(t, server, session, uri)
+						if code, _ := refusalOf(t, data); resp.StatusCode != http.StatusServiceUnavailable || code != "upstream" || !strings.Contains(string(data), "ask again") {
+							t.Fatalf("while it has not come: %d %.200s", resp.StatusCode, data)
+						}
+					}
+				}
+				if test.room {
+					let()
+				} else {
+					close(come)
+				}
+				if !test.left {
+					resp, data := getMedium(t, server, session, uri)
+					for asks := 1; resp.StatusCode == http.StatusServiceUnavailable && asks < 30; asks++ { // a slow machine
+						resp, data = getMedium(t, server, session, uri)
+					}
+					if resp.StatusCode != http.StatusOK || !bytes.Equal(data, file) {
+						t.Errorf("asked for again: %d %.200s", resp.StatusCode, data)
+					}
+				}
+				for deadline := time.Now().Add(10 * time.Second); servers.asked.Load() == 0 || used(readBudget.small) != 0 || triesAt(t, m) != 0; time.Sleep(time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatalf("%d bytes and %d tries are left of it", used(readBudget.small), triesAt(t, m))
+					}
+				}
+				if asked := servers.asked.Load(); asked != 1 {
+					t.Errorf("it was downloaded %d times", asked)
+				}
+			})
+		}
+	})
+}
+
+// The bridge's stop ends the downloads under way, none of them its file's fault, before the
+// store is let go. Catches a bridge that restarts over a few large files giving them up.
+func TestAStopSpendsNoMediumsTry(t *testing.T) {
 	m, session, server, servers := lazyHarness(t, t.TempDir()+"/bridge.db")
+	m.wire = func(*Session) waWire { return linkedClient{session.Client} }
+	setFor(t, &MEDIUM_ANSWER, 100*time.Millisecond)
+	servers.instead = func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
 	sent := sealFile(whatsmeow.MediaDocument, "/v/file", []byte("%PDF"))
-	ended := make(chan struct{})
-	servers.instead = func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write(sent.bytes[:4])
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
-		close(ended)
-	}
 	handled(t, m, session, sent.document("D1", 4))
 	uri := uriOf(t, m, session)
-	ctx, hangUp := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer hangUp()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/sessions/"+session.key().String()+"/"+uri, nil)
-	req.Header.Set("Authorization", "Bearer t")
-	if resp, err := http.DefaultClient.Do(req); err == nil {
-		resp.Body.Close()
-		t.Fatalf("a file that never comes answered %d", resp.StatusCode)
+	getMedium(t, server, session, uri)
+	if tries := triesAt(t, m); tries != 1 {
+		t.Fatalf("a file on its way has %d tries", tries)
 	}
-	select {
-	case <-ended:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the download goes on with nobody waiting for it")
+	m.Stop()
+	if tries := triesAt(t, m); tries != 0 || used(readBudget.small) != 0 {
+		t.Errorf("%d tries and %d bytes are left of it", tries, used(readBudget.small))
 	}
-	for deadline := time.Now().Add(5 * time.Second); used(readBudget.small) != 0 || triesAt(t, m) != 0; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d bytes and %d tries are left of it", used(readBudget.small), triesAt(t, m))
-		}
+	asked := servers.asked.Load()
+	if resp, _ := getMedium(t, server, session, uri); resp.StatusCode != http.StatusServiceUnavailable || servers.asked.Load() != asked {
+		t.Errorf("a bridge that stops answers %d, and asks", resp.StatusCode)
 	}
 }
 
@@ -850,13 +1022,19 @@ func TestAStoreOfV060(t *testing.T) {
 }
 
 // A profile's picture is asked of WhatsApp when its reader asks: the profile costs one call,
-// the picture's link and bytes nothing until then. One that was taken off or hidden, or that
-// WhatsApp refuses, is gone, a flood is a 429, and what clears by itself says so. Catches a
-// profile's reader that waits on a picture nobody will have again.
+// the picture's link and bytes nothing until then. One that cannot be had now is gone at the
+// first ask, whatever for: taken off, hidden, refused, a flood, no link, a slow server. Only
+// the bridge's own store that fails says to ask again. Catches a profile's reader that asks
+// again for a picture, with the messages that come after it waiting.
 func TestAProfilesPictureIsFetchedWhenItIsAskedFor(t *testing.T) {
 	var serve atomic.Int32 // the status its link answers
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if code := int(serve.Load()); code != http.StatusOK {
+		switch code := int(serve.Load()); code {
+		case http.StatusOK:
+		case http.StatusGatewayTimeout: // says nothing
+			<-r.Context().Done()
+			return
+		default:
 			w.WriteHeader(code)
 			return
 		}
@@ -870,6 +1048,7 @@ func TestAProfilesPictureIsFetchedWhenItIsAskedFor(t *testing.T) {
 		err    error
 		link   int
 		asks   string
+		before func(*Manager, *Session)
 		status int
 		says   string
 	}{
@@ -879,12 +1058,23 @@ func TestAProfilesPictureIsFetchedWhenItIsAskedFor(t *testing.T) {
 		"hidden":               {err: whatsmeow.ErrProfilePictureUnauthorized, status: http.StatusNotFound, says: `"gone"`},
 		"refused":              {err: refused(400), status: http.StatusNotFound, says: `"gone"`},
 		"its link is dead":     {info: link, link: http.StatusForbidden, status: http.StatusNotFound, says: `"gone"`},
-		"flooded":              {err: refused(429), status: http.StatusTooManyRequests, says: `"rate_limited"`},
-		"WhatsApp failed":      {err: refused(500), status: http.StatusServiceUnavailable, says: `"upstream"`},
-		"WhatsApp was silent":  {err: whatsmeow.ErrIQTimedOut, status: http.StatusServiceUnavailable, says: `"upstream"`},
-		"its server failed":    {info: link, link: http.StatusBadGateway, status: http.StatusServiceUnavailable, says: `"upstream"`},
+		"flooded":              {err: refused(429), status: http.StatusNotFound, says: `"gone"`},
+		"WhatsApp failed":      {err: refused(500), status: http.StatusNotFound, says: `"gone"`},
+		"WhatsApp was silent":  {err: whatsmeow.ErrIQTimedOut, status: http.StatusNotFound, says: `"gone"`},
+		"no link":              {err: whatsmeow.ErrNotConnected, status: http.StatusNotFound, says: `"gone"`},
+		"its server failed":    {info: link, link: http.StatusBadGateway, status: http.StatusNotFound, says: `"gone"`},
+		"its server is slow":   {info: link, link: http.StatusGatewayTimeout, status: http.StatusNotFound, says: `"gone"`},
+		"a locked session": {info: link, before: func(_ *Manager, session *Session) { session.locked.Store(true) },
+			status: http.StatusNotFound, says: `"gone"`},
+		"the store fails": {info: link, before: func(m *Manager, _ *Session) {
+			_, _ = m.store.DB.Exec(`create trigger refuse before update on bridge_stream_media begin select raise(abort, 'refused'); end`)
+		}, status: http.StatusInternalServerError, says: `"internal"`},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if test.link == http.StatusGatewayTimeout {
+				setFor(t, &MEDIUM_ANSWER, 200*time.Millisecond)
+				setFor(t, &PICTURE_TIMEOUT, time.Second)
+			}
 			serve.Store(int32(max(test.link, http.StatusOK)))
 			var asked []string
 			wire := &fakeWire{picture: func(jid types.JID, params *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error) {
@@ -896,11 +1086,15 @@ func TestAProfilesPictureIsFetchedWhenItIsAskedFor(t *testing.T) {
 			if len(asked) != 0 || !strings.HasPrefix(uri, "media/") {
 				t.Fatalf("the picture is %q, asked for with %v", uri, asked)
 			}
+			if test.before != nil {
+				test.before(m, session)
+			}
 			resp, data := getMedium(t, server, session, uri+test.asks)
+			m.fetches.running.Wait()
 			if resp.StatusCode != test.status || !strings.Contains(string(data), test.says) || bytes.Contains(data, []byte(signature)) {
 				t.Errorf("answered %d %s, want %d %s", resp.StatusCode, data, test.status, test.says)
 			}
-			if len(asked) == 0 || asked[0] != anaJID.String()+" true" {
+			if test.before == nil && (len(asked) == 0 || asked[0] != anaJID.String()+" true") {
 				t.Errorf("WhatsApp was asked for %v, want ana's thumbnail", asked)
 			}
 			if test.status == http.StatusOK && (resp.Header.Get("Content-Type") != "image/jpeg" || !strings.Contains(resp.Header.Get("Content-Disposition"), anaJID.User+".jpg")) {

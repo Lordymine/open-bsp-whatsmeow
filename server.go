@@ -1503,8 +1503,11 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 // handleMedium answers a medium a stream's item names, pulled or posted, by the uri
 // its file part (or a profile's picture) carries. It is there until that item is
 // acknowledged; after, a 404. One larger than ?max_bytes, or than the bridge serves, is
-// refused before anything of it is downloaded.
+// refused before anything of it is downloaded. The answer begins within MEDIUM_ANSWER, with
+// the medium or a refusal.
 func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
+	ctx, enough := context.WithTimeout(r.Context(), MEDIUM_ANSWER)
+	defer enough()
 	most := int64(STREAM_MEDIA_MAX)
 	if raw := r.URL.Query().Get("max_bytes"); raw != "" {
 		n, err := strconv.ParseInt(raw, 10, 64)
@@ -1514,11 +1517,11 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 		}
 		most = min(most, n)
 	}
-	key, session, ok := s.streamOf(w, r)
+	key, session, ok := s.streamOf(w, r.WithContext(ctx))
 	if !ok {
 		return
 	}
-	medium, err := s.manager.stream.Medium(r.Context(), key, r.PathValue("id"))
+	medium, err := s.manager.stream.Medium(ctx, key, r.PathValue("id"))
 	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
@@ -1527,28 +1530,28 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusNotFound, "gone", "no such medium: its item was read, or dropped past its window", nil)
 		return
 	}
-	var (
-		data []byte
-		held *room
-	)
+	var data []byte
+	let := func() {}
 	switch {
 	case medium.Size > most:
 		err = tooLarge(medium.Size)
-	case medium.Kept:
-		if held, err = readBudget.hold(r.Context(), medium.Size, ""); err == nil {
-			data, err = s.manager.stream.keptMedium(r.Context(), medium.ID)
-		}
-	case session == nil:
+	case !medium.Kept && session == nil:
 		err = fmt.Errorf("%w: the session ended", errGone)
-	case session.locked.Load():
-		lockedAnswer(w, r, key)
-		return
+	case !medium.Kept && session.locked.Load():
+		err = errKeysUnavailable
 	default:
-		data, held, err = s.manager.readMedium(r.Context(), session, medium, most)
+		data, let, err = s.manager.fetches.ask(ctx, medium.ID, func(ctx context.Context) ([]byte, *room, error) {
+			return s.manager.readMedium(ctx, session, medium)
+		})
 	}
-	defer held.leave()
+	if err == nil {
+		defer let()
+		if size := int64(len(data)); size > most {
+			err = tooLarge(size)
+		}
+	}
 	if err != nil {
-		s.mediumRefused(w, r, session, err)
+		s.mediumRefused(w, r, session, key, medium, err)
 		return
 	}
 	w.Header().Set("Content-Type", headerType(medium.MimeType))
@@ -1556,15 +1559,16 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 	if name := headerName(medium.Name); name != "" {
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	}
-	held.keep(int64(len(data)))
 	answer := boundReader(w)
 	defer answer.unbind()
 	http.ServeContent(answer, r, "", time.Time{}, bytes.NewReader(data))
 }
 
 // mediumRefused answers a medium that is not served, by why: for good where nobody will
-// have it again, and else as what clears by itself, for its reader to ask again.
-func (s *Server) mediumRefused(w http.ResponseWriter, r *http.Request, session *Session, err error) {
+// have it again, and else as what clears by itself, for its reader to ask again. A person's
+// picture is had at once or not at all: it is no content that is lost, it comes again with
+// their next profile, and what is asked again until it clears holds the messages after it.
+func (s *Server) mediumRefused(w http.ResponseWriter, r *http.Request, session *Session, key string, medium *StreamMedium, err error) {
 	var large tooLarge
 	switch {
 	case r.Context().Err() != nil: // the reader is gone
@@ -1574,13 +1578,20 @@ func (s *Server) mediumRefused(w http.ResponseWriter, r *http.Request, session *
 		apiError(w, r, http.StatusNotFound, "gone", err.Error(), nil)
 	case errors.Is(err, errStore):
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
+	case medium.Source.Kind == sourceProfile:
+		apiError(w, r, http.StatusNotFound, "gone", "the picture cannot be had now: "+withoutLink(err).Error(), nil)
+	case errors.Is(err, errKeysUnavailable):
+		lockedAnswer(w, r, key)
 	default:
 		if limitedAnswer(w, r, err) {
 			return
 		}
-		err = withoutLink(err)
-		s.log.Warnf("Fetch a medium of %s failed: %v", session.key(), err)
-		apiError(w, r, http.StatusServiceUnavailable, s.manager.failedCode(session), "medium: "+err.Error(), nil)
+		err, code := withoutLink(err), "upstream"
+		if session != nil {
+			code = s.manager.failedCode(session)
+		}
+		s.log.Warnf("Fetch a medium of %s failed: %v", key, err)
+		apiError(w, r, http.StatusServiceUnavailable, code, "medium: "+err.Error(), nil)
 	}
 }
 

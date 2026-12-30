@@ -430,6 +430,9 @@ type Manager struct {
 	// The history requests running (historyrequest.go).
 	requests historyRequests
 
+	// The streams' media on their way to whoever asked (media.go).
+	fetches fetches
+
 	// How a held session's socket is dialled, nil its own client's Connect, and
 	// how often a locked session's keys are tried, zero KEYS_RETRY (devices.go).
 	connect   func(*Session) error
@@ -453,6 +456,7 @@ func (m *Manager) Stop() {
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
+		m.fetches.stop() // no call is left to ask for one, and none of their tries was the file's
 		m.linking.Wait()
 		var links sync.WaitGroup
 		links.Go(m.unlinking.Wait)

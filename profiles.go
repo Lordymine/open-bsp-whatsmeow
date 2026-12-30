@@ -418,12 +418,9 @@ func (m *Manager) pictureOf(ctx context.Context, session *Session, person queued
 }
 
 // readProfilePicture downloads the thumbnail of a person's picture, as it is by now, for
-// whoever asked for the medium that names it (readMedium). Nobody says its size before.
-func (m *Manager) readProfilePicture(ctx context.Context, session *Session, peer string, most int64) ([]byte, *room, error) {
+// whoever asked for the medium that names it (readMedium).
+func (m *Manager) readProfilePicture(ctx context.Context, session *Session, peer string) ([]byte, *room, error) {
 	info, err := m.askPicture(ctx, session, addressJID(peer), &whatsmeow.GetProfilePictureParams{Preview: true})
-	if code, refused := refusal(err); refused && code < http.StatusInternalServerError && !isFlood(err) {
-		return nil, nil, fmt.Errorf("%w: %v", errGone, err)
-	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -431,14 +428,8 @@ func (m *Manager) readProfilePicture(ctx context.Context, session *Session, peer
 		return nil, nil, fmt.Errorf("%w: it was taken off, or hidden from the account", errGone)
 	}
 	data, _, held, err := m.readPicture(ctx, session, info, readBudget)
-	switch size, why := int64(len(data)), noFile(err); {
-	case errors.Is(err, errOverLimit):
+	if errors.Is(err, errOverLimit) {
 		return nil, nil, tooLarge(PICTURE_MAX + 1)
-	case why != "":
-		return nil, nil, fmt.Errorf("%w: %s", errGone, why)
-	case size > most:
-		held.leave()
-		return nil, nil, tooLarge(size)
 	}
 	return data, held, err
 }

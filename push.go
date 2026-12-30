@@ -17,10 +17,10 @@ import (
 // becomes of them are the stream's, and none of it is written twice. Contract 1's
 // push, which posts each batch and word to a path of its own, is the outbox's.
 
-// PUSH_WAIT is how long a consumer is given to answer a post: it fetches the files
-// the post names first, which WhatsApp's servers may take minutes over, as it may
-// itself (FILE_READ_TIMEOUT). One that hangs for as long holds its own session and no
-// other.
+// PUSH_WAIT is how long a consumer is given to answer a post: it fetches the files the
+// post names first, each of which may keep it waiting (MEDIUM_ANSWER) and then take it
+// minutes to read (FILE_READ_TIMEOUT). One that hangs for as long holds its own session and
+// no other.
 const PUSH_WAIT = 15 * time.Minute
 
 // pushHTTP posts to the consumers, each post under its own deadline (PUSH_WAIT). A

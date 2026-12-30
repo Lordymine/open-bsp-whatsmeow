@@ -58,9 +58,9 @@ type Stream struct {
 	mu    sync.Mutex
 	lanes map[string]*streamLane // by session key
 
-	// How many are reading each medium's file now, by its id (tryMedium).
-	reading sync.Mutex
-	readers map[string]int
+	// The tries the store failed to take back, by the medium's id: the next try takes
+	// them back, for a store that fails is no failure of the file's (tryMedium).
+	untaken map[string]int
 }
 
 // streamLane is what one session's stream needs in memory.
@@ -115,7 +115,7 @@ const STREAM_SWEEP = time.Minute
 const STREAM_MEDIA_MAX = 50 << 20
 
 func NewStream(db *sql.DB, log waLog.Logger) *Stream {
-	return &Stream{db: db, log: log, lanes: make(map[string]*streamLane), readers: make(map[string]int)}
+	return &Stream{db: db, log: log, lanes: make(map[string]*streamLane), untaken: make(map[string]int)}
 }
 
 // Start drops what a previous process left past its window, and keeps doing so.
@@ -504,39 +504,41 @@ func (s *Stream) keptMedium(ctx context.Context, id string) (data []byte, err er
 	return data, nil
 }
 
-// tryMedium counts a try at a medium's file on its row, before a byte of the file is read,
-// and answers how many times the process stopped over it: what is left of the count when
-// nobody is reading the file. Those who read it at once are one try.
-func (s *Stream) tryMedium(id string) (stopped int, err error) {
-	s.reading.Lock()
-	defer s.reading.Unlock()
-	one := 1
-	if s.readers[id] > 0 {
-		one = 0
-	}
+// tryMedium counts a try at a medium on its row, before anything of it is read, and answers
+// which one it is, the ones before having failed or stopped the process.
+func (s *Stream) tryMedium(id string) (try int, err error) {
+	s.mu.Lock()
+	untaken := s.untaken[id]
+	s.mu.Unlock()
 	err = s.db.QueryRow(`
-		update bridge_stream_media set tries = tries + $1 where id = $2 returning tries`, one, id,
-	).Scan(&stopped)
-	switch {
-	case err == sql.ErrNoRows:
-		return 0, errGone // its item was read meanwhile
-	case err != nil:
+		update bridge_stream_media set tries = tries + 1 - $1 where id = $2 returning tries`, untaken, id,
+	).Scan(&try)
+	if err != nil && err != sql.ErrNoRows {
 		return 0, fmt.Errorf("%w: %v", errStore, err)
 	}
-	s.readers[id]++
-	return stopped - 1, nil
+	s.mu.Lock()
+	delete(s.untaken, id)
+	s.mu.Unlock()
+	if err != nil {
+		return 0, errGone // its item was read meanwhile
+	}
+	return try, nil
 }
 
-// untryMedium takes the try back once the file is read, or is not going to be.
+// untryMedium takes a try back that brought the medium, or failed for something else.
 func (s *Stream) untryMedium(id string) {
-	s.reading.Lock()
-	defer s.reading.Unlock()
-	if s.readers[id]--; s.readers[id] > 0 {
-		return
-	}
-	delete(s.readers, id)
 	if _, err := s.db.Exec(`update bridge_stream_media set tries = tries - 1 where id = $1`, id); err != nil {
-		s.log.Warnf("Take back a try of medium %s failed: %v", id, err)
+		s.log.Warnf("Take back a try of medium %s failed, and is left for the next: %v", id, err)
+		s.mu.Lock()
+		s.untaken[id]++
+		s.mu.Unlock()
+	}
+}
+
+// spendMedium leaves a medium no more tries.
+func (s *Stream) spendMedium(id string) {
+	if _, err := s.db.Exec(`update bridge_stream_media set tries = $1 where id = $2`, MEDIUM_TRIES, id); err != nil {
+		s.log.Warnf("Spend the tries of medium %s failed: %v", id, err)
 	}
 }
 

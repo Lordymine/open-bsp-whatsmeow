@@ -279,15 +279,13 @@ func TestAFileThatPanicsGivesItsRoomBack(t *testing.T) {
 	if m.handleEvent(session, documentFrom("D1", 4)) {
 		t.Error("a message that panicked was reported handled")
 	}
-	func() {
-		defer func() { _ = recover() }()
-		medium := &StreamMedium{ID: "00000000000000aa", Size: 4}
-		if _, err := m.store.DB.Exec(`insert into bridge_stream_media (id, address, mime_type, stored_at) values ($1, '', '', 0)`, medium.ID); err != nil {
-			t.Fatal(err)
-		}
-		_, _, err := m.readMedium(context.Background(), session, medium, STREAM_MEDIA_MAX)
+	medium := &StreamMedium{ID: "00000000000000aa", Size: 4}
+	if _, err := m.store.DB.Exec(`insert into bridge_stream_media (id, address, mime_type, stored_at) values ($1, '', '', 0)`, medium.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.readMedium(context.Background(), session, medium); err == nil || !strings.Contains(err.Error(), "panicked") {
 		t.Errorf("a file that panics was read: %v", err)
-	}()
+	}
 	func() {
 		defer func() { _ = recover() }()
 		row := &pendingHistory{}
@@ -299,8 +297,8 @@ func TestAFileThatPanicsGivesItsRoomBack(t *testing.T) {
 		t.Errorf("%d and %d bytes of files and %d of history are held by nobody",
 			used(carryBudget.small), used(readBudget.small), used(historyLane))
 	}
-	if tries := triesAt(t, m); tries != 0 {
-		t.Errorf("a file that panicked, and stopped nothing, has %d tries", tries)
+	if tries := triesAt(t, m); tries != 1 {
+		t.Errorf("a file that panicked once has %d tries", tries)
 	}
 }
 

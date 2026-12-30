@@ -245,7 +245,7 @@ What the bridge takes from these events and does not send:
 
 | Event | What it is | |
 |---|---|---|
-| `MediaRetry` | a sender's phone uploaded an expired medium again; asked with `SendMediaRetryReceipt` | **gap**: an expired medium is not asked of the phone, and is `404 gone`, or a placeholder under contract 1. WhatsApp's links outlive the longest window, so it is an old one, of a history request |
+| `MediaRetry` | a sender's phone uploaded an expired medium again; asked with `SendMediaRetryReceipt` | **gap**: an expired medium is not asked of the phone, and is `404 gone`, or a placeholder under contract 1. WhatsApp's links usually outlive the longest window, so it is an old one, of a history request |
 | `PushName`, `BusinessName` | a name that changed, seen on a message | **gap**: the change is not posted; the new name rides the message |
 | `UserStatusMute` | the account muted a contact's statuses | none: Status is no conversation |
 | `Presence` | online and last seen; needs a subscription per contact | **gap** |

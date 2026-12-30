@@ -1377,12 +1377,19 @@ the same bearer.
   `404 gone`. A consumer fetches what it wants before it acknowledges.
 - `media.fetch: "lazy"`: the bridge keeps where a file is, and downloads it on the
   `GET`. Its bytes are in no store of the bridge's. A platform reference that expires
-  within the window is renewed by the bridge; WhatsApp's outlive it, at some 30 days. A
-  flood answers `429`. A bridge that says `eager` downloaded the file as its message came,
-  and one over its `max_bytes` arrives as `media_placeholder`, the reason in `status`.
+  within the window is renewed by the bridge; WhatsApp's outlive it, at usually some 30
+  days. A flood answers `429`. A bridge that says `eager` downloaded the file as its
+  message came, and one over its `max_bytes` arrives as `media_placeholder`, the reason in
+  `status`.
 - A file nobody will have again is `404 gone` as well: the platform has it no more, what
   it has is not what the message tells of, or the session ended. Go on without it. A `503`
-  (`not_connected`, `upstream`) may clear: ask again before acknowledging the item.
+  (`not_connected`, `upstream`, `keys_unavailable`) may clear: ask again before
+  acknowledging the item.
+- On WhatsApp a file is given up after five tries that fail for it: the fifth answers
+  `404 gone`, and so does every `GET` after it. A session that is not connected or is
+  locked, a flood, and the wait for other reads are no tries at it.
+- On WhatsApp a profile's `picture` that cannot be had now is `404 gone` at once, whatever
+  for, and never a `429` or a `503`: it comes again with the person's next profile.
 - `?max_bytes=N` answers `413 too_large` with `{size}` for anything larger, and nothing of
   it is downloaded. A file over the bridge's own `max_bytes` answers so to everybody. On
   WhatsApp a file's `size` is its sender's word: one that turns out larger than is taken
@@ -1405,8 +1412,10 @@ the same bearer.
   memory meanwhile. So it waits for other reads too: a file up to 4 MB for others as
   small, a larger one for the larger ones asked before it. A reader that takes nothing of
   its file for 10 seconds is cut off, and on WhatsApp so is one that takes 10 minutes over
-  it. Give the `GET` of a large file minutes, and ask again for one that failed before
-  acknowledging its item: the file is there until then, and gone after.
+  it.
+- On WhatsApp a `GET` answers within 90 seconds, with the file's first byte or a refusal. A
+  file that takes longer is a `503 upstream` that says it is still on its way: the download
+  goes on, and the file is held for two minutes once it came, so ask again soon.
 
 ## Intake and delivery guarantees
 
