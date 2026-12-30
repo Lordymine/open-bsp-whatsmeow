@@ -215,6 +215,17 @@ func (l saidLog) say(msg string, args ...any) {
 func (l saidLog) Errorf(msg string, args ...any) { l.say(msg, args...) }
 func (l saidLog) Warnf(msg string, args ...any)  { l.say(msg, args...) }
 
+func newSaidLog() saidLog {
+	return saidLog{Logger: waLog.Noop, mu: &sync.Mutex{}, said: &strings.Builder{}}
+}
+
+// times is how often part was said.
+func (l saidLog) times(part string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Count(l.said.String(), part)
+}
+
 // A signed link opens the file to whoever reads it: a dispatch that could not fetch it
 // says why, and the link neither in its answer nor in the log nor in what its key
 // keeps. Catches net/http's errors, which quote the address they failed on.

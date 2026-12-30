@@ -354,8 +354,8 @@ func (d download) within(ctx context.Context, size int64) ([]byte, error) {
 
 // errStore is a file, a history sync or a profile left untouched because the store failed:
 // where the file is could not be kept, or the try at it counted, or the profile written. So
-// the message is left for WhatsApp to deliver again, the sync for the next connection, the
-// profile for the next read, and the medium for whoever asks again.
+// the message is left for WhatsApp to deliver again, the sync for once the store answers,
+// the profile for the next read, and the medium for whoever asks again.
 var errStore = errors.New("the bridge's store failed")
 
 // mediumOf names the medium of message id to the session's consumer, and answers its uri

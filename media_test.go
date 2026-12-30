@@ -598,41 +598,96 @@ func TestAHistorySyncThatFailsBeforeItsRoomIsLetGo(t *testing.T) {
 	}
 }
 
-// A history sync whose try the store will not count is left as it was, for the next
-// connection. Catches one tried uncounted, which could stop the process without end,
-// or the try it never had taken back from it.
-func TestAHistorySyncWhoseTryIsNotCountedIsLeft(t *testing.T) {
+// A history sync whose try the store will not count is left as it was until the store
+// does, and is imported then, on the connection the session has. Catches one tried
+// uncounted, which could stop the process without end, the try it never had taken back
+// from it, and one left until the next connection, days away.
+func TestAHistorySyncWhoseTryIsNotCountedWaitsForTheStore(t *testing.T) {
 	m, session, _ := intakeHarness(t)
-	m.mu.Lock()
-	delete(m.sessions, session.key()) // kept, and not imported yet
-	m.mu.Unlock()
+	m.intakeBackoff = []time.Duration{time.Millisecond}
+	log := newSaidLog()
+	m.log = log
+	if _, err := m.store.DB.Exec(`create trigger refuse before update on bridge_history_pending when new.tries > 0
+		begin select raise(abort, 'refused'); end`); err != nil {
+		t.Fatal(err)
+	}
 	m.handleEvent(session, historySyncEvent(t, "HS1", roomAt))
-	m.mu.Lock()
-	m.sessions[session.key()] = session
-	m.mu.Unlock()
-	for _, statement := range []struct {
-		sql  string
-		left string
-	}{
-		{`create trigger refuse before update on bridge_history_pending when new.tries > 0
-			begin select raise(abort, 'refused'); end`, "[0]"},
-		{`drop trigger refuse`, "[]"},
-	} {
-		if _, err := m.store.DB.Exec(statement.sql); err != nil {
-			t.Fatal(err)
-		}
-		m.importPending(session)
-		var left []int
-		for _, row := range rows(t, m, "bridge_history_pending") {
-			var tries int
-			if err := m.store.DB.QueryRow(`select tries from bridge_history_pending where id = $1`, row[0]).Scan(&tries); err != nil {
+	until(t, "the importer has come back to the store", func() bool { return log.times("stopped at the store") > 2 })
+	var tries int
+	if err := m.store.DB.QueryRow(`select tries from bridge_history_pending`).Scan(&tries); err != nil || tries != 0 {
+		t.Errorf("a history sync the store would not count has %d tries (%v), want none", tries, err)
+	}
+	if posted := streamMessages(t, m.stream, session.key().String()); len(posted) > 0 {
+		t.Errorf("%d messages were posted of a sync tried uncounted", len(posted))
+	}
+
+	if _, err := m.store.DB.Exec(`drop trigger refuse`); err != nil {
+		t.Fatal(err)
+	}
+	awaitImport(t, m.store)
+	if posted := streamMessages(t, m.stream, session.key().String()); len(posted) != 1 {
+		t.Errorf("%d messages were posted once the store counted the try, want 1", len(posted))
+	}
+}
+
+// While the stream takes nothing, neither what a history sync holds nor its gap, the sync
+// is fetched again at waits that grow to the last one and stay there. Catches one
+// downloaded from WhatsApp every ten seconds for as long as it lasts.
+func TestAHistorySyncTheStreamRefusesIsFetchedLessAndLess(t *testing.T) {
+	m, session, _ := intakeHarness(t)
+	const waits = 6
+	m.intakeBackoff = append(make([]time.Duration, waits), time.Hour)
+	log := newSaidLog()
+	m.log = log
+	evt, blob := onServers(historySyncEvent(t, "HS1", roomAt))
+	var fetches atomic.Int32
+	m.wire = func(*Session) waWire {
+		return &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) {
+			fetches.Add(1)
+			return blob, nil
+		}}
+	}
+	failInserts(t, m.store, "")
+	m.handleEvent(session, evt)
+	until(t, "the last wait has come", func() bool { return log.times("again in 1h0m0s") == 1 })
+	// its tries, the last of them over again after each of the shorter waits
+	if n := fetches.Load(); n != INTAKE_TRIES+waits {
+		t.Errorf("fetched %d times before the last wait, want %d", n, INTAKE_TRIES+waits)
+	}
+}
+
+// A history sync that is imported, or let go, and that the store does not drop is tried
+// no more, but for the drop. Catches its messages written again, or its gap, for as long
+// as the store refuses.
+func TestAHistorySyncThatIsNotDroppedIsDoneWithAllTheSame(t *testing.T) {
+	for name, tries := range map[string]int{"imported": 0, "let go": INTAKE_TRIES} {
+		t.Run(name, func(t *testing.T) {
+			m, session, mapping := intakeHarness(t)
+			m.mu.Lock()
+			delete(m.sessions, session.key()) // kept, and not imported yet
+			m.mu.Unlock()
+			m.handleEvent(session, historySyncEvent(t, "HS1", roomAt))
+			if _, err := m.store.DB.Exec(`update bridge_history_pending set tries = $1`, tries); err != nil {
 				t.Fatal(err)
 			}
-			left = append(left, tries)
-		}
-		if posted := len(streamMessages(t, m.stream, session.key().String())); fmt.Sprint(left) != statement.left || (posted > 0) != (len(left) == 0) {
-			t.Errorf("%.20s: left with the tries %v, and %d messages posted", statement.sql, left, posted)
-		}
+			if _, err := m.store.DB.Exec(`create trigger refuse before delete on bridge_history_pending
+				begin select raise(abort, 'refused'); end`); err != nil {
+				t.Fatal(err)
+			}
+			next, again := restarted(t, m, mapping)
+			next.intakeBackoff = []time.Duration{time.Millisecond}
+			log := newSaidLog()
+			next.log = log
+			next.importHistory(again)
+			until(t, "the drop was tried again", func() bool { return log.times("refused") > 3 })
+			if _, err := m.store.DB.Exec(`drop trigger refuse`); err != nil {
+				t.Fatal(err)
+			}
+			awaitImport(t, m.store)
+			if items := readStream(t, next.stream, again.key().String(), "", 0); len(items) != 1 {
+				t.Errorf("a sync that would not be dropped left %d items, want 1", len(items))
+			}
+		})
 	}
 }
 

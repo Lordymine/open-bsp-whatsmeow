@@ -431,6 +431,16 @@ func inlineHistory(t *testing.T, id string, sync *waHistorySync.HistorySync) *ev
 	}
 }
 
+// until waits for what says so, five seconds at most.
+func until(t *testing.T, what string, so func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !so(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("waited 5s until %s", what)
+		}
+	}
+}
+
 // awaitImport waits until no history sync is kept for import.
 func awaitImport(t *testing.T, st *Store) {
 	t.Helper()
