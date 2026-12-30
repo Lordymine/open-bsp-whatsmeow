@@ -274,6 +274,30 @@ func (r *batchReceiver) seen() ([]WebhookBatch, []string) {
 	return append([]WebhookBatch(nil), r.batches...), append([]string(nil), r.bodies...)
 }
 
+func newBatchReceiver(t *testing.T) *batchReceiver {
+	t.Helper()
+	r := &batchReceiver{}
+	r.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if strings.HasSuffix(req.URL.Path, "/media") {
+			r.mu.Lock()
+			r.media++
+			n := r.media
+			r.mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"uri": "internal://media/%d"}`, n)
+			return
+		}
+		body, _ := io.ReadAll(req.Body)
+		var batch WebhookBatch
+		_ = json.Unmarshal(body, &batch)
+		r.mu.Lock()
+		r.batches = append(r.batches, batch)
+		r.bodies = append(r.bodies, string(body))
+		r.mu.Unlock()
+	}))
+	t.Cleanup(r.server.Close)
+	return r
+}
+
 // readingHarness is a manager whose one session, offline, posts to a receiver
 // that keeps what it hears.
 func readingHarness(t *testing.T) (*Manager, *Session, *batchReceiver) {
@@ -296,26 +320,7 @@ func readingHarness(t *testing.T) (*Manager, *Session, *batchReceiver) {
 		t.Fatalf("PutDevice: %v", err)
 	}
 
-	r := &batchReceiver{}
-	r.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if strings.HasSuffix(req.URL.Path, "/media") {
-			r.mu.Lock()
-			r.media++
-			n := r.media
-			r.mu.Unlock()
-			_, _ = fmt.Fprintf(w, `{"uri": "internal://media/%d"}`, n)
-			return
-		}
-		body, _ := io.ReadAll(req.Body)
-		var batch WebhookBatch
-		_ = json.Unmarshal(body, &batch)
-		r.mu.Lock()
-		r.batches = append(r.batches, batch)
-		r.bodies = append(r.bodies, string(body))
-		r.mu.Unlock()
-	}))
-	t.Cleanup(r.server.Close)
-
+	r := newBatchReceiver(t)
 	openbsp := NewOpenBSP(&Config{BridgeToken: "t"})
 	m := &Manager{store: st, openbsp: openbsp, outbox: NewOutbox(st.DB, openbsp, waLog.Noop), log: waLog.Noop}
 	t.Cleanup(m.outbox.Close)
@@ -345,6 +350,25 @@ func (r *batchReceiver) heard(t *testing.T, id string) ([]WebhookBatch, []string
 	}
 	t.Fatalf("receiver never heard %s", id)
 	return nil, nil
+}
+
+// messages waits until the receiver has had so many messages, and answers them.
+func (r *batchReceiver) messages(t *testing.T, want int) (messages []WebhookMessage) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		batches, _ := r.seen()
+		messages = nil
+		for _, batch := range batches {
+			messages = append(messages, batch.Messages...)
+		}
+		if len(messages) >= want || time.Now().After(deadline) {
+			break
+		}
+	}
+	if len(messages) != want {
+		t.Fatalf("the receiver heard %d messages, want %d", len(messages), want)
+	}
+	return messages
 }
 
 func messageFrom(user types.JID, id string, msg *waE2E.Message) *events.Message {

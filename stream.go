@@ -15,13 +15,12 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
-// Receiver is where a session's traffic goes: the batches, the media they name
-// and the lifecycle words. Under contract 2 it is the Stream, which keeps
-// everything for the consumer to read or for the bridge to post to it (push.go).
-// Under contract 1's push it is the consumer itself (OpenBSP, aimed at the base its
-// pairing named).
+// Receiver is where a session's traffic goes: the batches and the lifecycle words.
+// Under contract 2 it is the Stream, which keeps everything for the consumer to read
+// or for the bridge to post to it (push.go), and where each file is for the consumer
+// to ask. Under contract 1's push it is the consumer itself (OpenBSP, aimed at the
+// base its pairing named), which is handed the files too.
 type Receiver interface {
-	UploadMedia(session *Session, name, mimeType string, data []byte) (string, error)
 	UploadPicture(session *Session, name, mimeType string, data []byte) (string, error)
 	PostSessionEvent(event SessionEvent) error
 	// Base is what a relative media_url resolves against; "" when there is none.
@@ -37,7 +36,7 @@ const (
 )
 
 // Stream is what the bridge owes each session's consumer, in the order it happened:
-// the webhook batches, the media they name, the lifecycle words. A consumer that
+// the webhook batches, where the media they name are, the lifecycle words. A consumer that
 // accepts no connections — a pod in a cluster, an agent in a sandbox — reads it
 // (POST /sessions/{session}/pull), saying with each read how far it got; one that
 // does is posted it (push.go), and says so with a 2xx. What it got to is deleted
@@ -59,6 +58,10 @@ type Stream struct {
 
 	mu    sync.Mutex
 	lanes map[string]*streamLane // by session key
+
+	// How many are reading each medium's file now, by its id (tryMedium).
+	reading sync.Mutex
+	readers map[string]int
 }
 
 // streamLane is what one session's stream needs in memory.
@@ -108,15 +111,12 @@ var STREAM_BYTES = 15 << 20
 // STREAM_SWEEP is how often items past their session's window are looked for.
 const STREAM_SWEEP = time.Minute
 
-// STREAM_MEDIA_MAX is the largest medium the stream keeps. Its bytes sit in the
-// session store until they are read, which is no place for a video of gigabytes;
-// a larger medium is a media_placeholder with the reason, as a medium the
-// receiver refused is under contract 1's push. It is the cap OpenBSP's storage puts
-// on an upload.
+// STREAM_MEDIA_MAX is the largest medium served, what media.max_bytes declares: it is
+// the cap OpenBSP's storage puts on an upload.
 const STREAM_MEDIA_MAX = 50 << 20
 
 func NewStream(db *sql.DB, log waLog.Logger) *Stream {
-	return &Stream{db: db, log: log, lanes: make(map[string]*streamLane)}
+	return &Stream{db: db, log: log, lanes: make(map[string]*streamLane), readers: make(map[string]int)}
 }
 
 // Start drops what a previous process left past its window, and keeps doing so.
@@ -217,29 +217,34 @@ func insertItem(tx *sql.Tx, session, kind string, payload []byte) error {
 	return nil
 }
 
-// UploadMedia keeps a medium's bytes in the stream until the item naming it is
-// read, and answers the uri its file part carries: a URL relative to the one the
-// consumer pulls from, `media/<id>`, which resolves to GET
+// KeepMedium keeps where a medium is, and none of its bytes, until the item naming it
+// is read, and answers the uri its file part, or its profile, carries: a URL relative to
+// the one the consumer pulls from, `media/<id>`, which resolves to GET
 // /sessions/{session}/media/<id>.
-func (s *Stream) UploadMedia(session *Session, name, mimeType string, data []byte) (string, error) {
-	return s.keepMedium(session.key().String(), name, mimeType, data)
-}
-
-// UploadPicture keeps a profile picture as UploadMedia keeps a medium: the profile
-// carrying its uri is the item it goes with.
-func (s *Stream) UploadPicture(session *Session, name, mimeType string, data []byte) (string, error) {
-	return s.keepMedium(session.key().String(), name, mimeType, data)
-}
-
-func (s *Stream) keepMedium(session, name, mimeType string, data []byte) (string, error) {
-	if len(data) > STREAM_MEDIA_MAX {
-		return "", fmt.Errorf("a medium of %d bytes is over the %d the stream keeps", len(data), STREAM_MEDIA_MAX)
+func (s *Stream) KeepMedium(session string, medium StreamMedium) (string, error) {
+	source, err := json.Marshal(medium.Source)
+	if err != nil {
+		return "", err
 	}
+	id := randomID()
+	if _, err := s.db.Exec(`
+		insert into bridge_stream_media (id, address, mime_type, name, size, source, stored_at)
+		values ($1, $2, $3, $4, $5, $6, $7)`,
+		id, session, plainText(medium.MimeType), plainText(medium.Name), medium.Size, string(source), time.Now().UnixMilli(),
+	); err != nil {
+		return "", fmt.Errorf("%w: %v", errStore, err)
+	}
+	return "media/" + id, nil
+}
+
+// UploadPicture keeps a profile picture's bytes, until the profile carrying its uri is
+// read, and answers the uri.
+func (s *Stream) UploadPicture(session *Session, name, mimeType string, data []byte) (string, error) {
 	id := randomID()
 	if _, err := s.db.Exec(`
 		insert into bridge_stream_media (id, address, mime_type, name, data, stored_at)
 		values ($1, $2, $3, $4, $5, $6)`,
-		id, session, mimeType, name, data, time.Now().UnixMilli(),
+		id, session.key().String(), mimeType, name, data, time.Now().UnixMilli(),
 	); err != nil {
 		return "", err
 	}
@@ -465,44 +470,89 @@ func (s *Stream) Keys(ctx context.Context, address string) ([]string, error) {
 	return keys, rows.Err()
 }
 
-// StreamMedium is a medium's bytes as the stream keeps them, with its type and name for
-// the headers it is answered with.
+// StreamMedium is a medium as the stream keeps it: its type and name as the sender wrote
+// them, its size as they declared it, 0 when nobody did, and where its bytes are.
 type StreamMedium struct {
+	ID       string
 	MimeType string
 	Name     string
-	Data     []byte
+	Size     int64
+	Source   mediumSource
+	Kept     bool // its bytes are in the store, where v0.6.0 left them, and it has no source (keptMedium)
 }
 
 // Medium is the medium kept under id for session, or nil once it is gone: its
 // item read, or dropped past the window.
 func (s *Stream) Medium(ctx context.Context, session, id string) (*StreamMedium, error) {
-	var medium StreamMedium
+	var source string
+	medium := StreamMedium{ID: id}
 	err := s.db.QueryRowContext(ctx, `
-		select mime_type, name, data from bridge_stream_media
+		select mime_type, name, coalesce(length(data), size), source, data is not null from bridge_stream_media
 		where id = $1 and address = $2`,
 		id, session,
-	).Scan(&medium.MimeType, &medium.Name, &medium.Data)
+	).Scan(&medium.MimeType, &medium.Name, &medium.Size, &source, &medium.Kept)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	medium.MimeType, medium.Name = headerType(medium.MimeType), headerName(medium.Name)
+	if !medium.Kept {
+		if err := json.Unmarshal([]byte(source), &medium.Source); err != nil {
+			return nil, fmt.Errorf("medium %s of %s: %w", id, session, err)
+		}
+	}
 	return &medium, nil
 }
 
-// MediumSize is the size of the medium kept under id for session, read without
-// its bytes; 0 once it is gone.
-func (s *Stream) MediumSize(ctx context.Context, session, id string) (size int64, err error) {
+// keptMedium is the bytes of a medium v0.6.0 kept, which are there until its item is read:
+// a window after the upgrade there is none left.
+func (s *Stream) keptMedium(ctx context.Context, id string) (data []byte, err error) {
 	err = s.db.QueryRowContext(ctx, `
-		select length(data) from bridge_stream_media where id = $1 and address = $2`,
-		id, session,
-	).Scan(&size)
-	if err == sql.ErrNoRows {
-		return 0, nil
+		select data from bridge_stream_media where id = $1`, id).Scan(&data)
+	switch {
+	case err == sql.ErrNoRows:
+		return nil, errGone // its item was read meanwhile
+	case err != nil:
+		return nil, fmt.Errorf("%w: %v", errStore, err)
 	}
-	return size, err
+	return data, nil
+}
+
+// tryMedium counts a try at a medium's file on its row, before a byte of the file is read,
+// and answers how many times the process stopped over it: what is left of the count when
+// nobody is reading the file. Those who read it at once are one try.
+func (s *Stream) tryMedium(id string) (stopped int, err error) {
+	s.reading.Lock()
+	defer s.reading.Unlock()
+	one := 1
+	if s.readers[id] > 0 {
+		one = 0
+	}
+	err = s.db.QueryRow(`
+		update bridge_stream_media set tries = tries + $1 where id = $2 returning tries`, one, id,
+	).Scan(&stopped)
+	switch {
+	case err == sql.ErrNoRows:
+		return 0, errGone // its item was read meanwhile
+	case err != nil:
+		return 0, fmt.Errorf("%w: %v", errStore, err)
+	}
+	s.readers[id]++
+	return stopped - 1, nil
+}
+
+// untryMedium takes the try back once the file is read, or is not going to be.
+func (s *Stream) untryMedium(id string) {
+	s.reading.Lock()
+	defer s.reading.Unlock()
+	if s.readers[id]--; s.readers[id] > 0 {
+		return
+	}
+	delete(s.readers, id)
+	if _, err := s.db.Exec(`update bridge_stream_media set tries = tries - 1 where id = $1`, id); err != nil {
+		s.log.Warnf("Take back a try of medium %s failed: %v", id, err)
+	}
 }
 
 // sweep drops every item owed past its session's window, and says so in that

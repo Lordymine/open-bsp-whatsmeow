@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -231,11 +230,16 @@ func bearerMatches(header, token string) bool {
 func (s *Server) session(w http.ResponseWriter, r *http.Request, ref string) (*Session, bool) {
 	session, ok := s.resolve(w, r, ref)
 	if ok && session != nil && session.locked.Load() {
-		apiError(w, r, http.StatusServiceUnavailable, "keys_unavailable",
-			"session "+ref+" is locked: its keys do not open, and the bridge tries them again every 5 minutes", nil)
+		lockedAnswer(w, r, ref)
 		return nil, false
 	}
 	return session, ok
+}
+
+// lockedAnswer refuses what a locked session is asked and cannot do without its keys.
+func lockedAnswer(w http.ResponseWriter, r *http.Request, ref string) {
+	apiError(w, r, http.StatusServiceUnavailable, "keys_unavailable",
+		"session "+ref+" is locked: its keys do not open, and the bridge tries them again every 5 minutes", nil)
 }
 
 // resolve answers the session a route names (Manager.Resolve): by its key, a
@@ -1498,36 +1502,22 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 
 // handleMedium answers a medium a stream's item names, pulled or posted, by the uri
 // its file part (or a profile's picture) carries. It is there until that item is
-// acknowledged; after, a 404. One larger than ?max_bytes is refused before any of it
-// is read.
+// acknowledged; after, a 404. One larger than ?max_bytes, or than the bridge serves, is
+// refused before anything of it is downloaded.
 func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
-	most := int64(math.MaxInt64)
+	most := int64(STREAM_MEDIA_MAX)
 	if raw := r.URL.Query().Get("max_bytes"); raw != "" {
 		n, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || n < 1 {
 			apiError(w, r, http.StatusBadRequest, "", fmt.Sprintf("max_bytes %q is a number of bytes, 1 or more", raw), nil)
 			return
 		}
-		most = n
+		most = min(most, n)
 	}
-	key, _, ok := s.streamOf(w, r)
+	key, session, ok := s.streamOf(w, r)
 	if !ok {
 		return
 	}
-	size, err := s.manager.stream.MediumSize(r.Context(), key, r.PathValue("id"))
-	if err != nil {
-		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
-		return
-	}
-	if size > most {
-		apiError(w, r, http.StatusRequestEntityTooLarge, "", fmt.Sprintf("the medium has %d bytes", size), map[string]any{"size": size})
-		return
-	}
-	held, err := readBudget.hold(r.Context(), size, "")
-	if err != nil {
-		return // the reader is gone
-	}
-	defer held.leave()
 	medium, err := s.manager.stream.Medium(r.Context(), key, r.PathValue("id"))
 	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
@@ -1537,15 +1527,61 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusNotFound, "gone", "no such medium: its item was read, or dropped past its window", nil)
 		return
 	}
-	w.Header().Set("Content-Type", medium.MimeType)
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if medium.Name != "" {
-		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": medium.Name}))
+	var (
+		data []byte
+		held *room
+	)
+	switch {
+	case medium.Size > most:
+		err = tooLarge(medium.Size)
+	case medium.Kept:
+		if held, err = readBudget.hold(r.Context(), medium.Size, ""); err == nil {
+			data, err = s.manager.stream.keptMedium(r.Context(), medium.ID)
+		}
+	case session == nil:
+		err = fmt.Errorf("%w: the session ended", errGone)
+	case session.locked.Load():
+		lockedAnswer(w, r, key)
+		return
+	default:
+		data, held, err = s.manager.readMedium(r.Context(), session, medium, most)
 	}
-	held.keep(int64(len(medium.Data)))
+	defer held.leave()
+	if err != nil {
+		s.mediumRefused(w, r, session, err)
+		return
+	}
+	w.Header().Set("Content-Type", headerType(medium.MimeType))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if name := headerName(medium.Name); name != "" {
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+	}
+	held.keep(int64(len(data)))
 	answer := boundReader(w)
 	defer answer.unbind()
-	http.ServeContent(answer, r, "", time.Time{}, bytes.NewReader(medium.Data))
+	http.ServeContent(answer, r, "", time.Time{}, bytes.NewReader(data))
+}
+
+// mediumRefused answers a medium that is not served, by why: for good where nobody will
+// have it again, and else as what clears by itself, for its reader to ask again.
+func (s *Server) mediumRefused(w http.ResponseWriter, r *http.Request, session *Session, err error) {
+	var large tooLarge
+	switch {
+	case r.Context().Err() != nil: // the reader is gone
+	case errors.As(err, &large):
+		apiError(w, r, http.StatusRequestEntityTooLarge, "", err.Error(), map[string]any{"size": int64(large)})
+	case errors.Is(err, errGone):
+		apiError(w, r, http.StatusNotFound, "gone", err.Error(), nil)
+	case errors.Is(err, errStore):
+		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
+	default:
+		if limitedAnswer(w, r, err) {
+			return
+		}
+		err = withoutLink(err)
+		s.log.Warnf("Fetch a medium of %s failed: %v", session.key(), err)
+		apiError(w, r, http.StatusServiceUnavailable, s.manager.failedCode(session), "medium: "+err.Error(), nil)
+	}
 }
 
 // handleSessionStatus answers a session in contract 2's shape, which carries

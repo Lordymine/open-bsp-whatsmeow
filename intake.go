@@ -845,13 +845,13 @@ func (m *Manager) importPending(session *Session) {
 		fetched, err := false, errors.New("the bridge stopped while it imported it")
 		if tried {
 			fetched, err = m.importOne(ctx, session, row)
-			if err != nil && row.tries == before && !errors.Is(err, errUncounted) {
+			if err != nil && row.tries == before && !errors.Is(err, errStore) {
 				// it failed before there was room for it
 				if cerr := m.countHistoryTries(row, before+1); cerr != nil {
-					err = fmt.Errorf("%w: %v", errUncounted, cerr)
+					err = fmt.Errorf("%w: %v", errStore, cerr)
 				}
 			}
-			if errors.Is(err, errUncounted) {
+			if errors.Is(err, errStore) {
 				m.log.Errorf("Count the try at a history sync for %s failed, left for the next connection: %v", key, err)
 				return
 			}

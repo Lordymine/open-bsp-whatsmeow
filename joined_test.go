@@ -54,7 +54,7 @@ func connect(t *testing.T, m *Manager, session *Session) {
 // message after a connect, its size unknown until that message had it read.
 // The groups are read whole as the session connects, without the connect waiting
 // for it, and the first message waits for the read instead: it is refused, and
-// nothing of it is downloaded or kept.
+// nothing of it is kept.
 func TestALargeGroupIsRefusedOnItsFirstMessageAfterConnect(t *testing.T) {
 	m, session, wire := judgedHarness(t, `{"revision": "a", "mode": "all", "watch_only": {"min_members": 50}}`)
 	session.history = HistoryAsk{None: true}
@@ -76,8 +76,8 @@ func TestALargeGroupIsRefusedOnItsFirstMessageAfterConnect(t *testing.T) {
 	}()
 	handled(t, m, session, imageIn(largeJID, anaJID, "G1"))
 
-	if n := wire.asked("Download"); n != 0 {
-		t.Errorf("the large group's first image was downloaded %d time(s)", n)
+	if kept := rows(t, m, "bridge_stream_media"); len(kept) != 0 {
+		t.Errorf("the large group's first image is kept as %v", kept)
 	}
 	if n := messagesIn(t, readStream(t, m.stream, session.key().String(), "", 0)); n != 0 {
 		t.Errorf("the large group's first message left %d message(s) in the stream", n)
@@ -164,7 +164,7 @@ func TestAFailedGroupsReadStillConnects(t *testing.T) {
 
 // A group the rule refuses for its size stays refused after WhatsApp says
 // somebody joined it, and a group the account joins is sized by WhatsApp's word
-// of it: neither's next image is downloaded or kept, and neither is read for it.
+// of it: neither's next image is kept, and neither is read for it.
 // Catches the size forgotten with a group's other facts, which passed a
 // 600-member group as one of unknown size.
 func TestALargeGroupStaysRefusedAfterAChangeInIt(t *testing.T) {
@@ -177,8 +177,8 @@ func TestALargeGroupStaysRefusedAfterAChangeInIt(t *testing.T) {
 		&events.GroupInfo{JID: largeJID, Timestamp: roomAt, Join: []types.JID{bobJID}},
 		&events.JoinedGroup{GroupInfo: types.GroupInfo{JID: joined, ParticipantCount: 600}},
 		imageIn(largeJID, anaJID, "G1"), imageIn(joined, anaJID, "J1"))
-	if n := wire.asked("Download"); n != 0 {
-		t.Errorf("a refused group's image was downloaded %d time(s)", n)
+	if kept := rows(t, m, "bridge_stream_media"); len(kept) != 0 {
+		t.Errorf("a refused group's image is kept as %v", kept)
 	}
 	if ids := streamIDs(t, m.stream, session.key().String()); len(ids) != 0 {
 		t.Errorf("the large groups' images were taken in: %v", ids)

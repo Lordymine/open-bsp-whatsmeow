@@ -231,7 +231,7 @@ func (s *Server) capabilities() map[string]any {
 		"members": map[string]any{"roles": []string{"creator", "admin", "member"},
 			"joined_at": false, "invited_by": false, "paged": false},
 		"people":     map[string]any{"kinds": []string{"phone", "lid"}, "about": true, "picture_visibility": false},
-		"media":      map[string]any{"fetch": "eager", "until": "ack", "max_bytes": STREAM_MEDIA_MAX},
+		"media":      map[string]any{"fetch": "lazy", "until": "ack", "max_bytes": STREAM_MEDIA_MAX},
 		"formatting": "inline",
 		"dispatch":   map[string]any{"sends": true, "idempotency": true},
 		"revokes":    map[string]any{"chatless": false},

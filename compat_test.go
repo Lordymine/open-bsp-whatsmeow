@@ -120,7 +120,7 @@ func TestSonarsV030CallsAnswerAsV030Did(t *testing.T) {
 		t.Fatalf("the first read: %+v", first)
 	}
 
-	uri, _ := session.delivery().receiver.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
+	uri := mediumFor(t, m, session, "foto.jpg", "image/jpeg", []byte("jpeg"))
 	batch := WebhookBatch{OrganizationAddress: number, Messages: []WebhookMessage{{ExternalID: "x",
 		Content: MessageContent{Version: "1", Type: "file", Kind: "image", File: &FilePayload{MimeType: "image/jpeg", URI: uri}}}}}
 	_ = m.outbox.Deliver(session, batch)
@@ -599,10 +599,10 @@ func TestAV030ConsumersHearAPairingsHistoryAsBefore(t *testing.T) {
 }
 
 // S5b: a v0.3.0 consumer writes no rule, and intake keeps what v0.3.0 kept: a
-// 600-member group's message, its medium downloaded, its typing and a receipt in
-// it. Catches the judge refusing what no rule refuses.
+// 600-member group's message, its medium there to ask for, its typing and a receipt
+// in it. Catches the judge refusing what no rule refuses.
 func TestWithNoRuleIntakeKeepsWhatV030Kept(t *testing.T) {
-	m, session, wire := judgedHarness(t, "")
+	m, session, _ := judgedHarness(t, "")
 	session.noteGroup(&types.GroupInfo{JID: largeJID, ParticipantCount: 600})
 	inGroup := types.MessageSource{Chat: largeJID, Sender: anaJID, IsGroup: true}
 	handled(t, m, session,
@@ -613,8 +613,8 @@ func TestWithNoRuleIntakeKeepsWhatV030Kept(t *testing.T) {
 	if items := readStream(t, m.stream, session.key().String(), "", 0); len(items) != 3 {
 		t.Errorf("with no rule, the large group's traffic left %d item(s), want 3", len(items))
 	}
-	if n := wire.asked("Download"); n != 1 {
-		t.Errorf("with no rule, the group's image was downloaded %d time(s), want 1", n)
+	if kept := rows(t, m, "bridge_stream_media"); len(kept) != 1 {
+		t.Errorf("with no rule, the group's image is kept as %v", kept)
 	}
 }
 

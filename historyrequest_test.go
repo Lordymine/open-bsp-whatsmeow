@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -325,15 +324,15 @@ func TestAnAnswerForAChatTheRuleRefusesYieldsNoItem(t *testing.T) {
 	}
 }
 
-// A request's media are fetched, as live ones are; one gone from the CDN arrives
-// as a media_placeholder saying why, its message kept. Catches a request's media
-// never fetched, as a pairing's are not, and a medium gone dropping its message.
-func TestARequestsMediumGoneFromTheCDNArrivesAsAPlaceholder(t *testing.T) {
+// A request's media are there to ask for, as live ones are, and one gone from the media
+// servers, as an old one is, says so when it is. Catches a request's media arriving as a
+// pairing's do, placeholders all, and one that is gone asked for without end.
+func TestARequestsMediaAreThereToAskFor(t *testing.T) {
 	m, session, _, _, server, _ := historyHarness(t, "")
 	wire := m.wire(session).(*fakeWire)
 	wire.download = func(msg whatsmeow.DownloadableMessage) ([]byte, error) {
 		if msg.GetDirectPath() == "/gone" {
-			return nil, errors.New("download failed with status code 404")
+			return nil, whatsmeow.ErrMediaDownloadFailedWith404
 		}
 		return []byte("jpeg"), nil
 	}
@@ -351,12 +350,18 @@ func TestARequestsMediumGoneFromTheCDNArrivesAsAPlaceholder(t *testing.T) {
 	if len(batches) != 1 || batches[0].Request != id || len(batches[0].Messages) != 2 {
 		t.Fatalf("the answer posted %+v, want both images", batches)
 	}
-	gone, here := batches[0].Messages[0], batches[0].Messages[1]
-	if gone.Content.Kind != "media_placeholder" || gone.Status["errors"] == nil {
-		t.Errorf("the medium gone from the CDN arrived as %+v (status %v)", gone.Content, gone.Status)
-	}
-	if here.Content.Type != "file" || here.Content.File == nil || !strings.HasPrefix(here.Content.File.URI, "media/") {
-		t.Errorf("the medium still there arrived as %+v", here.Content)
+	for i, want := range []struct {
+		status int
+		says   string
+	}{{http.StatusNotFound, `"gone"`}, {http.StatusOK, "jpeg"}} {
+		part := batches[0].Messages[i].Content
+		if part.Type != "file" || part.File == nil {
+			t.Errorf("a request's image arrived as %+v", part)
+			continue
+		}
+		if resp, data := getMedium(t, server, session, part.File.URI); resp.StatusCode != want.status || !strings.Contains(string(data), want.says) {
+			t.Errorf("a request's image answers %d %s, want %d %s", resp.StatusCode, data, want.status, want.says)
+		}
 	}
 }
 

@@ -14,11 +14,12 @@ import (
 
 // A file is held in memory whole while it is handled, so what the files handled at
 // once may take is a budget, and one that does not fit waits. What waits, waits for
-// its own kind alone. The files being carried (downloaded, sent, a profile's picture)
-// and the ones being read off the stream have a budget each, and in either the small
-// files and the large ones have a lane each: a small file never waits for a large one
-// to fit, and a lane is served in the order it is asked, so a large one is not passed
-// over by those that would fit before it. History syncs have a lane of their own.
+// its own kind alone. The files being carried (sent, and handed to contract 1's receiver,
+// its pictures among them) and the ones a consumer reads, downloaded as it asks, have a
+// budget each, and in either the small files and the large ones have a lane each: a small
+// file never waits for a large one to fit, and a lane is served in the order it is asked,
+// so a large one is not passed over by those that would fit before it. History syncs have
+// a lane of their own.
 
 const (
 	// SMALL_FILE is the largest file that goes by the small lane.
@@ -30,7 +31,7 @@ const (
 
 	// CARRY_SMALL and CARRY_LARGE are the lanes of the files being carried: the
 	// large one is what the largest file takes. READ_SMALL and READ_LARGE are the
-	// ones of the files read off the stream (GET /media) and of the pictures read
+	// ones of the media a stream names (GET /media) and of the pictures read
 	// through the bridge.
 	CARRY_SMALL = 32 << 20
 	CARRY_LARGE = FILE_COPIES * MEDIA_MAX
@@ -144,10 +145,11 @@ var (
 	// size. It is not tried again, being as slow the next time.
 	DOWNLOAD_LONGEST = 15 * time.Minute
 
-	// DOWNLOAD_RETRY is the wait before each try again of a download that stalled,
-	// its room given back meanwhile: as many tries as one that fails gets, the last
-	// ones far enough apart to outlive a server that is out for a few minutes. The
-	// session's own events wait behind the file (handleEvent).
+	// DOWNLOAD_RETRY is the wait before each try again of a download that stalled and
+	// that nobody asked for, contract 1's or a history sync, its room given back
+	// meanwhile: as many tries as one that fails gets, the last ones far enough apart to
+	// outlive a server that is out for a few minutes. The session's own events wait
+	// behind contract 1's file (handleEvent).
 	DOWNLOAD_RETRY = []time.Duration{time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute}
 
 	// UPLOAD_STALL is how long the other end may take nothing of a file it is sent,

@@ -180,9 +180,9 @@ func TestAFileWaitsForItsOwnKindAlone(t *testing.T) {
 }
 
 // Every way a file comes into memory waits for its budget, and gives it back: a file
-// downloaded, one sent, a profile's picture, a picture read through the bridge, a file
-// read off the stream and a history sync. Catches any one of them left out: enough of
-// it at once takes the process down.
+// contract 1's receiver is handed, or a profile's picture; one sent; a medium of a stream
+// and a picture, as they are asked for; and a history sync. Catches any one of them left
+// out: enough of it at once takes the process down.
 func TestEveryFileHasItsRoom(t *testing.T) {
 	file := []byte("%PDF")
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -202,9 +202,13 @@ func TestEveryFileHasItsRoom(t *testing.T) {
 	m, session, server, _ := readServer(t, wire)
 	linked := linkedDevice(t, m.store, session.Address, 1)
 	session.Client = newClient(linked, waLog.Noop)
-	uri, err := m.stream.UploadMedia(session, "a.pdf", "application/pdf", file)
-	if err != nil {
-		t.Fatal(err)
+	pushed := &Session{Client: session.Client, Address: "5491100000008", how: contract1(m.openbsp, newBatchReceiver(t).server.URL)}
+	kept := func(size int64, source mediumSource) string {
+		uri, err := m.stream.KeepMedium(session.key().String(), StreamMedium{MimeType: "application/pdf", Size: size, Source: source})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "/" + uri
 	}
 	base := "/sessions/" + session.key().String()
 	read := func(path string) func(*testing.T) {
@@ -218,13 +222,13 @@ func TestEveryFileHasItsRoom(t *testing.T) {
 		lane *lane
 		take func(t *testing.T)
 	}{
-		"a file downloaded": {carryBudget.small, func(t *testing.T) {
-			if !m.handleEvent(session, documentFrom("D1", 4)) {
+		"a file handed over": {carryBudget.small, func(t *testing.T) {
+			if !m.handleEvent(pushed, documentFrom("D1", 4)) {
 				t.Error("the message was reported unhandled")
 			}
 		}},
-		"a large file downloaded": {carryBudget.large, func(t *testing.T) {
-			if !m.handleEvent(session, documentFrom("D2", SMALL_FILE+1)) {
+		"a large file handed over": {carryBudget.large, func(t *testing.T) {
+			if !m.handleEvent(pushed, documentFrom("D2", SMALL_FILE+1)) {
 				t.Error("the message was reported unhandled")
 			}
 		}},
@@ -235,14 +239,15 @@ func TestEveryFileHasItsRoom(t *testing.T) {
 			}
 			held.leave()
 		}},
-		"a profile's picture": {carryBudget.small, func(t *testing.T) {
+		"a profile's picture handed over": {carryBudget.small, func(t *testing.T) {
 			person := queuedPerson{address: anaJID.User, jid: anaJID}
-			if uri := m.pictureOf(context.Background(), session, person, "1"); uri == "" {
+			if uri := m.pictureOf(context.Background(), pushed, person, "1"); uri == "" {
 				t.Error("no picture")
 			}
 		}},
 		"a picture read through the bridge": {readBudget.small, read("/people/5491100000200/picture")},
-		"a file read off the stream":        {readBudget.small, read("/" + uri)},
+		"a medium asked for":                {readBudget.small, read(kept(4, mediumSource{Kind: string(whatsmeow.MediaDocument)}))},
+		"a large medium asked for":          {readBudget.large, read(kept(SMALL_FILE+1, mediumSource{Kind: string(whatsmeow.MediaDocument)}))},
 		"a history sync": {historyLane, func(t *testing.T) {
 			row := &pendingHistory{}
 			proto.Merge(&row.notif, historySyncEvent(t, "HS1", roomAt).Message.ProtocolMessage.HistorySyncNotification)
@@ -266,7 +271,7 @@ func TestEveryFileHasItsRoom(t *testing.T) {
 // What handles a file may panic, on a file made to: its room is given back all the
 // same. Catches a few of them, each let go in its turn, and no room left for anybody.
 func TestAFileThatPanicsGivesItsRoomBack(t *testing.T) {
-	m, session, _ := intakeHarness(t)
+	m, session, _, _ := pushedHarness(t)
 	m.wire = func(*Session) waWire {
 		return &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) { panic("made to") }}
 	}
@@ -275,30 +280,40 @@ func TestAFileThatPanicsGivesItsRoomBack(t *testing.T) {
 	}
 	func() {
 		defer func() { _ = recover() }()
+		medium := &StreamMedium{ID: "00000000000000aa", Size: 4}
+		if _, err := m.store.DB.Exec(`insert into bridge_stream_media (id, address, mime_type, stored_at) values ($1, '', '', 0)`, medium.ID); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := m.readMedium(context.Background(), session, medium, STREAM_MEDIA_MAX)
+		t.Errorf("a file that panics was read: %v", err)
+	}()
+	func() {
+		defer func() { _ = recover() }()
 		row := &pendingHistory{}
 		proto.Merge(&row.notif, historySyncEvent(t, "HS1", roomAt).Message.ProtocolMessage.HistorySyncNotification)
 		_, _, err := m.fetchHistory(context.Background(), &Session{Address: ownNumber}, row)
 		t.Errorf("a session with no client read a history sync: %v", err)
 	}()
-	if used(carryBudget.small) != 0 || used(historyLane) != 0 {
-		t.Errorf("%d bytes of files and %d of history are held by nobody", used(carryBudget.small), used(historyLane))
+	if used(carryBudget.small) != 0 || used(readBudget.small) != 0 || used(historyLane) != 0 {
+		t.Errorf("%d and %d bytes of files and %d of history are held by nobody",
+			used(carryBudget.small), used(readBudget.small), used(historyLane))
+	}
+	if tries := triesAt(t, m); tries != 0 {
+		t.Errorf("a file that panicked, and stopped nothing, has %d tries", tries)
 	}
 }
 
-// What a reader asks off the stream never waits behind the files being downloaded.
-// Catches the one queue for both: a download that stalls held every session's reads
-// until their clients gave up, and what they gave up on is gone once acknowledged.
-func TestAReadNeverWaitsBehindDownloads(t *testing.T) {
+// What a stream's reader asks for never waits behind the files being carried. Catches the
+// one queue for both: a receiver that takes minutes over a file held every session's
+// readers until they gave up, and what they gave up on is gone once acknowledged.
+func TestAReadNeverWaitsBehindTheFilesCarried(t *testing.T) {
 	m, session, server, _ := readServer(t, &fakeWire{})
 	filled(t, carryBudget.small)
 	filled(t, carryBudget.large)
 	filled(t, historyLane)
-	uri, err := m.stream.UploadMedia(session, "a.pdf", "application/pdf", make([]byte, SMALL_FILE+1))
-	if err != nil {
-		t.Fatal(err)
-	}
+	uri := mediumFor(t, m, session, "a.pdf", "application/pdf", make([]byte, SMALL_FILE+1))
 	done := doing(func() {
-		resp, data := contractCall(t, server, http.MethodGet, "/sessions/"+session.key().String()+"/"+uri, "", "")
+		resp, data := getMedium(t, server, session, uri)
 		if resp.StatusCode != http.StatusOK || len(data) != SMALL_FILE+1 {
 			t.Errorf("the file: %d, %d bytes", resp.StatusCode, len(data))
 		}
@@ -306,14 +321,14 @@ func TestAReadNeverWaitsBehindDownloads(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("a file read off the stream waits for the ones being downloaded")
+		t.Fatal("a file asked for waits for the ones being carried")
 	}
 }
 
-// A download whose bytes stop coming gives its room back and is asked for again, and
-// its message arrives with the file; one that never comes back arrives without it, as
-// one that fails does. Catches a connection that stays open and says nothing holding
-// its room, and its session, for good.
+// A download for contract 1's receiver whose bytes stop coming gives its room back and is
+// asked for again, and its message arrives with the file; one that never comes back
+// arrives without it, as one that fails does. Catches a connection that stays open and
+// says nothing holding its room, and its session, for good.
 func TestADownloadThatStallsIsAskedForAgain(t *testing.T) {
 	setFor(t, &DOWNLOAD_STALL, 50*time.Millisecond)
 	setFor(t, &DOWNLOAD_RETRY, []time.Duration{time.Millisecond, time.Millisecond})
@@ -326,7 +341,7 @@ func TestADownloadThatStallsIsAskedForAgain(t *testing.T) {
 		"for good": {stalls: 100, asked: 3},
 	} {
 		t.Run(name, func(t *testing.T) {
-			m, session, _ := intakeHarness(t)
+			m, session, _, r := pushedHarness(t)
 			url, asked := stallingCDN(t, test.stalls, []byte("%PDF"))
 			m.wire = func(*Session) waWire { return &cdnClient{&fakeWire{}, session.Client, url} }
 			if !m.handleEvent(session, documentFrom("D1", 4)) {
@@ -335,7 +350,7 @@ func TestADownloadThatStallsIsAskedForAgain(t *testing.T) {
 			if asked.Load() != test.asked {
 				t.Errorf("asked for %d times, want %d", asked.Load(), test.asked)
 			}
-			if message := onlyMessage(t, m, session); !test.carried {
+			if message := r.messages(t, 1)[0]; !test.carried {
 				wantPlaceholder(t, message, "download media: the transfer stalled: nothing moved for 50ms")
 			} else if file := message.Content.File; file == nil || file.Size != 4 {
 				t.Errorf("the file asked for again arrived as %+v, %v", message.Content, message.Status)
@@ -352,7 +367,7 @@ func TestADownloadThatStallsIsAskedForAgain(t *testing.T) {
 func TestADownloadThatStalledLetsTheOthersGoFirst(t *testing.T) {
 	setFor(t, &DOWNLOAD_STALL, 50*time.Millisecond)
 	setFor(t, &DOWNLOAD_RETRY, []time.Duration{500 * time.Millisecond})
-	m, session, _ := intakeHarness(t)
+	m, session, _, r := pushedHarness(t)
 	setFor(t, &carryBudget, &budget{small: newLane(8), large: newLane(8)}) // one of them at once
 	url, _ := stallingCDN(t, 1, []byte("%PDF"))
 	m.wire = func(*Session) waWire { return &cdnClient{&fakeWire{}, session.Client, url} }
@@ -372,7 +387,7 @@ func TestADownloadThatStalledLetsTheOthersGoFirst(t *testing.T) {
 		t.Error("a file waits for a download that stalled")
 	}
 	<-stalled
-	if file := onlyMessage(t, m, session).Content.File; file == nil || file.Size != 4 {
+	if file := r.messages(t, 1)[0].Content.File; file == nil || file.Size != 4 {
 		t.Errorf("the file that stalled arrived as %+v", file)
 	}
 }
@@ -397,10 +412,10 @@ func TestASlowDownloadIsCarriedUnlessItCrawls(t *testing.T) {
 	for longest, carried := range map[time.Duration]bool{time.Minute: true, 400 * time.Millisecond: false} {
 		setFor(t, &DOWNLOAD_LONGEST, longest)
 		asked.Store(0)
-		m, session, _ := intakeHarness(t)
+		m, session, _, r := pushedHarness(t)
 		m.wire = func(*Session) waWire { return &cdnClient{&fakeWire{}, session.Client, cdn.URL} }
 		m.handleEvent(session, documentFrom("D1", 20))
-		message := onlyMessage(t, m, session)
+		message := r.messages(t, 1)[0]
 		if !carried {
 			wantPlaceholder(t, message, "download media: the download was still coming after 400ms")
 		} else if message.Content.File == nil || message.Content.File.Size != 20 {
@@ -468,7 +483,7 @@ func TestAStalledServerIsAskedOnce(t *testing.T) {
 // Catches the room of the largest picture held for each while WhatsApp is asked: a
 // dozen of them, and nothing else goes.
 func TestAPictureTakesItsRoomOnceItIsAnswered(t *testing.T) {
-	m, session, _ := intakeHarness(t)
+	m, session, _, _ := pushedHarness(t)
 	asked, answer := make(chan struct{}, 2), make(chan struct{})
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asked <- struct{}{}
@@ -614,7 +629,7 @@ func TestAFilePostedIsThereOnce(t *testing.T) {
 		return &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) { return []byte("%PDF"), nil }}
 	}
 	media := &inboundMedia{source: documentFrom("D1", 1000).Message.DocumentMessage, kind: "document", mime: "application/pdf", size: 1000}
-	uri, size, err := m.carryMedium(session, "D1", media)
+	uri, size, err := m.mediumOf(session, "D1", media)
 	if err != nil || uri != "internal://media/1" || size != 4 {
 		t.Fatalf("carried as %q, %d bytes: %v", uri, size, err)
 	}
@@ -690,10 +705,7 @@ func TestAnUploadNobodyTakesEnds(t *testing.T) {
 // stays open.
 func TestAReaderThatStopsIsLetGo(t *testing.T) {
 	m, session, server, _ := readServer(t, &fakeWire{})
-	uri, err := m.stream.UploadMedia(session, "a.pdf", "application/pdf", make([]byte, 16<<20))
-	if err != nil {
-		t.Fatal(err)
-	}
+	uri := mediumFor(t, m, session, "a.pdf", "application/pdf", make([]byte, 16<<20))
 	// what the reader has not taken is the bridge's to hold, and not its connection's,
 	// which may take the whole file
 	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {

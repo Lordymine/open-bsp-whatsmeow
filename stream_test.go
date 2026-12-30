@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -153,10 +154,7 @@ func testCursorNeverHandedOut(t *testing.T, newStore func() string) {
 		}
 		return answer
 	}
-	uri, err := m.stream.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	uri := mediumFor(t, m, session, "foto.jpg", "image/jpeg", []byte("jpeg"))
 	for _, payload := range []string{`{"uri":"` + uri + `"}`, `{}`, `{}`} {
 		if err := m.stream.Append(key, itemBatch, []byte(payload)); err != nil {
 			t.Fatal(err)
@@ -245,7 +243,7 @@ func TestAStreamReadByV040GoesOn(t *testing.T) {
 func TestAnItemNotAcknowledgedKeepsItsMedia(t *testing.T) {
 	m, session := pullHarness(t)
 	key := session.key().String()
-	uri, _ := session.delivery().receiver.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
+	uri := mediumFor(t, m, session, "foto.jpg", "image/jpeg", []byte("jpeg"))
 	_ = m.stream.Append(key, itemBatch, []byte(`{"uri":"`+uri+`"}`))
 	item := readStream(t, m.stream, key, "", 0)[0]
 	if _, err := m.store.DB.Exec(`create trigger refuse before delete on bridge_stream
@@ -317,11 +315,14 @@ func TestAMediumGoesWithTheItemNamingIt(t *testing.T) {
 	m, session := pullHarness(t)
 	ctx := context.Background()
 
-	uri, err := session.delivery().receiver.UploadMedia(session, "nota.ogg", "audio/ogg; codecs=opus", []byte("OggS"))
+	kept := StreamMedium{MimeType: "audio/ogg; codecs=opus", Name: "nota.ogg", Size: 4, Source: mediumSource{
+		Kind: string(whatsmeow.MediaAudio), Path: "/v/nota", Key: []byte{1}, SHA256: []byte{2}, EncSHA256: []byte{3}}}
+	uri, err := m.stream.KeepMedium(session.key().String(), kept)
 	if err != nil || !strings.HasPrefix(uri, "media/") {
-		t.Fatalf("UploadMedia = %q, %v", uri, err)
+		t.Fatalf("KeepMedium = %q, %v", uri, err)
 	}
 	id := strings.TrimPrefix(uri, "media/")
+	kept.ID = id
 	batch := batchOf("voice")
 	batch.Messages[0].Content = MessageContent{Version: "1", Type: "file", Kind: "audio",
 		File: &FilePayload{MimeType: "audio/ogg; codecs=opus", URI: uri, Size: 4}}
@@ -333,8 +334,7 @@ func TestAMediumGoesWithTheItemNamingIt(t *testing.T) {
 		t.Error("another session's address reads the medium")
 	}
 	items := readStream(t, m.stream, session.key().String(), "", 0)
-	if medium, err := m.stream.Medium(ctx, session.key().String(), id); err != nil || medium == nil ||
-		string(medium.Data) != "OggS" || medium.MimeType != "audio/ogg; codecs=opus" || medium.Name != "nota.ogg" {
+	if medium, err := m.stream.Medium(ctx, session.key().String(), id); err != nil || medium == nil || !reflect.DeepEqual(*medium, kept) {
 		t.Fatalf("medium before its item is acknowledged = %+v, %v", medium, err)
 	}
 	readStream(t, m.stream, session.key().String(), items[0].Cursor, 0)
@@ -344,7 +344,7 @@ func TestAMediumGoesWithTheItemNamingIt(t *testing.T) {
 
 	window := DELIVERY_WINDOW
 	t.Cleanup(func() { DELIVERY_WINDOW = window })
-	stray, _ := session.delivery().receiver.UploadPicture(session, "ana.jpg", "image/jpeg", []byte("jpeg"))
+	stray := mediumFor(t, m, session, "ana.jpg", "image/jpeg", []byte("jpeg"))
 	_ = m.outbox.Deliver(session, batchOf("late"))
 	DELIVERY_WINDOW = -time.Second
 	m.stream.sweep()
@@ -356,16 +356,8 @@ func TestAMediumGoesWithTheItemNamingIt(t *testing.T) {
 	}
 }
 
-// A medium larger than the stream keeps is refused, which makes it a placeholder.
-func TestTheStreamRefusesAMediumOverItsCap(t *testing.T) {
-	m, session := pullHarness(t)
-	if _, err := m.stream.UploadMedia(session, "", "video/mp4", make([]byte, STREAM_MEDIA_MAX+1)); err == nil {
-		t.Fatal("an oversize medium was kept")
-	}
-}
-
 // A pull session's profile picture goes with the profile carrying it, so every
-// profile hands it over again: the one before is gone from the bridge.
+// profile names it again: the one before is gone from the bridge.
 func TestAPullSessionsPictureComesWithEveryProfile(t *testing.T) {
 	m, session, _ := readingHarness(t)
 	m.stream = NewStream(m.store.DB, waLog.Noop)
@@ -439,7 +431,7 @@ func TestPullOverHTTP(t *testing.T) {
 		t.Errorf("a cursor the stream never handed out: %d", resp.StatusCode)
 	}
 
-	uri, _ := session.delivery().receiver.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
+	uri := mediumFor(t, m, session, "foto.jpg", "image/jpeg", []byte("jpeg"))
 	batch := batchOf("photo")
 	batch.Messages[0].Content = MessageContent{Version: "1", Type: "file", Kind: "image",
 		File: &FilePayload{MimeType: "image/jpeg", URI: uri}}
@@ -507,10 +499,7 @@ func TestAMediumLargerThanAskedForIsRefusedWithItsSize(t *testing.T) {
 	m, session := pullHarness(t)
 	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
 	defer server.Close()
-	uri, err := session.delivery().receiver.UploadMedia(session, "nota.ogg", "audio/ogg", []byte("OggS"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	uri := mediumFor(t, m, session, "nota.ogg", "audio/ogg", []byte("OggS"))
 	for asked, want := range map[string]struct {
 		status int
 		says   string

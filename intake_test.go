@@ -5,13 +5,13 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
@@ -36,6 +36,20 @@ func intakeHarness(t *testing.T) (*Manager, *Session, SessionMapping) {
 		t.Fatal(err)
 	}
 	return m, m.register(device, &mapping), mapping
+}
+
+// pushedHarness is intakeHarness with a session of contract 1's push, whose receiver is
+// handed each file as its message comes.
+func pushedHarness(t *testing.T) (*Manager, *Session, SessionMapping, *batchReceiver) {
+	t.Helper()
+	m, session, mapping := intakeHarness(t)
+	r := newBatchReceiver(t)
+	mapping.Delivery, mapping.WebhookURL = deliveryPush, r.server.URL
+	if err := m.store.SaveMapping(context.Background(), mapping); err != nil {
+		t.Fatal(err)
+	}
+	session.deliverBy(m.deliveryOf(&mapping))
+	return m, session, mapping, r
 }
 
 // restarted is the next process on m's store: a manager with nothing in memory,
@@ -91,24 +105,26 @@ func streamIDs(t *testing.T, s *Stream, session string) []string {
 	return ids
 }
 
-// What a session hears while a message's file is on its way comes after that message, in
-// the order it was heard, though whatsmeow asks for each on its own: it waits for a
-// handler five minutes, and a connection made again does not wait at all. Another
-// session waits for nothing. Catches an edit that reaches the consumer before its
-// message, and is let go as one of a message nobody knows.
+// What a session hears while a message waits, for how large its group is or for its file to
+// reach contract 1's receiver, comes after that message, in the order it was heard, though
+// whatsmeow asks for each on its own: it waits for a handler five minutes, and a
+// connection made again does not wait at all. Another session waits for nothing. Catches
+// an edit that reaches the consumer before its message, and is let go as one of a message
+// nobody knows.
 func TestWhatFollowsAMessageWaitsForIt(t *testing.T) {
-	m, session, _ := intakeHarness(t)
-	downloading, come := make(chan struct{}), make(chan struct{})
-	m.wire = func(*Session) waWire {
-		return &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) {
-			close(downloading)
-			<-come
-			return []byte("%PDF"), nil
-		}}
+	m, session, wire := judgedHarness(t, `{"revision": "a", "mode": "all", "watch_only": {"min_members": 50}}`)
+	m.userInfo = func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error) {
+		return nil, errors.New("no profile reads here")
 	}
-	message := doing(func() { m.handleEvent(session, documentFrom("D1", 4)) })
-	<-downloading
-	key := &waCommon.MessageKey{RemoteJID: proto.String(anaJID.String()), FromMe: proto.Bool(false), ID: proto.String("D1")}
+	come := make(chan struct{})
+	wire.joined = func() ([]*types.GroupInfo, error) {
+		<-come
+		return []*types.GroupInfo{{JID: quietJID, ParticipantCount: 3}}, nil
+	}
+	connect(t, m, session)
+	message := doing(func() { m.handleEvent(session, imageIn(quietJID, anaJID, "D1")) })
+	time.Sleep(20 * time.Millisecond)
+	key := &waCommon.MessageKey{RemoteJID: proto.String(quietJID.String()), FromMe: proto.Bool(false), ID: proto.String("D1")}
 	var heard []<-chan struct{}
 	for _, evt := range []any{
 		textFrom("M2", "hola"),
@@ -121,10 +137,10 @@ func TestWhatFollowsAMessageWaitsForIt(t *testing.T) {
 	}
 	other := heldSession(t, m, "acme", "5491100000008", 1)
 	if m.handleEvent(other, textFrom("O1", "hola")); len(streamIDs(t, m.stream, other.key().String())) != 1 {
-		t.Error("another session waits for the file")
+		t.Error("another session waits for the group")
 	}
-	if items := readStream(t, m.stream, session.key().String(), "", 0); len(items) != 0 {
-		t.Errorf("before the message came %s", items[0].Body)
+	if items := readStream(t, m.stream, session.key().String(), "", 0); len(items) != 1 {
+		t.Errorf("before the message came %d items, want the connected word", len(items))
 	}
 
 	close(come)
@@ -133,7 +149,7 @@ func TestWhatFollowsAMessageWaitsForIt(t *testing.T) {
 		<-done
 	}
 	items := readStream(t, m.stream, session.key().String(), "", 0)
-	want := []string{`"type":"file"`, `.M2"`, `"revokes"`, `"disconnected"`, `.M4"`}
+	want := []string{`"connected"`, `"type":"file"`, `.M2"`, `"revokes"`, `"disconnected"`, `.M4"`}
 	if len(items) != len(want) {
 		t.Fatalf("the consumer hears %d items, want %d", len(items), len(want))
 	}

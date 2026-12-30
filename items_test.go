@@ -41,8 +41,8 @@ func linesOf(t *testing.T, m *Manager, session *Session, feed string, evts ...an
 	return lines
 }
 
-// A voice note, a round video and a GIF are told from a sound and a video, whether the
-// file came or only its placeholder, and a placeholder says the size the file had.
+// A voice note, a round video and a GIF are told from a sound and a video, whether there is
+// a file to ask for or only its placeholder, and both say the size its sender declared.
 // Catches a voice note a consumer shows as a song somebody shared.
 func TestAFileSaysWhatItIs(t *testing.T) {
 	m, session, _ := judgedHarness(t, "")
@@ -58,13 +58,13 @@ func TestAFileSaysWhatItIs(t *testing.T) {
 		"VIDEO": {&waE2E.Message{VideoMessage: &waE2E.VideoMessage{Mimetype: proto.String("video/mp4"), FileLength: proto.Uint64(20480)}}, "video", ""},
 	} {
 		lines := linesOf(t, m, session, "messages", messageFrom(anaJID, id, c.message))
-		if len(lines) != 1 || !strings.Contains(lines[0], `"kind":"`+c.kind+`"`) || !strings.Contains(lines[0], `"size":4`+c.says+`}`) {
+		if len(lines) != 1 || !strings.Contains(lines[0], `"kind":"`+c.kind+`"`) || !strings.Contains(lines[0], `"size":20480`+c.says+`}`) {
 			t.Errorf("%s came as %s, want its file to end with %s", id, lines, c.says)
 		}
 		part, _ := m.buildContent(session, messageFrom(anaJID, id, c.message), false)
 		file, _ := json.Marshal(part.File)
 		if part.Kind != "media_placeholder" || !strings.HasSuffix(string(file), `","size":20480`+c.says+`}`) {
-			t.Errorf("%s not fetched is %s %s", id, part.Kind, file)
+			t.Errorf("%s of a history is %s %s", id, part.Kind, file)
 		}
 	}
 }

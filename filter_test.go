@@ -554,25 +554,24 @@ func imageIn(chat, sender types.JID, id string) *events.Message {
 }
 
 // An image in a group the rule refuses (mode all, but too large to pass
-// unwatched) is never downloaded and leaves nothing in the stream, while one in
-// an admitted chat is fetched as before. Catches the judge running after
-// buildContent, which spends the download on what is thrown away, and large
-// groups passing under mode all.
-func TestARefusedChatsImageIsNeverDownloaded(t *testing.T) {
-	m, session, wire := judgedHarness(t, `{"revision": "a", "mode": "all", "watch_only": {"min_members": 50}}`)
+// unwatched) leaves nothing in the stream, and nothing of where it is in the store,
+// while one in an admitted chat does. Catches the judge running after buildContent,
+// which keeps the key of what is thrown away, and large groups passing under mode all.
+func TestARefusedChatsImageIsNotKept(t *testing.T) {
+	m, session, _ := judgedHarness(t, `{"revision": "a", "mode": "all", "watch_only": {"min_members": 50}}`)
 	session.noteGroup(&types.GroupInfo{JID: largeJID, ParticipantCount: 60})
 
 	handled(t, m, session, imageIn(largeJID, anaJID, "G1"))
-	if n := wire.asked("Download"); n != 0 {
-		t.Fatalf("a refused group's image was downloaded %d time(s)", n)
+	if kept := rows(t, m, "bridge_stream_media"); len(kept) != 0 {
+		t.Fatalf("a refused group's image is kept as %v", kept)
 	}
 	if items := traffic(t, readStream(t, m.stream, session.key().String(), "", 0)); len(items) != 0 {
 		t.Fatalf("a refused group's image left %s", items[0].Body)
 	}
 
 	handled(t, m, session, imageIn(anaJID, anaJID, "D1"))
-	if n := wire.asked("Download"); n != 1 {
-		t.Errorf("an admitted chat's image was downloaded %d time(s), want 1", n)
+	if kept := rows(t, m, "bridge_stream_media"); len(kept) != 1 {
+		t.Errorf("an admitted chat's image is kept as %v", kept)
 	}
 	if ids := streamIDs(t, m.stream, session.key().String()); len(ids) != 1 || !strings.HasSuffix(ids[0], ".D1") {
 		t.Errorf("the stream holds %v, want D1", ids)

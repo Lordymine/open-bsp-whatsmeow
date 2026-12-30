@@ -560,7 +560,7 @@ func chatMarks(session *Session, chat types.JID, now time.Time) (muted, archived
 }
 
 // inboundMedia maps a detected media message to the FilePart metadata OpenBSP
-// expects; the bytes are fetched separately, from source.
+// expects; the bytes are fetched separately, by source.
 type inboundMedia struct {
 	kind    string
 	mime    string
@@ -814,8 +814,8 @@ var errMediaNotImported = errors.New(
 )
 
 // buildContent extracts a v1 content Part from the event. A media message
-// becomes a FilePart only when downloadMedia is set AND the bytes reach
-// storage; every other path returns a media_placeholder and the reason in
+// becomes a FilePart only when downloadMedia is set AND its medium is named
+// (mediumOf); every other path returns a media_placeholder and the reason in
 // mediaErr, for the caller to put in the message's status.
 func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMedia bool) (content *MessageContent, mediaErr error) {
 	text := evt.Message.GetConversation()
@@ -943,11 +943,11 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 	captionText, captionMentions := mentionsIn(
 		session, evt.Message, whatsappToMarkdown(media.caption),
 	)
-	// A FilePart is a promise of bytes, and a consumer takes it as one: it
-	// renders an attachment and offers to open it. With no URI to open there
-	// is nothing to render, so an unstored medium is a media_placeholder
-	// instead — what the Cloud API sends when it cannot hand the media over,
-	// so consumers already know the shape.
+	// A FilePart has a URI to open, and a consumer takes it as one: it renders
+	// an attachment and offers to open it. With none there is nothing to
+	// render, so such a medium is a media_placeholder instead — what the Cloud
+	// API sends when it cannot hand the media over, so consumers already know
+	// the shape.
 	//
 	// Data stays empty, as the Cloud API leaves it; what whatsmeow knows that
 	// the Cloud API does not — the type, name and size of the medium — rides in
@@ -973,7 +973,7 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 		return placeholder, errMediaNotImported
 	}
 
-	uri, size, err := m.carryMedium(session, evt.Info.ID, media)
+	uri, size, err := m.mediumOf(session, evt.Info.ID, media)
 	if err != nil {
 		return placeholder, err
 	}
@@ -1353,7 +1353,7 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) error {
 	}
 
 	content, mediaErr := m.buildContent(session, evt, true)
-	if errors.Is(mediaErr, errUncounted) {
+	if errors.Is(mediaErr, errStore) {
 		return mediaErr
 	}
 	if content == nil {

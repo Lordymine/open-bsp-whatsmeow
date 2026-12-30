@@ -135,10 +135,7 @@ func TestAPushPostsWhatAPullAnswers(t *testing.T) {
 	defer server.Close()
 	key := session.key().String()
 
-	uri, err := session.delivery().receiver.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	uri := mediumFor(t, m, session, "foto.jpg", "image/jpeg", []byte("jpeg"))
 	batch := batchOf("photo <&>")
 	batch.Messages[0].Content = MessageContent{Version: "1", Type: "file", Kind: "image",
 		File: &FilePayload{MimeType: "image/jpeg", URI: uri}}

@@ -203,22 +203,15 @@ func TestAChannelIsMade(t *testing.T) {
 	}
 }
 
-// The answer to a channel made waits for nothing the session is doing: not for the file of
-// a message heard before it. Then the channel is known, and its line is on the stream, one
-// line when its event is heard at the same time. Catches a consumer that gives up on the
-// answer and makes the channel again, and one told twice that it was made.
-func TestAChannelMadeWaitsForNoFile(t *testing.T) {
+// The answer to a channel made waits for nothing the session is doing: not for a message
+// heard before it, which may take minutes (contract 1's file). Then the channel is known,
+// and its line is on the stream, one line when its event is heard at the same time.
+// Catches a consumer that gives up on the answer and makes the channel again, and one told
+// twice that it was made.
+func TestAChannelMadeWaitsForNoEvent(t *testing.T) {
 	m, session, wire, server := chatServer(t, `{"revision": "a", "mode": "all"}`)
-	started, arrives := make(chan struct{}), make(chan struct{})
-	wire.download = func(whatsmeow.DownloadableMessage) ([]byte, error) {
-		close(started)
-		<-arrives
-		return []byte("%PDF"), nil
-	}
 	wire.createChannel = func(string) (*types.NewsletterMetadata, error) { return madeNow(), nil }
-	var file sync.WaitGroup
-	file.Go(func() { m.handleEvent(session, documentFrom("file", 4)) })
-	<-started
+	through := session.events.wait() // a message is being handled
 	path := "/sessions/" + session.key().String() + "/chats"
 	made := make(chan int, 1)
 	go func() {
@@ -228,19 +221,18 @@ func TestAChannelMadeWaitsForNoFile(t *testing.T) {
 	select {
 	case status := <-made:
 		if status != http.StatusOK {
-			t.Errorf("a channel made beside a file is %d", status)
+			t.Errorf("a channel made beside a message is %d", status)
 		}
 	case <-time.After(5 * time.Second):
-		t.Error("a channel made waits for a file")
+		t.Error("a channel made waits for a message")
 	}
 	if resp, data := contractCall(t, server, http.MethodGet, path+"/"+channelJID.String(), "", ""); resp.StatusCode != http.StatusOK {
 		t.Errorf("the channel just made is %d %s", resp.StatusCode, data)
 	}
 	if rooms := roomsOf(t, readStream(t, m.stream, session.key().String(), "", 0)); len(rooms) != 1 || !rooms[0].Created {
-		t.Errorf("before the file is here the stream says %+v", rooms)
+		t.Errorf("before the message is handled the stream says %+v", rooms)
 	}
-	close(arrives)
-	file.Wait()
+	through()
 
 	const channels = 50
 	for i := range channels {

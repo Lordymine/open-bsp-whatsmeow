@@ -102,7 +102,7 @@ func wantPlaceholder(t *testing.T, message WebhookMessage, why string) {
 // document of gigabytes read whole into memory to find that it is too large: a
 // message from anybody that takes the process down.
 func TestAFileOverTheLimitIsRefusedByTheSizeItDeclares(t *testing.T) {
-	m, session, _ := intakeHarness(t)
+	m, session, _, r := pushedHarness(t)
 	wire := &cdnWire{fakeWire: &fakeWire{}}
 	m.wire = func(*Session) waWire { return wire }
 
@@ -112,13 +112,14 @@ func TestAFileOverTheLimitIsRefusedByTheSizeItDeclares(t *testing.T) {
 	if len(wire.rooms) != 0 {
 		t.Errorf("a file declared over the limit was downloaded %d times", len(wire.rooms))
 	}
-	wantPlaceholder(t, onlyMessage(t, m, session),
-		"store media: a medium of 2147483648 bytes is over the 52428800 the stream keeps")
+	wantPlaceholder(t, r.messages(t, 1)[0],
+		"store media: a medium of 2147483648 bytes is over the 104857600 the bridge reads")
 }
 
 // A file's size is its sender's word: one larger than it declared is still
-// carried when it is within the limit, and never read past the limit when it is
-// not. Catches the declared size trusted either way: a file of gigabytes that says
+// handed to contract 1's receiver when it is within the limit, and never read past
+// the limit when it is not (a stream's: TestAMediumLargerThanIsTakenIsNeverAnswered).
+// Catches the declared size trusted either way: a file of gigabytes that says
 // it is small read to its end, or a photo refused because its sender counted it
 // wrong.
 func TestAFileIsReadToItsLimitWhateverItDeclares(t *testing.T) {
@@ -129,12 +130,12 @@ func TestAFileIsReadToItsLimitWhateverItDeclares(t *testing.T) {
 		carried  bool
 	}{
 		"as declared":        {declared: 400, size: 400, rooms: []int64{400}, carried: true},
-		"declared too small": {declared: 10, size: 400, rooms: []int64{10, STREAM_MEDIA_MAX}, carried: true},
-		"undeclared":         {declared: 0, size: 400, rooms: []int64{STREAM_MEDIA_MAX}, carried: true},
-		"over the limit":     {declared: 10, size: 2 << 30, rooms: []int64{10, STREAM_MEDIA_MAX}},
+		"declared too small": {declared: 10, size: 400, rooms: []int64{10, MEDIA_MAX}, carried: true},
+		"undeclared":         {declared: 0, size: 400, rooms: []int64{MEDIA_MAX}, carried: true},
+		"over the limit":     {declared: 10, size: 2 << 30, rooms: []int64{10, MEDIA_MAX}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			m, session, _ := intakeHarness(t)
+			m, session, _, r := pushedHarness(t)
 			wire := &cdnWire{fakeWire: &fakeWire{}, size: test.size}
 			m.wire = func(*Session) waWire { return wire }
 			if !m.handleEvent(session, documentFrom("D1", test.declared)) {
@@ -143,9 +144,9 @@ func TestAFileIsReadToItsLimitWhateverItDeclares(t *testing.T) {
 			if fmt.Sprint(wire.rooms) != fmt.Sprint(test.rooms) {
 				t.Errorf("read at most %v bytes, want %v", wire.rooms, test.rooms)
 			}
-			message := onlyMessage(t, m, session)
+			message := r.messages(t, 1)[0]
 			if !test.carried {
-				wantPlaceholder(t, message, "store media: a medium declared as 10 bytes is over the 52428800 the stream keeps")
+				wantPlaceholder(t, message, "store media: a medium declared as 10 bytes is over the 104857600 the bridge reads")
 				return
 			}
 			if file := message.Content.File; file == nil || file.URI == "" || file.Size != test.size {
@@ -228,12 +229,13 @@ func TestASessionsClientStopsReadingAtTheLimit(t *testing.T) {
 	}
 }
 
-// A message whose file stops the process (out of memory, killed) is tried again,
-// and arrives without the file once it has done so MEDIA_TRIES times: each try is
-// in the store before the file is touched. Catches a poison file that stops every
+// Under contract 1's push a message whose file stops the process (out of memory,
+// killed) is tried again, and arrives without the file once it has done so MEDIA_TRIES
+// times: each try is in the store before the file is touched (a stream's:
+// TestAMediumThatStopsTheProcessIsGone). Catches a poison file that stops every
 // process that takes its message, for as long as WhatsApp delivers it.
 func TestAMessageWhoseFileStopsTheProcessArrivesWithoutIt(t *testing.T) {
-	m, session, mapping := intakeHarness(t)
+	m, session, mapping, r := pushedHarness(t)
 	downloads := 0
 	stops := &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) {
 		downloads++
@@ -263,7 +265,7 @@ func TestAMessageWhoseFileStopsTheProcessArrivesWithoutIt(t *testing.T) {
 	if downloads != MEDIA_TRIES {
 		t.Errorf("the file was touched %d times, want %d", downloads, MEDIA_TRIES)
 	}
-	wantPlaceholder(t, onlyMessage(t, m, session), "the bridge stopped 3 times while it handled this file")
+	wantPlaceholder(t, r.messages(t, 1)[0], "the bridge stopped 3 times while it handled this file")
 	if left := rows(t, m, "bridge_intake_tries"); len(left) != 0 {
 		t.Errorf("a message written keeps its tries: %v", left)
 	}
@@ -273,7 +275,7 @@ func TestAMessageWhoseFileStopsTheProcessArrivesWithoutIt(t *testing.T) {
 // never taken for a stopped process; and a file whose try cannot be counted is not
 // touched, its message left for WhatsApp to deliver again.
 func TestOnlyAStoppedProcessLeavesATry(t *testing.T) {
-	m, session, _ := intakeHarness(t)
+	m, session, _, _ := pushedHarness(t)
 	downloads := 0
 	m.wire = func(*Session) waWire {
 		return &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) {
@@ -307,13 +309,14 @@ func TestOnlyAStoppedProcessLeavesATry(t *testing.T) {
 // however often that happens. Catches the try counted before the wait: three restarts
 // of a busy bridge, and a file nobody read was given up on.
 func TestAFileThatWaitsIsNotTried(t *testing.T) {
-	m, session, mapping := intakeHarness(t)
+	m, session, mapping, r := pushedHarness(t)
 	setFor(t, &carryBudget, carryBudget)
-	wire := &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) { return []byte("%PDF"), nil }}
 	for range MEDIA_TRIES + 1 {
 		carryBudget = &budget{small: newLane(CARRY_SMALL), large: newLane(CARRY_LARGE)} // the next process's
 		empty := filled(t, carryBudget.small)
-		m.wire = func(*Session) waWire { return wire }
+		m.wire = func(*Session) waWire {
+			return &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) { panic("the process is gone by now") }}
+		}
 		waiting := doing(func() { m.handleEvent(session, documentFrom("D1", 4)) })
 		time.Sleep(50 * time.Millisecond)
 		if tried := rows(t, m, "bridge_intake_tries"); len(tried) != 0 {
@@ -321,15 +324,17 @@ func TestAFileThatWaitsIsNotTried(t *testing.T) {
 		}
 		stopped := m
 		m, session = restarted(t, m, mapping)
-		_, _ = stopped.store.DB.Exec(`create trigger stopped before insert on bridge_stream begin select raise(abort, 'stopped'); end`)
 		empty()
 		<-waiting
-		_, _ = stopped.store.DB.Exec(`drop trigger stopped`)
-		_, _ = stopped.store.DB.Exec(`delete from bridge_intake_tries`) // the message's own, that the trigger failed
+		if _, err := stopped.store.DB.Exec(`delete from bridge_intake_tries`); err != nil { // what it did once it was gone
+			t.Fatal(err)
+		}
 	}
-	m.wire = func(*Session) waWire { return wire }
+	m.wire = func(*Session) waWire {
+		return &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) { return []byte("%PDF"), nil }}
+	}
 	m.handleEvent(session, documentFrom("D1", 4))
-	if file := onlyMessage(t, m, session).Content.File; file == nil || file.Size != 4 {
+	if file := r.messages(t, 1)[0].Content.File; file == nil || file.URI == "" || file.Size != 4 {
 		t.Errorf("the file arrived as %+v", file)
 	}
 }
@@ -338,7 +343,7 @@ func TestAFileThatWaitsIsNotTried(t *testing.T) {
 // stopped over it are remembered through them. Catches a file that stalls first and
 // then stops the process, each time as if it were the first.
 func TestAFileThatStallsKeepsItsTries(t *testing.T) {
-	m, session, _ := intakeHarness(t)
+	m, session, _, _ := pushedHarness(t)
 	setFor(t, &DOWNLOAD_RETRY, []time.Duration{time.Millisecond, time.Millisecond})
 	key := session.key().String()
 	if _, err := m.countTry(key, mediaTry("D1")); err != nil { // the process stopped over it once
@@ -376,40 +381,61 @@ func TestAMessageLeftWithItsFilesTryIsLostOnce(t *testing.T) {
 }
 
 // Files handled at once, over any number of sessions, never add up to more than
-// the bridge holds in memory: the ones that do not fit wait, and all are carried.
+// the bridge holds in memory, whether contract 1's receiver is handed them as their
+// messages come or a stream's reader asks for them: the ones that do not fit wait, and
+// all get there.
 func TestFilesHandledAtOnceFitInMemory(t *testing.T) {
-	m, session, _ := intakeHarness(t)
+	const size = 40 << 20 // two of them do not fit where one is counted twice
 	var mu sync.Mutex
 	var now, most int64
-	m.wire = func(*Session) waWire {
-		return &fakeWire{download: func(source whatsmeow.DownloadableMessage) ([]byte, error) {
-			size := int64(source.(*waE2E.DocumentMessage).GetFileLength())
-			mu.Lock()
-			now += size
-			most = max(most, now)
-			mu.Unlock()
-			time.Sleep(5 * time.Millisecond)
-			mu.Lock()
-			now -= size
-			mu.Unlock()
-			return []byte("%PDF"), nil
-		}}
+	download := func(whatsmeow.DownloadableMessage) ([]byte, error) {
+		mu.Lock()
+		now += size
+		most = max(most, now)
+		mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		mu.Lock()
+		now -= size
+		mu.Unlock()
+		return []byte("%PDF"), nil
 	}
-	var wg sync.WaitGroup
+	fits := func(what string, lane int64) {
+		t.Helper()
+		if most*FILE_COPIES > lane || most == 0 {
+			t.Errorf("%d bytes of files %s were there at once, over the %d that fit", most, what, lane/FILE_COPIES)
+		}
+		most = 0
+	}
+	at20 := func(do func(i int)) {
+		var wg sync.WaitGroup
+		for i := range 20 {
+			wg.Go(func() { do(i) })
+		}
+		wg.Wait()
+	}
+
+	m, session, _, r := pushedHarness(t)
+	m.wire = func(*Session) waWire { return &fakeWire{download: download} }
+	at20(func(i int) { m.handleEvent(session, documentFrom(fmt.Sprintf("D%d", i), size)) })
+	fits("handed over", CARRY_LARGE)
+	r.messages(t, 20)
+
+	m, session, _ = intakeHarness(t)
+	m.wire = func(*Session) waWire { return &fakeWire{download: download} }
+	server := serverOf(t, m)
 	for i := range 20 {
-		wg.Go(func() {
-			if !m.handleEvent(session, documentFrom(fmt.Sprintf("D%d", i), STREAM_MEDIA_MAX)) {
-				t.Errorf("D%d was reported unhandled", i)
-			}
-		})
+		handled(t, m, session, documentFrom(fmt.Sprintf("D%d", i), size))
 	}
-	wg.Wait()
-	if most*FILE_COPIES > CARRY_LARGE {
-		t.Errorf("%d bytes of files were handled at once, over the %d that fit", most, CARRY_LARGE/FILE_COPIES)
+	parts := owedParts(t, m, session)
+	if len(parts) != 20 {
+		t.Fatalf("%d of 20 messages arrived", len(parts))
 	}
-	if got := len(streamMessages(t, m.stream, session.key().String())); got != 20 {
-		t.Errorf("%d of 20 messages arrived", got)
-	}
+	at20(func(i int) {
+		if resp, data := getMedium(t, server, session, parts[i].File.URI); resp.StatusCode != http.StatusOK || string(data) != "%PDF" {
+			t.Errorf("a file its reader waited for: %d %s", resp.StatusCode, data)
+		}
+	})
+	fits("asked for", READ_LARGE)
 }
 
 // A history sync's try is in the store before it is fetched, so one that stops the

@@ -110,7 +110,7 @@ The two declarations, open-bsp-whatsmeow's:
   "history": {"at_pairing": true, "read": null, "request": "before_message"},
   "members": {"roles": ["creator", "admin", "member"], "joined_at": false, "invited_by": false, "paged": false},
   "people": {"kinds": ["phone", "lid"], "about": true, "picture_visibility": false},
-  "media": {"fetch": "eager", "until": "ack", "max_bytes": 52428800},
+  "media": {"fetch": "lazy", "until": "ack", "max_bytes": 52428800},
   "formatting": "inline",
   "dispatch": {"sends": true, "idempotency": true},
   "revokes": {"chatless": false},
@@ -163,7 +163,7 @@ open-bsp-gotd's:
 | `members` | no join date, no inviter, one page | join date, inviter, pages | WhatsApp does not say |
 | `people.kinds` | phone, LID | id, `@username`, phone | |
 | `people.picture_visibility` | no | yes | Telegram flags a picture as public or contacts-only |
-| `media.fetch` | `eager` | `lazy` | WhatsApp's media must be fetched and decrypted before its link expires |
+| `media.fetch` | `lazy`; `eager` up to open-bsp-whatsmeow v0.6.0 | `lazy` | When the bridge downloads a file: as it is asked for, or as its message comes ([Media](#media)) |
 | `formatting` | not declared at 2.0; `inline` | `entities` | WhatsApp marks formatting inside the text, which the bridge writes as Markdown (`**bold**`); Telegram keeps it beside the text ([Formatting](#formatting)) |
 | `revokes.chatless` | no | yes | Telegram names some deletes by message id alone |
 | `feeds` | not declared at 2.0; all eight | all eight | The lists a batch may carry ([Items](#items)), by the names they have there. A server that leaves one out never sends it, and one that declares no `feeds` sends them all |
@@ -189,14 +189,14 @@ sent nothing. `capability` comes with `501`.
 |---|---|---|
 | 400 | `bad_request`, `contract_unsupported` | The request cannot be read |
 | 401 | `unauthorized` | Bearer missing or wrong |
-| 404 | `unknown_session` (with `ended`, when the platform ended it: [A session that ended](#a-session-that-ended)), `unknown_pairing`, `unknown_chat`, `unknown_peer`, `no_picture`, `gone` | No such thing; `gone` is a medium whose item was read; `not_found`, a path that is no route of the bridge's |
+| 404 | `unknown_session` (with `ended`, when the platform ended it: [A session that ended](#a-session-that-ended)), `unknown_pairing`, `unknown_chat`, `unknown_peer`, `no_picture`, `gone` | No such thing; `gone` is a medium whose item was read, or that nobody will have again ([Media](#media)); `not_found`, a path that is no route of the bridge's |
 | 405 | `method_not_allowed` | The path is a route's, and takes the methods `Allow` lists |
 | 409 | `push_session` | A pull read of a session that pushes |
 | 409 | `ambiguous_session` | A contract 1 route named an address that two owners hold |
 | 409 | `in_flight` | The same idempotency key, or a history request on the same chat, is running |
 | 409 | `outside_filter` | A send or a history request into a chat the rule refuses; watching the chat lets it through. A forward out of a chat on `ignore` ([Watch it first](#watch-it-first)). The platform may refuse a send still: in a channel the account only follows, admins alone write |
 | 409 | `revision_conflict`, `session_exists`, `not_awaiting`, `no_anchor` | See their sections |
-| 413 | `too_large` | A medium over the `max_bytes` asked for; a request whose body is over 4 MB |
+| 413 | `too_large` | A medium over the `max_bytes` asked for, or over the bridge's own; a request whose body is over 4 MB |
 | 422 | `invalid` | The bridge will not do this, and never will (an empty text, an unknown kind, a window past `max_hours`) |
 | 422 | `code_invalid`, `password_invalid` | A pairing step's input was wrong; the pairing waits for another |
 | 422 | `refused` | The platform refused it for good (`PEER_FLOOD`, a WhatsApp error ack); nothing was sent |
@@ -393,10 +393,10 @@ means one thing: the session is from before the bridge noted it.
   the session ([below](#changing-a-session)).
 - `DELETE /sessions/{session}`: logs the account out and forgets the session.
   What the bridge keeps for the account goes; what it owes the consumer stays, and
-  is pulled or posted until nothing is owed. Then the session is `404`. Media stay
-  with their items; where `media.fetch` is `lazy` they end with the session, nobody
-  being left to fetch them, and answer `404 gone`. With `?logout=false` the
-  session is released instead ([below](#moving-a-session-import-start-release)).
+  is pulled or posted until nothing is owed. Then the session is `404`. Its media
+  end with it, nobody being left to fetch them, and answer `404 gone`. With
+  `?logout=false` the session is released instead
+  ([below](#moving-a-session-import-start-release)).
 
 ### Changing a session
 
@@ -463,7 +463,8 @@ time, it becomes an item, with a window of its own.
 The default is the bridge's (`default_hours`, 12 unless its operator sets
 another). A session may ask up to `max_hours` (168, a week, unless its operator
 sets another); more answers `422 invalid`. A longer window costs the bridge's disk:
-media nobody has acknowledged are kept with their items.
+what nobody has acknowledged is kept, though of a file only where it is
+([Media](#media)).
 
 ## Delivery
 
@@ -1374,13 +1375,18 @@ the same bearer.
 
 - The bytes are there until the item naming them is acknowledged; then
   `404 gone`. A consumer fetches what it wants before it acknowledges.
-- `media.fetch: "eager"`: the bridge downloads at intake (admitted chats only)
-  and keeps the bytes with the item. A medium over `max_bytes` arrives as
-  `media_placeholder`, the reason in `status`.
-- `media.fetch: "lazy"`: the bridge downloads on the `GET`. An expired platform
-  reference is renewed by the bridge. A flood answers `429`.
-- `?max_bytes=N` answers `413 too_large` with `{size}` for anything larger, on both: no
-  byte of it is sent, nor downloaded where the bridge does not hold it yet.
+- `media.fetch: "lazy"`: the bridge keeps where a file is, and downloads it on the
+  `GET`. Its bytes are in no store of the bridge's. A platform reference that expires
+  within the window is renewed by the bridge; WhatsApp's outlive it, at some 30 days. A
+  flood answers `429`. A bridge that says `eager` downloaded the file as its message came,
+  and one over its `max_bytes` arrives as `media_placeholder`, the reason in `status`.
+- A file nobody will have again is `404 gone` as well: the platform has it no more, what
+  it has is not what the message tells of, or the session ended. Go on without it. A `503`
+  (`not_connected`, `upstream`) may clear: ask again before acknowledging the item.
+- `?max_bytes=N` answers `413 too_large` with `{size}` for anything larger, and nothing of
+  it is downloaded. A file over the bridge's own `max_bytes` answers so to everybody. On
+  WhatsApp a file's `size` is its sender's word: one that turns out larger than is taken
+  is a `413` too, never a file cut short, and `size` is then the least it has.
 - `Content-Type` is the file's type and `Content-Disposition` its name. The sender writes
   both, and one header that a client cannot read can cost it the whole answer. So a type
   that is no media type, or is not all printable ASCII, or is over 255 characters, is
@@ -1391,15 +1397,16 @@ the same bearer.
   `media_placeholder` (`type: "data"`), its `file` with `mime_type`, `name` and `size`
   as far as they are known and no `uri`, its caption in `text`, and what the server
   knows of its content in `artifacts` ([Items](#items)).
-- History media: a bridge that cannot fetch them (WhatsApp's are often gone from
-  its CDN) sends `media_placeholder`.
-- A `GET` may wait. Where `media.fetch` is `lazy` it waits for the platform. Where
-  the bridge holds a file in memory as it answers it (WhatsApp) it waits for other
-  reads: a file up to 4 MB for others as small, a larger one for the larger ones
-  asked before it. A reader that takes nothing of its file for 10 seconds is cut
-  off, and on WhatsApp so is one that takes 10 minutes over it. So give the `GET` of
-  a large file minutes, and ask again for one that failed before acknowledging its
-  item: the file is there until then, and gone after.
+- History media: a pairing's arrive as `media_placeholder`. A history request's are there
+  to ask for, and `404 gone` where the platform has them no more, which is often so of
+  WhatsApp's old ones.
+- A `GET` waits for the platform. WhatsApp seals a file whole, so there its first byte
+  comes once the bridge has downloaded the last one and opened the file, which it holds in
+  memory meanwhile. So it waits for other reads too: a file up to 4 MB for others as
+  small, a larger one for the larger ones asked before it. A reader that takes nothing of
+  its file for 10 seconds is cut off, and on WhatsApp so is one that takes 10 minutes over
+  it. Give the `GET` of a large file minutes, and ask again for one that failed before
+  acknowledging its item: the file is there until then, and gone after.
 
 ## Intake and delivery guarantees
 

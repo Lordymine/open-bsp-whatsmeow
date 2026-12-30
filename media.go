@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -14,22 +15,30 @@ import (
 	"time"
 	"unicode"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 )
 
+// Media are fetched lazily (API.md, Media): an item's file part names a row of
+// bridge_stream_media, which keeps where WhatsApp holds the file and what opens it, and
+// the bridge downloads it when the consumer asks, keeping nothing. WhatsApp signs a file's
+// path for some 30 days from the message that brings it, and the longest window is of 7
+// (DEFAULT_WINDOW_MAX_HOURS). Contract 1's push takes the bytes as the message comes
+// (carryMedium).
+//
 // A file is handled whole: its bytes are read, decrypted or encrypted, and handed
-// to the store, a receiver or WhatsApp. What a file weighs is its sender's word,
-// and anybody who knows the number sends one. So a file is refused by the size it
-// declares before a byte of it is read, no more than its limit is read whatever
-// it declared, the files handled at once have to fit in memory (room.go), and a
-// message whose file stopped the process is not let stop it without end
-// (MEDIA_TRIES).
+// to whoever asked, contract 1's receiver or WhatsApp. WhatsApp seals a file whole, so
+// what it is, and that it is the one sent, is known at its last byte. What a file weighs
+// is its sender's word, and anybody who knows the number sends one. So a file is refused
+// by the size it declares before a byte of it is read, no more than its limit is read
+// whatever it declared, the files handled at once have to fit in memory (room.go), and
+// one that stopped the process is not let stop it without end (MEDIA_TRIES).
 
 const (
 	// MEDIA_MAX is the largest file the bridge reads for contract 1's receiver,
-	// which has a cap of its own: the most a send may carry too. A stream keeps
-	// smaller ones (STREAM_MEDIA_MAX).
+	// which has a cap of its own: the most a send may carry too. A stream's medium
+	// is served up to STREAM_MEDIA_MAX.
 	MEDIA_MAX = 100 << 20
 
 	// PICTURE_MAX is the largest profile picture the bridge reads.
@@ -39,10 +48,47 @@ const (
 	// is taken to be until it is known.
 	HISTORY_INFLATES = 8
 
-	// MEDIA_TRIES is how many times the process may stop while it handles one
-	// message's file: past it the message arrives without the file.
+	// MEDIA_TRIES is how many times the process may stop while it handles one file:
+	// past it the file is gone for whoever asks, and under contract 1's push its
+	// message arrives without it.
 	MEDIA_TRIES = 3
 )
+
+// mediumSource is where a medium's bytes are: the path WhatsApp's media servers have the
+// file under, sealed, and what opens it and tells that it is the one that was sent. It is
+// the part of the message that whatsmeow downloads by.
+type mediumSource struct {
+	// What WhatsApp's encryption calls the file's kind (whatsmeow.MediaType).
+	Kind string `json:"kind"`
+	Path string `json:"path,omitempty"`
+	Key  []byte `json:"key,omitempty"`
+	// The file's hash, and the one it has sealed.
+	SHA256    []byte `json:"sha256,omitempty"`
+	EncSHA256 []byte `json:"enc_sha256,omitempty"`
+}
+
+// sourceOf is where the file a message carries is.
+func sourceOf(file whatsmeow.DownloadableMessage) mediumSource {
+	return mediumSource{
+		Kind: string(whatsmeow.GetMediaType(file)), Path: file.GetDirectPath(), Key: file.GetMediaKey(),
+		SHA256: file.GetFileSHA256(), EncSHA256: file.GetFileEncSHA256(),
+	}
+}
+
+func (s mediumSource) GetDirectPath() string             { return s.Path }
+func (s mediumSource) GetMediaKey() []byte               { return s.Key }
+func (s mediumSource) GetFileSHA256() []byte             { return s.SHA256 }
+func (s mediumSource) GetFileEncSHA256() []byte          { return s.EncSHA256 }
+func (s mediumSource) GetMediaType() whatsmeow.MediaType { return whatsmeow.MediaType(s.Kind) }
+
+// errGone is a medium nobody will have again: WhatsApp no longer serves it, or what it
+// serves is not the file that was sent.
+var errGone = errors.New("WhatsApp no longer has this medium")
+
+// tooLarge is a medium over what the consumer takes, by what is known of its size.
+type tooLarge int64
+
+func (e tooLarge) Error() string { return fmt.Sprintf("the medium is %d bytes or more", int64(e)) }
 
 // HISTORY_MAX is the largest history sync the bridge imports, inflated
 // (HISTORY_MAX_MB); one is downloaded up to half of it. Read into its messages a sync
@@ -188,20 +234,14 @@ func newMediaHTTP() *http.Client {
 	return &http.Client{Transport: mediaTransport{http.DefaultTransport.(*http.Transport).Clone()}}
 }
 
-// mediaMax is the largest medium the session's receiver is handed, and whose
-// limit it is.
-func mediaMax(session *Session) (most int64, whose string) {
-	if session.delivery().streamed() {
-		return STREAM_MEDIA_MAX, "the stream keeps"
-	}
-	return MEDIA_MAX, "the bridge reads"
-}
-
 // download is a file read from WhatsApp's media servers into memory.
 type download struct {
 	declared, most int64
 	hold           func(ctx context.Context, size int64) (*room, error)
 	read           func(ctx context.Context) ([]byte, error)
+	// The wait before each try again of one that stalled. A file somebody asked for has
+	// none: they ask again.
+	retry []time.Duration
 
 	// touch is called as there is room, before a byte is read, and let when the room
 	// is given back for another try: a process that stops in between stopped over
@@ -214,7 +254,7 @@ type download struct {
 // leaves once they are let go. It takes the room its sender declared for it. One that
 // is larger after all, and there are senders who say it wrong, is read again with the
 // most there is, as is one that declares nothing. One that stalls gives its room back,
-// for the files that wait, and is asked for again (DOWNLOAD_RETRY).
+// for the files that wait, and is asked for again (retry).
 func (d download) run(ctx context.Context) ([]byte, *room, error) {
 	size, stalls := d.declared, 0
 	if size <= 0 || size > d.most {
@@ -228,8 +268,8 @@ func (d download) run(ctx context.Context) ([]byte, *room, error) {
 			return data, held, nil
 		case errors.Is(err, errOverLimit) && size < d.most:
 			size = d.most
-		case errors.Is(err, errStalled) && stalls < len(DOWNLOAD_RETRY):
-			wait = DOWNLOAD_RETRY[stalls]
+		case errors.Is(err, errStalled) && stalls < len(d.retry):
+			wait = d.retry[stalls]
 			stalls++
 		default:
 			return nil, nil, err
@@ -286,10 +326,106 @@ func (d download) within(ctx context.Context, size int64) ([]byte, error) {
 	return data, nil
 }
 
-// errUncounted is a file, or a history sync, left untouched because the try could not
-// be counted: the store refuses its writes, so the message is left for WhatsApp to
-// deliver again, and the sync for the next connection.
-var errUncounted = errors.New("the try could not be counted")
+// errStore is a file, or a history sync, left untouched because the store failed: where
+// the file is could not be kept, or the try at it counted. So the message is left for
+// WhatsApp to deliver again, the sync for the next connection, and the medium for whoever
+// asks again.
+var errStore = errors.New("the bridge's store failed")
+
+// mediumOf names the medium of message id to the session's consumer, and answers its uri
+// and its size: where it is, kept in the stream for whoever asks, or under contract 1's
+// push its bytes, handed over now.
+func (m *Manager) mediumOf(session *Session, id string, media *inboundMedia) (uri string, size int64, err error) {
+	if openbsp, pushed := session.delivery().receiver.(*OpenBSP); pushed {
+		return m.carryMedium(session, openbsp, id, media)
+	}
+	size = int64(min(media.size, math.MaxInt64))
+	uri, err = m.stream.KeepMedium(session.key().String(), StreamMedium{
+		MimeType: media.mime, Name: media.name, Size: size, Source: sourceOf(media.source),
+	})
+	return uri, size, err
+}
+
+// readMedium downloads a medium of the session's stream for whoever asked for it, and
+// answers its bytes and their room, which the caller leaves. The try is counted on the
+// medium's row while the file is read, so that one that stops the process, and is asked
+// for again after every start, is gone once it has done so MEDIA_TRIES times. One of more
+// than most bytes is tooLarge, one there is no having is errGone, and any other error is
+// of the way to it, which may clear.
+func (m *Manager) readMedium(ctx context.Context, session *Session, medium *StreamMedium, most int64) ([]byte, *room, error) {
+	touched := false
+	untouch := func() {
+		if touched {
+			m.stream.untryMedium(medium.ID)
+			touched = false
+		}
+	}
+	defer untouch()
+	data, held, err := download{
+		declared: medium.Size,
+		most:     most,
+		hold:     func(ctx context.Context, size int64) (*room, error) { return readBudget.hold(ctx, size, "") },
+		read:     func(ctx context.Context) ([]byte, error) { return m.wireOf(session).Download(ctx, medium.Source) },
+		touch: func() error {
+			stopped, err := m.stream.tryMedium(medium.ID)
+			if err != nil {
+				return err
+			}
+			touched = true
+			if stopped >= MEDIA_TRIES {
+				return fmt.Errorf("%w: the bridge stopped %d times while it handled this file", errGone, stopped)
+			}
+			return nil
+		},
+		let: untouch,
+	}.run(ctx)
+	if errors.Is(err, errOverLimit) {
+		return nil, nil, tooLarge(most + 1)
+	}
+	if why := noFile(err); why != "" {
+		return nil, nil, fmt.Errorf("%w: %s", errGone, why)
+	}
+	return data, held, err
+}
+
+// What the library's errors say, that have no name, when what a message says of its file
+// can be no file's: a path that is none, a hash of another length, bytes that open and do
+// not end as a sealed file does.
+var noFiles = []string{
+	"media download path does not start with slash", "invalid checksum length", "failed to decrypt file",
+}
+
+// noFile is why a download failed for what the file is, "" when it failed on the way to it:
+// the media servers refuse it, or hold another thing than the message describes, and asking
+// again changes neither. The message is its sender's to write, so what they may write
+// wrong is told here: a file asked for without end holds up what comes after it.
+func noFile(err error) (why string) {
+	if refused, ok := errors.AsType[whatsmeow.DownloadHTTPError](err); ok {
+		if refused.StatusCode < http.StatusInternalServerError &&
+			refused.StatusCode != http.StatusRequestTimeout && refused.StatusCode != http.StatusTooManyRequests {
+			return refused.Error()
+		}
+		return ""
+	}
+	for _, wrong := range []error{
+		whatsmeow.ErrInvalidMediaSHA256, whatsmeow.ErrInvalidMediaEncSHA256, whatsmeow.ErrInvalidMediaHMAC,
+		whatsmeow.ErrInvalidUnencryptedMediaSHA256, whatsmeow.ErrTooShortFile,
+		whatsmeow.ErrNoURLPresent, whatsmeow.ErrUnknownMediaType,
+	} {
+		if errors.Is(err, wrong) {
+			return wrong.Error()
+		}
+	}
+	if about, ok := errors.AsType[*url.Error](err); ok && about.Op == "parse" {
+		return withoutLink(err).Error()
+	}
+	for _, said := range noFiles {
+		if err != nil && strings.Contains(err.Error(), said) {
+			return said
+		}
+	}
+	return ""
+}
 
 // mediaTry is what the tries at message id's file are kept under, beside those at
 // writing the message (bridge_intake_tries): an id holds no space.
@@ -297,20 +433,20 @@ func mediaTry(id string) string {
 	return "media " + id
 }
 
-// carryMedium hands the medium of message id to the session's receiver, and
+// carryMedium hands the medium of message id to contract 1's receiver, and
 // answers its uri and its size. The try is counted in the store once there is room for
 // the medium, before a byte is read, and forgotten once the bytes are let go, so what
 // is left of it says that the process stopped in between.
-func (m *Manager) carryMedium(session *Session, id string, media *inboundMedia) (uri string, size int64, err error) {
-	most, whose := mediaMax(session)
-	if media.size > uint64(most) {
-		return "", 0, fmt.Errorf("store media: a medium of %d bytes is over the %d %s", media.size, most, whose)
+func (m *Manager) carryMedium(session *Session, receiver *OpenBSP, id string, media *inboundMedia) (uri string, size int64, err error) {
+	if media.size > MEDIA_MAX {
+		return "", 0, fmt.Errorf("store media: a medium of %d bytes is over the %d the bridge reads", media.size, MEDIA_MAX)
 	}
 
-	receiver, key, touched := session.delivery().receiver, session.key().String(), false
+	key, touched := session.key().String(), false
 	data, held, err := download{
 		declared: int64(media.size),
-		most:     most,
+		most:     MEDIA_MAX,
+		retry:    DOWNLOAD_RETRY,
 		hold: func(ctx context.Context, size int64) (*room, error) {
 			return carryBudget.hold(ctx, size, receiver.Base())
 		},
@@ -320,7 +456,7 @@ func (m *Manager) carryMedium(session *Session, id string, media *inboundMedia) 
 		touch: func() error {
 			tries, err := m.countTry(key, mediaTry(id))
 			if err != nil {
-				return fmt.Errorf("%w: %v", errUncounted, err)
+				return fmt.Errorf("%w: %v", errStore, err)
 			}
 			if tries > MEDIA_TRIES {
 				// kept until the message is written, which may take another delivery
@@ -337,13 +473,11 @@ func (m *Manager) carryMedium(session *Session, id string, media *inboundMedia) 
 	defer held.leave()
 	switch {
 	case errors.Is(err, errOverLimit):
-		err = fmt.Errorf("store media: a medium declared as %d bytes is over the %d %s", media.size, most, whose)
+		err = fmt.Errorf("store media: a medium declared as %d bytes is over the %d the bridge reads", media.size, MEDIA_MAX)
 	case err != nil:
 		err = fmt.Errorf("download media: %w", err)
 	default:
-		if receiver.Base() != "" {
-			held.keep(int64(len(data))) // posted as it is, with no copy (OpenBSP.upload)
-		}
+		held.keep(int64(len(data))) // posted as it is, with no copy (OpenBSP.upload)
 		if uri, err = receiver.UploadMedia(session, plainText(media.name), plainText(media.mime), data); err != nil {
 			err = fmt.Errorf("store media: %w", err)
 		}
@@ -361,7 +495,7 @@ func (m *Manager) carryMedium(session *Session, id string, media *inboundMedia) 
 func (m *Manager) fetchHistory(ctx context.Context, session *Session, row *pendingHistory) (*waHistorySync.HistorySync, *room, error) {
 	touch := func() error {
 		if err := m.countHistoryTries(row, row.tries+1); err != nil {
-			return fmt.Errorf("%w: %v", errUncounted, err)
+			return fmt.Errorf("%w: %v", errStore, err)
 		}
 		return nil
 	}
@@ -378,6 +512,7 @@ func (m *Manager) fetchHistory(ctx context.Context, session *Session, row *pendi
 		if blob, held, err = (download{
 			declared: int64(size),
 			most:     most,
+			retry:    DOWNLOAD_RETRY,
 			hold: func(ctx context.Context, size int64) (*room, error) {
 				return historyLane.hold(ctx, size*HISTORY_INFLATES, "")
 			},
