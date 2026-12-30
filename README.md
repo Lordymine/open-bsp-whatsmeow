@@ -200,7 +200,8 @@ bytes in the database. For a consumer that reads a stream:
   `keys_unavailable`, or `429`: ask again before acknowledging its item. `404 gone` is for
   good, what a file answers from its fifth try that fails on, and a session that ends takes
   with it the files nobody read.
-- **A profile's picture that cannot be had now is `404 gone`** at once: go on without it.
+- **A profile's picture that cannot be had now is `404 gone`**, within 15 seconds since
+  v0.7.1: go on without it.
 - **A file over 50 MB arrives as a `file`**, where it was a `media_placeholder`, and
   asking for it answers `413 too_large`. So does one that WhatsApp's servers no longer
   have, which answers `404 gone`.

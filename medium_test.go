@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -1072,8 +1073,7 @@ func TestAProfilesPictureIsFetchedWhenItIsAskedFor(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			if test.link == http.StatusGatewayTimeout {
-				setFor(t, &MEDIUM_ANSWER, 200*time.Millisecond)
-				setFor(t, &PICTURE_TIMEOUT, time.Second)
+				setFor(t, &PICTURE_ANSWER, 200*time.Millisecond)
 			}
 			serve.Store(int32(max(test.link, http.StatusOK)))
 			var asked []string
@@ -1100,6 +1100,127 @@ func TestAProfilesPictureIsFetchedWhenItIsAskedFor(t *testing.T) {
 			if test.status == http.StatusOK && (resp.Header.Get("Content-Type") != "image/jpeg" || !strings.Contains(resp.Header.Get("Content-Disposition"), anaJID.User+".jpg")) {
 				t.Errorf("its headers are %v", resp.Header)
 			}
+		})
+	}
+}
+
+// silentWire is a wire WhatsApp leaves some pictures unanswered on, as whatsmeow has it: it
+// waits 75 seconds for each.
+type silentWire struct {
+	*fakeWire
+	silent map[types.JID]bool
+}
+
+func (w silentWire) GetProfilePictureInfo(ctx context.Context, jid types.JID, params *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error) {
+	if !w.silent[jid] {
+		return w.fakeWire.GetProfilePictureInfo(ctx, jid, params)
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(75 * time.Second):
+		return nil, whatsmeow.ErrIQTimedOut
+	}
+}
+
+// An item brings the profiles of 20 people, and WhatsApp leaves some of their pictures
+// unanswered. Its reader is OpenBSP's: it asks for them one after another, takes the item
+// once it has each or knows it gone, and is cut after 150 seconds, to be posted the item
+// again and start over. So each such picture is waited for once, and briefly. An account
+// that is offline waits for none, and spends none. Catches a few pictures nobody will miss
+// holding an account's messages for half an hour.
+func TestPicturesWhatsAppLeavesUnansweredHoldTheStreamOnce(t *testing.T) {
+	const profiles = 20
+	for _, test := range []struct {
+		silent  int
+		offline bool
+		most    time.Duration
+	}{
+		{silent: 0, most: time.Second},
+		{silent: 2, most: 31 * time.Second},
+		{silent: 4, most: 61 * time.Second},
+		{silent: profiles, most: 6 * time.Minute},
+		{silent: 4, offline: true, most: time.Second},
+	} {
+		t.Run(fmt.Sprintf("%d unanswered, offline %v", test.silent, test.offline), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { // on a clock that runs when everybody waits
+				m, session := pullHarness(t)
+				silent := map[types.JID]bool{}
+				var uris []string
+				for i := range profiles {
+					jid := types.NewJID(fmt.Sprintf("54911000000%02d", i), types.DefaultUserServer)
+					if test.silent > 0 && i%(profiles/test.silent) == 0 {
+						silent[jid] = true
+					}
+					uris = append(uris, m.pictureOf(t.Context(), session, queuedPerson{address: jid.User, jid: jid}, "p1"))
+				}
+				there := func(string) ([]byte, error) { return []byte("jpeg"), nil }
+				link := func(types.JID, *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error) {
+					return &types.ProfilePictureInfo{DirectPath: "/v/pic", ID: "p1"}, nil
+				}
+				m.wire = func(*Session) waWire { return silentWire{&fakeWire{picture: link, path: there}, silent} }
+				if test.offline {
+					m.wire = func(*Session) waWire {
+						return &fakeWire{down: true, picture: func(types.JID, *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error) {
+							return nil, whatsmeow.ErrNotConnected
+						}}
+					}
+				}
+				routes := NewServer(&Config{BridgeToken: "t"}, m, waLog.Noop).routes()
+				gets := func(ctx context.Context, uri string) int {
+					req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/sessions/"+session.key().String()+"/"+uri, nil)
+					req.Header.Set("Authorization", "Bearer t")
+					answer := httptest.NewRecorder()
+					routes.ServeHTTP(answer, req)
+					return answer.Code
+				}
+				had := 0
+				post := func() (taken bool) {
+					ctx, cut := context.WithTimeout(t.Context(), 150*time.Second)
+					defer cut()
+					had = 0
+					for _, uri := range uris {
+						switch code := gets(ctx, uri); {
+						case ctx.Err() != nil:
+							return false
+						case code == http.StatusOK:
+							had++
+						case code != http.StatusNotFound:
+							t.Logf("a picture answered %d", code)
+							return false
+						}
+					}
+					return true
+				}
+
+				start, posts := time.Now(), 1
+				for ; !post(); posts++ {
+					if posts == 100 {
+						t.Fatal("the item is never taken")
+					}
+					time.Sleep(deliveryWait(posts - 1))
+				}
+				held := time.Since(start)
+				t.Logf("%d of %d pictures unanswered: the item is taken after %s, at post %d", test.silent, profiles, held.Round(time.Second), posts)
+				if held > test.most {
+					t.Errorf("the stream is held for %s, want %s at most", held, test.most)
+				}
+				want := profiles - test.silent
+				if test.offline {
+					want = 0
+				}
+				if had != want {
+					t.Errorf("%d pictures were had, want %d", had, want)
+				}
+				if test.offline {
+					m.wire = func(*Session) waWire { return &fakeWire{picture: link, path: there} }
+					if !post() || had != profiles {
+						t.Errorf("once the account is back, %d of %d pictures are had", had, profiles)
+					}
+				}
+				time.Sleep(MEDIUM_KEPT) // what a reader that was cut left behind
+				synctest.Wait()
+			})
 		})
 	}
 }

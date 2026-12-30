@@ -486,9 +486,9 @@ func (f *fetches) stop() {
 // its bytes and their room. The try is counted on the medium's row before anything of it
 // is read, and stays there when the medium is what failed, or when the process stops
 // meanwhile: after MEDIUM_TRIES of them it is gone, however often it is asked for and
-// whatever restarts in between. A failure that says nothing of the medium (saysNothing)
-// takes the try back. One larger than the bridge serves is tooLarge, and one there is no
-// having is errGone.
+// whatever restarts in between, and a person's picture after the first that failed. A
+// failure that says nothing of the medium (saysNothing) takes the try back. One larger than
+// the bridge serves is tooLarge, and one there is no having is errGone.
 func (m *Manager) readMedium(ctx context.Context, session *Session, medium *StreamMedium) (data []byte, held *room, err error) {
 	try := 0 // which of the medium's this is, 0 while none is counted
 	touch := func() (err error) {
@@ -516,7 +516,8 @@ func (m *Manager) readMedium(ctx context.Context, session *Session, medium *Stre
 		case why != "":
 			err = fmt.Errorf("%w: %s", errGone, why)
 		case err != nil && !errors.Is(err, errGone) && !m.saysNothing(ctx, session, err):
-			if errors.Is(err, errCrawled) { // as slow the next time
+			// one that crawls is as slow the next time, and a picture is waited for once
+			if errors.Is(err, errCrawled) || medium.Source.Kind == sourceProfile {
 				m.stream.spendMedium(medium.ID)
 				try = MEDIUM_TRIES
 			}

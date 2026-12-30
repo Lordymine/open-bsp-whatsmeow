@@ -396,6 +396,11 @@ func (m *Manager) readOwnProfile(session *Session, changed bool) {
 // answers and after.
 var PICTURE_TIMEOUT = 30 * time.Second
 
+// PICTURE_ANSWER is how long a stream's picture has to come, from its link on: whoever
+// reads an item asks for its pictures one after another, up to PROFILE_BATCH of them, and
+// takes the item once it has them all.
+var PICTURE_ANSWER = 15 * time.Second
+
 // pictureOf names a person's profile picture to the session's consumer, "" when they have
 // none, or none this account may see. A stream's is a medium of the profile that carries
 // it, named anew with every one.
@@ -420,6 +425,8 @@ func (m *Manager) pictureOf(ctx context.Context, session *Session, person queued
 // readProfilePicture downloads the thumbnail of a person's picture, as it is by now, for
 // whoever asked for the medium that names it (readMedium).
 func (m *Manager) readProfilePicture(ctx context.Context, session *Session, peer string) ([]byte, *room, error) {
+	ctx, late := context.WithTimeout(ctx, PICTURE_ANSWER)
+	defer late()
 	info, err := m.askPicture(ctx, session, addressJID(peer), &whatsmeow.GetProfilePictureParams{Preview: true})
 	if err != nil {
 		return nil, nil, err
