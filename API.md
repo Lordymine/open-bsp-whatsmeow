@@ -11,7 +11,8 @@ consumer that does not ask for contract 2 ([Contract 1](#contract-1)).
 
 This copy is contract 2.2. What 2.1 adds to 2.0, which open-bsp-whatsmeow v0.4.0
 serves, is listed in [Since 2.0](#since-20), and what 2.2 adds to 2.1 in
-[Since 2.1](#since-21).
+[Since 2.1](#since-21). From v0.7.6 on open-bsp-whatsmeow also serves one thing of
+contract 2.5: who may send in a group, `announce` ([Items](#items)).
 
 ## Principles
 
@@ -773,6 +774,7 @@ The facts each line carries, so a consumer can judge a line without a read:
 | `conversation_name` | messages, edits, room lines | yes | yes |
 | `conversation_members` | the same | from the group's info | from the chat; a channel's count when Telegram gives it |
 | `conversation_admin` | the same | yes | yes |
+| `conversation_announce` (`announce` on a room line) | the same, a room line only as it moves | only a group's admins may send | a group's members may not write text, even where they may send a photo; a room line says it as any of their default rights moves |
 | `conversation_broadcast` | the same | a channel | a channel |
 | `conversation_community` (`community` on a room line) | the same | the name of the community a group belongs to | the same |
 | `conversation_username` (`username` on a room line) | the same | none | a group's or a channel's public handle, by which anybody opens it |
@@ -780,6 +782,14 @@ The facts each line carries, so a consumer can judge a line without a read:
 | `sender_phone` | messages | none: `sender_address` is it | when Telegram shows it to the account, digits |
 | `sender_bot` | messages | none | the sender is a bot |
 | `sender_picture: {id, visibility}` | messages | none | `visibility: {personal, min, contact, mutual}` |
+
+Whether only a group's admins may send is said one way everywhere, on these lines, in a
+chat's facts and in the list of chats: `true`, only they may; `false`, everyone in the
+group may; absent, it says nothing, and a consumer keeps what it knew. It is absent on a
+direct chat and on a channel, which have no such setting; on a group the bridge could not
+read, or has not heard this of yet; and on a room line that tells of another change. It is
+the group's setting, and no word on this account, which may send whichever it is where it
+is an admin (`conversation_admin`, `admin`).
 
 The account itself is named by its address wherever an item names people
 (`sender_address`, `by`, `joined`, a mention), whatever other id the platform gives
@@ -1070,8 +1080,8 @@ picture's bytes, with `Picture-Id`, or `404 {code: "no_picture"}`.
 
 ```json
 {"chats": [{"address": "-4123456789", "kind": "group", "name": "Suppliers", "username": "suppliers",
-            "picture_id": "1734411283", "members": 14, "admin": false, "muted": false, "archived": false,
-            "last_activity": "2026-12-17T10:02:11Z"}],
+            "picture_id": "1734411283", "members": 14, "admin": false, "announce": false, "muted": false,
+            "archived": false, "last_activity": "2026-12-17T10:02:11Z"}],
  "next_cursor": null}
 ```
 
@@ -1082,8 +1092,8 @@ out). The list is ordered by address, which no traffic moves, so a chat
 active between two pages' reads is neither skipped nor answered twice.
 
 `GET /sessions/{session}/chats/{chat}` answers one chat's facts: `address`,
-`kind`, `name`, `members`, `admin`, and `username`, `picture_id`, `broadcast` or
-`community` where the platform has them.
+`kind`, `name`, `members`, `admin`, a group's `announce` ([Items](#items)), and
+`username`, `picture_id`, `broadcast` or `community` where the platform has them.
 
 In the list and in these facts, `picture_id` is the picture of a group or a channel as
 the bridge last heard: another id is another picture, and `""` is none. Absent, it says

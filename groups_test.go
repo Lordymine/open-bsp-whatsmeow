@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -383,7 +384,7 @@ func TestReadGroupKeepsWhatItRead(t *testing.T) {
 	group := types.NewJID("120363001234567890", types.GroupServer)
 	community := types.NewJID("120363000000000001", types.GroupServer)
 	reads := map[string]int{}
-	members := 25
+	members, only := 25, true
 	read := func(_ context.Context, jid types.JID) (*types.GroupInfo, error) {
 		reads[jid.String()]++
 		if jid == community {
@@ -393,13 +394,14 @@ func TestReadGroupKeepsWhatItRead(t *testing.T) {
 			JID:               group,
 			GroupName:         types.GroupName{Name: "Ventas"},
 			ParticipantCount:  members,
+			GroupAnnounce:     types.GroupAnnounce{IsAnnounce: only},
 			GroupLinkedParent: types.GroupLinkedParent{LinkedParentJID: community},
 		}, nil
 	}
 	session := &Session{Address: "5491100000009"}
 
 	facts, ok := readGroup(session, group, read)
-	if !ok || facts.members != 25 || facts.admin || facts.parent != community.String() {
+	if !ok || facts.members != 25 || facts.admin || !facts.announce || facts.parent != community.String() {
 		t.Fatalf("first read: %+v %v", facts, ok)
 	}
 	if session.groupName(group.String()) != "Ventas" || session.groupName(community.String()) != "Obra" {
@@ -416,9 +418,9 @@ func TestReadGroupKeepsWhatItRead(t *testing.T) {
 		t.Errorf("stamped: %+v", message)
 	}
 
-	members = 26
+	members, only = 26, false
 	session.forgetGroup(group.String())
-	if facts, _ := readGroup(session, group, read); facts.members != 26 || reads[group.String()] != 2 {
+	if facts, _ := readGroup(session, group, read); facts.members != 26 || facts.announce || reads[group.String()] != 2 {
 		t.Errorf("a forgotten group is read afresh: %+v %v", facts, reads)
 	}
 	if reads[community.String()] != 1 {
@@ -496,7 +498,8 @@ func TestListGroups(t *testing.T) {
 			},
 			{JID: community, GroupName: types.GroupName{Name: "Obra"}, GroupParent: types.GroupParent{IsParent: true}},
 			{JID: avisos, GroupName: types.GroupName{Name: "Obra"}, GroupLinkedParent: inCommunity,
-				GroupIsDefaultSub: types.GroupIsDefaultSub{IsDefaultSubGroup: true}, ParticipantCount: 120},
+				GroupIsDefaultSub: types.GroupIsDefaultSub{IsDefaultSubGroup: true}, ParticipantCount: 120,
+				GroupAnnounce: types.GroupAnnounce{IsAnnounce: true}},
 			{JID: asado, GroupName: types.GroupName{Name: "asado"}, ParticipantCount: 40},
 			nil,
 		}, nil
@@ -512,7 +515,7 @@ func TestListGroups(t *testing.T) {
 	}
 	want := []groupListing{
 		{Address: asado.String(), Name: "asado", Members: 40},
-		{Address: avisos.String(), Name: "Obra", Members: 120, Community: "Obra"},
+		{Address: avisos.String(), Name: "Obra", Members: 120, Announce: true, Community: "Obra"},
 		{Address: ventas.String(), Name: "Ventas", Members: 2, Admin: true, Community: "Obra"},
 	}
 	if len(groups) != len(want) {
@@ -522,6 +525,9 @@ func TestListGroups(t *testing.T) {
 		if groups[i] != want[i] {
 			t.Errorf("group %d = %+v, want %+v", i, groups[i], want[i])
 		}
+	}
+	if open, err := json.Marshal(groups[0]); err != nil || !strings.Contains(string(open), `"announce":false`) {
+		t.Errorf("a group everyone may write in is listed as %s (%v)", open, err)
 	}
 	if _, err := listGroups(session, func(context.Context) ([]*types.GroupInfo, error) {
 		return nil, errors.New("timed out")

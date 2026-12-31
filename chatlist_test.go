@@ -254,7 +254,7 @@ func TestWhatsAppsRefusalsOfAGroupWritePassThrough(t *testing.T) {
 		NotAdded []seatRefusal `json:"not_added"`
 	}
 	if err := json.Unmarshal(data, &created); err != nil || resp.StatusCode != http.StatusOK || created.Address != made.String() ||
-		created.Members != 2 || created.Admin == nil || !*created.Admin || len(created.NotAdded) != 1 ||
+		created.Members != 2 || created.Admin == nil || !*created.Admin || created.Announce == nil || *created.Announce || len(created.NotAdded) != 1 ||
 		created.NotAdded[0].Address != "+"+bobJID.User || !strings.HasPrefix(created.NotAdded[0].Message, "403") {
 		t.Errorf("a group made with a seat not filled: %d %s", resp.StatusCode, data)
 	}

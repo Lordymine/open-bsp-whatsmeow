@@ -49,13 +49,15 @@ func (s *Server) chatRoutes(session *http.ServeMux) {
 }
 
 // chatListing is one chat of the list. A chat on ignore has no last activity:
-// the bridge keeps none for it.
+// the bridge keeps none for it. Announce is a group's, absent while the bridge
+// holds no facts of it.
 type chatListing struct {
 	Address      string `json:"address"`
 	Kind         string `json:"kind"`
 	Name         string `json:"name,omitempty"`
 	Members      int    `json:"members,omitempty"`
 	Admin        bool   `json:"admin"`
+	Announce     *bool  `json:"announce,omitempty"`
 	Muted        bool   `json:"muted"`
 	Archived     bool   `json:"archived"`
 	LastActivity string `json:"last_activity,omitempty"`
@@ -122,7 +124,7 @@ func (m *Manager) chatList(session *Session, joined []string) ([]chatListing, er
 		switch kind {
 		case chatGroup:
 			if facts, ok := session.cachedGroup(address); ok {
-				entry.Members, entry.Admin = facts.members, facts.admin
+				entry.Members, entry.Admin, entry.Announce = facts.members, facts.admin, new(facts.announce)
 			}
 		case chatChannel:
 			if c, ok := session.cachedChannel(address); ok {
@@ -223,14 +225,15 @@ func (s *Server) handleChatList(w http.ResponseWriter, r *http.Request) {
 }
 
 // chatFacts is one chat's facts, each where WhatsApp has it: a group's member
-// count, whether the account is an admin there and the community it sits in; a
-// channel is a broadcast, which the account runs.
+// count, whether the account is an admin there, whether only admins may send and
+// the community it sits in; a channel is a broadcast, which the account runs.
 type chatFacts struct {
 	Address   string `json:"address"`
 	Kind      string `json:"kind"`
 	Name      string `json:"name,omitempty"`
 	Members   int    `json:"members,omitempty"`
 	Admin     *bool  `json:"admin,omitempty"`
+	Announce  *bool  `json:"announce,omitempty"`
 	Broadcast bool   `json:"broadcast,omitempty"`
 	Community string `json:"community,omitempty"`
 }
@@ -243,6 +246,7 @@ func groupFactsOf(session *Session, address string, facts groupFacts) chatFacts 
 		Name:      session.groupName(address),
 		Members:   facts.members,
 		Admin:     new(facts.admin),
+		Announce:  new(facts.announce),
 		Community: session.groupName(facts.parent),
 	}
 }

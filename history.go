@@ -406,6 +406,7 @@ func historyReactions(
 			Timestamp:             timestamp,
 			ConversationMembers:   target.ConversationMembers,
 			ConversationAdmin:     target.ConversationAdmin,
+			ConversationAnnounce:  target.ConversationAnnounce,
 			ConversationCommunity: target.ConversationCommunity,
 		}
 		if key.GetFromMe() {

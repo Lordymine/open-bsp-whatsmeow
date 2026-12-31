@@ -17,11 +17,17 @@ import (
 // the stream holds it.
 func linesOf(t *testing.T, m *Manager, session *Session, feed string, evts ...any) []string {
 	t.Helper()
+	return linesFrom(t, m, session, feed, func() { handled(t, m, session, evts...) })
+}
+
+// linesFrom answers the lines of one feed that do left, each as the stream holds it.
+func linesFrom(t *testing.T, m *Manager, session *Session, feed string, do func()) []string {
+	t.Helper()
 	before := ""
 	if items := readStream(t, m.stream, session.key().String(), "", 0); len(items) > 0 {
 		before = items[len(items)-1].Cursor
 	}
-	handled(t, m, session, evts...)
+	do()
 	var lines []string
 	for _, item := range readStream(t, m.stream, session.key().String(), before, 0) {
 		var batch map[string]json.RawMessage

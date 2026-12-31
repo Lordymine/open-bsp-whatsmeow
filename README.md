@@ -633,10 +633,10 @@ What follows is what is WhatsApp's own in them.
   403 when the account is no admin of the group, 404 for a group it is not
   in, 406 for a subject it will not take.
   - `GET /groups/{address}` — `{groups: [{address, name?, members?, admin?,
-    community?}]}`, every group the account is in, by name, as WhatsApp holds
-    them now: what a consumer offers to choose among. `members`, `admin` and
-    `community` are what the group's messages carry as
-    `conversation_members`, `conversation_admin` and
+    announce, community?}]}`, every group the account is in, by name, as
+    WhatsApp holds them now: what a consumer offers to choose among. `members`,
+    `admin`, `announce` and `community` are what the group's messages carry as
+    `conversation_members`, `conversation_admin`, `conversation_announce` and
     `conversation_community`. A community itself is no chat and is left out;
     its announcements group is listed. Direct chats are not: the bridge keeps
     no list of them.
@@ -789,11 +789,13 @@ Parity notes vs the `whatsapp` (Cloud API) service:
   in the direct chat with them, and its `muted`/`archived` are that chat's.
 - A group's message carries the group's facts: `conversation_members`, how
   many are in it; `conversation_admin`, true when the account is an admin or
-  super-admin there; `conversation_community`, the name of the community it
+  super-admin there; `conversation_announce`, true when only its admins may
+  send, false when everyone may, and absent, as the others are, when the group
+  could not be read; `conversation_community`, the name of the community it
   belongs to. They are read with the group's info, kept, and read again when
   WhatsApp announces a change to the group. Edits carry them too, and a
   group's line on the rooms feed carries them as `members`, `admin` and
-  `community`.
+  `community`, with `announce` when that is what changed.
 - History media is imported as metadata only (old media is frequently gone
   from WhatsApp's CDN): FileParts without a URI render as unavailable
   attachments. History rows always carry explicit final statuses — never

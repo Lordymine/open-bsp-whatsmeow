@@ -58,12 +58,13 @@ type groupView struct {
 }
 
 // groupFacts is what every line of a group says of it: how many are in it,
-// whether the account is an admin or super-admin there, and the JID of the
-// community it belongs to ("" when none). And whether it is itself a community,
-// whose picture is asked for in another way.
+// whether the account is an admin or super-admin there, whether only its admins
+// may send, and the JID of the community it belongs to ("" when none). And
+// whether it is itself a community, whose picture is asked for in another way.
 type groupFacts struct {
 	members   int
 	admin     bool
+	announce  bool
 	parent    string
 	community bool
 }
@@ -72,7 +73,7 @@ type groupFacts struct {
 // part of each JID it goes by, number and LID. WhatsApp counts a big group's
 // members in its size and may list only some of them, its admins among them.
 func factsOf(info *types.GroupInfo, own ...string) groupFacts {
-	facts := groupFacts{members: max(info.ParticipantCount, len(info.Participants)), community: info.IsParent}
+	facts := groupFacts{members: max(info.ParticipantCount, len(info.Participants)), announce: info.IsAnnounce, community: info.IsParent}
 	for _, p := range info.Participants {
 		if (p.IsAdmin || p.IsSuperAdmin) && isOwn(p, own) {
 			facts.admin = true
@@ -229,6 +230,7 @@ type groupListing struct {
 	Name      string `json:"name,omitempty"`
 	Members   int    `json:"members,omitempty"`
 	Admin     bool   `json:"admin,omitempty"`
+	Announce  bool   `json:"announce"`
 	Community string `json:"community,omitempty"`
 }
 
@@ -252,6 +254,7 @@ func listGroups(session *Session, list func(context.Context) ([]*types.GroupInfo
 			Name:      info.Name,
 			Members:   facts.members,
 			Admin:     facts.admin,
+			Announce:  facts.announce,
 			Community: session.groupName(facts.parent),
 		})
 	}
@@ -473,6 +476,7 @@ func (m *Manager) readGroups(session *Session) {
 func stampGroup(session *Session, message *WebhookMessage, facts groupFacts) {
 	message.ConversationMembers = facts.members
 	message.ConversationAdmin = facts.admin
+	message.ConversationAnnounce = new(facts.announce)
 	message.ConversationCommunity = session.groupName(facts.parent)
 }
 
@@ -480,10 +484,12 @@ func stampGroup(session *Session, message *WebhookMessage, facts groupFacts) {
 func stampEdit(session *Session, edit *WebhookEdit, facts groupFacts) {
 	edit.ConversationMembers = facts.members
 	edit.ConversationAdmin = facts.admin
+	edit.ConversationAnnounce = new(facts.announce)
 	edit.ConversationCommunity = session.groupName(facts.parent)
 }
 
-// stampRoom puts a group's facts on a room's line.
+// stampRoom puts a group's facts on a room's line, but for who may send, which
+// the line says when it moved (groupChange).
 func stampRoom(session *Session, room *WebhookRoom, facts groupFacts) {
 	room.Members = facts.members
 	room.Admin = facts.admin
