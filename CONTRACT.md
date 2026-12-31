@@ -146,8 +146,8 @@ The bridge sends each field when it knows it.
 | `sender_name` | used: `contacts_addresses.extra.name` | stored on the line's sender |
 | `sender_saved` | ignored | stored (`SENDER_SAVED`) |
 | `conversation_name` | used: `conversations.name` | used (name cache), stored on the conversation |
-| `conversation_members`, `conversation_admin`, `conversation_community`, `conversation_broadcast` (a channel's post) | ignored | stored, the conversation's facts |
-| `conversation_announce`: whether only the group's admins may send, from `GroupInfo` | ignored: an unknown field | ignored: an unknown field |
+| `conversation_members`, `conversation_admin`, `conversation_community`, `conversation_broadcast` (a channel's post) | `conversation_admin` used, on a line that has `conversation_members`: `conversations.extra.admin`; the rest ignored | stored, the conversation's facts |
+| `conversation_announce`: whether only the group's admins may send, from `GroupInfo` | used: `conversations.extra.announce`; its AI agents do not answer where the account may not send | ignored: an unknown field |
 | `muted`, `archived` | used: `conversations.extra` | stored, the line's marks |
 | `status`: absent live, explicit on echoes and history | stored: absence arms automation | stored |
 | `content.mentions` | stored | stored (`payload.mentions`), tokens named |

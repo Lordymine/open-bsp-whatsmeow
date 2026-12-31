@@ -110,7 +110,7 @@ The two declarations, open-bsp-whatsmeow's:
 {
   "contract": "2.2",
   "platform": "whatsapp",
-  "bridge": "open-bsp-whatsmeow/0.7.5",
+  "bridge": "open-bsp-whatsmeow/0.7.6",
   "delivery": ["push", "pull"],
   "pairing": {"methods": ["qr", "phone"], "steps": []},
   "window": {"default_hours": 12, "max_hours": 168},
