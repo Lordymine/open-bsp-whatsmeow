@@ -109,7 +109,7 @@ The two declarations, open-bsp-whatsmeow's:
 {
   "contract": "2.2",
   "platform": "whatsapp",
-  "bridge": "open-bsp-whatsmeow/0.7.4",
+  "bridge": "open-bsp-whatsmeow/0.7.5",
   "delivery": ["push", "pull"],
   "pairing": {"methods": ["qr", "phone"], "steps": []},
   "window": {"default_hours": 12, "max_hours": 168},
@@ -1450,7 +1450,9 @@ tried again in the bridge, briefly; one still not written is reported by an
 own copy of that view (`muted` and `archived` in `GET …/chats`, the names of
 contacts) the gap names no chat, and the copy says the old one until the next
 change. One loss has no gap: a sync of that view that fails as a whole. The bridge
-reads the view whole again, once an hour at most, and tells none of its changes.
+reads the view whole again, once an hour at most, and tells none of its changes; or,
+when the sync ended before the bridge could look how far it was, the next change
+brings what was missed.
 
 | | WhatsApp (whatsmeow) | Telegram (gotd) |
 |---|---|---|
