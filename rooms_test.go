@@ -230,8 +230,10 @@ func TestDisappearingChange(t *testing.T) {
 	}
 }
 
-// A call is one line when it is over: ended with its length from the answer,
-// missed when nobody answered, rejected; a group call is said when it starts.
+// A call is one line when it is over here: ended with its length from the answer,
+// answered when another of the account's devices took it, whether or not its
+// answer was heard, missed when nobody answered, rejected; a group call is said
+// when it starts.
 func TestCallChange(t *testing.T) {
 	session := &Session{}
 	meta := func(id string, at time.Time) types.BasicCallMeta {
@@ -253,6 +255,27 @@ func TestCallChange(t *testing.T) {
 	room, _ = callChange(session, &events.CallTerminate{BasicCallMeta: meta("c2", roomAt.Add(30*time.Second))})
 	if *room.Call != (roomCall{State: "missed", Kind: "audio"}) {
 		t.Errorf("missed: %+v", room.Call)
+	}
+
+	for id, heard := range map[string]bool{"c5": true, "c6": false} {
+		callChange(session, &events.CallOffer{BasicCallMeta: meta(id, roomAt)})
+		taken := meta(id, roomAt.Add(5*time.Second))
+		if heard {
+			callChange(session, &events.CallAccept{BasicCallMeta: taken})
+		}
+		room, ok = callChange(session, &events.CallTerminate{BasicCallMeta: taken, Reason: "accepted_elsewhere"})
+		if !ok || *room.Call != (roomCall{State: "answered", Kind: "audio"}) {
+			t.Errorf("answered on another device, its answer heard %v: %+v", heard, room.Call)
+		}
+	}
+
+	// the answer may come behind the end: it says nothing more
+	session.rooms.hangUp("c6")
+	if _, ok := callChange(session, &events.CallAccept{BasicCallMeta: meta("c6", roomAt.Add(5*time.Second))}); ok {
+		t.Error("an answer heard after the call left for another device is no line")
+	}
+	if _, ok := callChange(session, &events.CallTerminate{BasicCallMeta: meta("c6", roomAt.Add(time.Minute))}); ok {
+		t.Error("a call that left for another device is not said to end here")
 	}
 
 	callChange(session, &events.CallOffer{BasicCallMeta: meta("c3", roomAt)})

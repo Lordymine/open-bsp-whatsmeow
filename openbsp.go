@@ -145,8 +145,9 @@ type WebhookTyping struct {
 // unpinned, Until when the pin lapses, as its pinner chose. Message names the
 // message a pin, or a star of the account's View, is of: its external id.
 //
-// Call is a call in the chat: started (a group call), ended, missed or
-// rejected, its kind and, once ended, its length. View is how the account's
+// Call is a call in the chat: started (a group call), answered on another of
+// the account's devices, ended, missed or rejected, its kind and, once ended,
+// its length. View is how the account's
 // own app shows the chat, changed on the phone; nobody else in it sees that.
 //
 // Timestamp is when the change happened. Muted and Archived are the chat's
@@ -203,8 +204,9 @@ type roomLink struct {
 	Type    string `json:"type,omitempty"`
 }
 
-// roomCall is a call as the chat saw it: State started, ended, missed or
-// rejected; Kind audio or video; Seconds from its answer to its end.
+// roomCall is a call as the chat saw it: State started, answered (on another
+// of the account's devices, where it goes on), ended, missed or rejected; Kind
+// audio or video; Seconds from its answer to its end.
 type roomCall struct {
 	State   string `json:"state"`
 	Kind    string `json:"kind,omitempty"`

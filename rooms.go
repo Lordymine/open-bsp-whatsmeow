@@ -327,9 +327,14 @@ func callChat(session *Session, meta types.BasicCallMeta) string {
 	return canonicalUser(session, meta.CallCreator.ToNonAD(), meta.CallCreatorAlt)
 }
 
+// acceptedElsewhere is why WhatsApp ends a call here when another of the
+// account's devices takes it: the call goes on there, and its end is not told.
+const acceptedElsewhere = "accepted_elsewhere"
+
 // callChange follows a call from its offer to its end, and answers the line
-// when it has one: ended, with how long it lasted from its answer; missed, when
-// nobody answered; rejected; or a group call started, which rings nobody here
+// when it has one: answered, when another of the account's devices took it;
+// ended, with how long it lasted from its answer; missed, when nobody answered;
+// rejected; or a group call started, which rings nobody here
 // and is said when it is offered. ok is false while a call is still ringing,
 // and for the end of a call this process never saw offered. A call that ended is
 // remembered until the handler hangs it up (callEnded), once its line is
@@ -354,7 +359,9 @@ func callChange(session *Session, evt any) (room WebhookRoom, ok bool) {
 			return room, false
 		}
 		line := roomCall{State: "missed", Kind: call.kind}
-		if !call.answered.IsZero() {
+		if v.Reason == acceptedElsewhere {
+			line.State = "answered"
+		} else if !call.answered.IsZero() {
 			line.State = "ended"
 			line.Seconds = int(v.Timestamp.Sub(call.answered).Round(time.Second) / time.Second)
 		}
