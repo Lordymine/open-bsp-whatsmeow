@@ -1,9 +1,82 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
+
+// A group's facts are fields of their own beside the ones a consumer already
+// reads, and a chat that has none leaves them out.
+func TestGroupFactsRideAsFieldsOfTheirOwn(t *testing.T) {
+	message, _ := json.Marshal(WebhookMessage{
+		ConversationAddress:   "120363001234567890@g.us",
+		ConversationMembers:   312,
+		ConversationAdmin:     true,
+		ConversationCommunity: "Obra",
+	})
+	for _, field := range []string{
+		`"conversation_members":312`, `"conversation_admin":true`, `"conversation_community":"Obra"`,
+	} {
+		if !strings.Contains(string(message), field) {
+			t.Errorf("message lacks %s: %s", field, message)
+		}
+	}
+	room, _ := json.Marshal(WebhookRoom{Address: "120363001234567890@g.us", Members: 40, Community: "Obra"})
+	if !strings.Contains(string(room), `"members":40`) || !strings.Contains(string(room), `"community":"Obra"`) ||
+		strings.Contains(string(room), `"admin"`) {
+		t.Errorf("room: %s", room)
+	}
+	direct, _ := json.Marshal(WebhookMessage{ConversationAddress: "5491100000001"})
+	if strings.Contains(string(direct), "conversation_members") || strings.Contains(string(direct), "conversation_community") {
+		t.Errorf("a direct chat carries no group facts: %s", direct)
+	}
+}
+
+// An upload's file part says what the medium is, so the receiver files a voice
+// note as audio rather than as nameless bytes; one that says nothing is bytes.
+func TestUploadMediaLabelsThePartWithItsType(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Error(err)
+		}
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(file)
+		got = append(got, header.Header.Get("Content-Type")+" "+header.Filename+" "+string(data))
+		w.Write([]byte(`{"uri":"internal://media/x"}`))
+	}))
+	defer srv.Close()
+	o := NewOpenBSP(&Config{OpenBSPURL: srv.URL, BridgeToken: "t"})
+
+	if _, err := o.UploadMedia(&Session{Address: "549"}, "", "audio/ogg; codecs=opus", []byte("OggS")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.UploadMedia(&Session{Address: "549"}, `a "b".pdf`, "", []byte("%PDF")); err != nil {
+		t.Fatal(err)
+	}
+	// a sender's line breaks would end the part's headers, and put words of theirs
+	// before the bytes
+	if _, err := o.UploadMedia(&Session{Address: "549"}, "a\r\n\r\nb.pdf", "image/jpeg\r\n\r\nstray", []byte("JPEG")); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"audio/ogg; codecs=opus file OggS", `application/octet-stream a "b".pdf %PDF`,
+		"application/octet-stream file JPEG",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("parts = %q, want %q", got, want)
+	}
+}
 
 // The upload deadline doubles as how long one medium may hold up a session's
 // event stream, so it has to grow with the payload and then stop growing.
@@ -62,5 +135,32 @@ func TestAtAimsOneClientPerReceiver(t *testing.T) {
 	none := NewOpenBSP(&Config{BridgeToken: "t"})
 	if none.Base() != "" || none.at("http://localhost:8793").Base() != "http://localhost:8793" {
 		t.Fatal("an unset OPENBSP_URL is an empty base until a session names one")
+	}
+}
+
+// A profile picture is stored in the receiver's folder for pictures; a medium
+// names none, and the receiver files it as an attachment.
+func TestUploadPictureNamesThePicturesFolder(t *testing.T) {
+	var folders []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Error(err)
+		}
+		_, named := r.MultipartForm.Value["folder"]
+		folders = append(folders, fmt.Sprintf("%v:%q", named, r.FormValue("folder")))
+		w.Write([]byte(`{"uri":"internal://media/x"}`))
+	}))
+	defer srv.Close()
+	o := NewOpenBSP(&Config{OpenBSPURL: srv.URL, BridgeToken: "t"})
+
+	if _, err := o.UploadPicture(&Session{Address: "549"}, "549.jpg", "image/jpeg", []byte("JPEG")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.UploadMedia(&Session{Address: "549"}, "", "image/jpeg", []byte("JPEG")); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{`true:"pictures"`, `false:""`}
+	if len(folders) != 2 || folders[0] != want[0] || folders[1] != want[1] {
+		t.Fatalf("folders = %q, want %q", folders, want)
 	}
 }

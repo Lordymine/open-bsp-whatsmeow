@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
@@ -15,7 +16,7 @@ import (
 // 422 (permanent, stamps the send failed) rather than send something else instead.
 func TestMutationsRefuseWithoutAReferent(t *testing.T) {
 	session := &Session{Address: "5491100000000"}
-	chat := types.NewJID("5491199999999", types.DefaultUserServer)
+	chat := types.NewJID("5491100009999", types.DefaultUserServer)
 
 	cases := []struct {
 		name    string
@@ -49,10 +50,10 @@ func TestMutationsRefuseWithoutAReferent(t *testing.T) {
 // message, and an empty edit would read as a blank line rather than a correction.
 func TestEditRefusesEmptyText(t *testing.T) {
 	session := &Session{Address: "5491100000000"}
-	chat := types.NewJID("5491199999999", types.DefaultUserServer)
+	chat := types.NewJID("5491100009999", types.DefaultUserServer)
 	content := MessageContent{
 		Type: "data", Kind: "edit", Text: "   ",
-		ReMessageID: externalID("5491100000000", "5491199999999", "5491199999999", "ABC123"),
+		ReMessageID: externalID("5491100000000", "5491100009999", "5491100009999", "ABC123"),
 	}
 	if _, status, err := buildEdit(session, chat, content); err == nil ||
 		status != http.StatusUnprocessableEntity {
@@ -72,7 +73,7 @@ func TestPickNamePrefersTheAddressBook(t *testing.T) {
 		want    string
 		saved   bool
 	}{
-		{"address book wins", types.ContactInfo{FullName: "Gianvito", PushName: "gv 🇮🇹"}, "gv 🇮🇹", "Gianvito", true},
+		{"address book wins", types.ContactInfo{FullName: "Bruno", PushName: "bru 🌻"}, "bru 🌻", "Bruno", true},
 		{"first name when that is all there is", types.ContactInfo{FirstName: "Ana", PushName: "any"}, "", "Ana", true},
 		{"live pushname beats the stored one", types.ContactInfo{PushName: "old"}, "new", "new", false},
 		{"business name is the last resort", types.ContactInfo{BusinessName: "Ferretería"}, "", "Ferretería", false},
@@ -91,8 +92,8 @@ func TestPickNamePrefersTheAddressBook(t *testing.T) {
 // number when a name was there to use. A group has no entry to write.
 func TestBuildContactSettlesTheName(t *testing.T) {
 	session := &Session{Address: "5491100000000"}
-	person := types.NewJID("5491199999999", types.DefaultUserServer)
-	group := types.NewJID("120363429869958481", types.GroupServer)
+	person := types.NewJID("5491100009999", types.DefaultUserServer)
+	group := types.NewJID("120363000000000481", types.GroupServer)
 
 	req := func(name string, remove bool) dispatchRequest {
 		var r dispatchRequest
@@ -120,10 +121,10 @@ func TestBuildContactSettlesTheName(t *testing.T) {
 	if name, _, err := buildContact(session, person, req("", false)); err != nil || name != "" {
 		t.Errorf("nameless save without a store: %q, %v", name, err)
 	}
-	if got := wireName(types.ContactInfo{PushName: " gv ", BusinessName: "Ferretería"}); got != "gv" {
+	if got := wireName(types.ContactInfo{PushName: " bru ", BusinessName: "Ferretería"}); got != "bru" {
 		t.Errorf("wireName prefers the pushname: %q", got)
 	}
-	if got := wireName(types.ContactInfo{FullName: "Gianvito", BusinessName: "Ferretería"}); got != "Ferretería" {
+	if got := wireName(types.ContactInfo{FullName: "Bruno", BusinessName: "Ferretería"}); got != "Ferretería" {
 		t.Errorf("wireName never answers the address book: %q", got)
 	}
 }
@@ -134,16 +135,16 @@ func TestBuildContactSettlesTheName(t *testing.T) {
 // a reply-to, a reaction and a receipt all pointed at a chat that did not exist there.
 func TestChatSegmentIsCanonicalInBothNamespaces(t *testing.T) {
 	session := &Session{Address: "5491100000000"}
-	phone := types.NewJID("5491199999999", types.DefaultUserServer)
-	lid := types.NewJID("168723612700722", types.HiddenUserServer)
+	phone := types.NewJID("5491100009999", types.DefaultUserServer)
+	lid := types.NewJID("100000000000722", types.HiddenUserServer)
 
 	byPhone := chatSegment(session, types.MessageSource{Chat: phone})
 	byLID := chatSegment(session, types.MessageSource{Chat: lid, SenderAlt: phone})
-	if byPhone != "5491199999999" || byLID != byPhone {
-		t.Fatalf("chat segment: phone %q, lid %q — want both %q", byPhone, byLID, "5491199999999")
+	if byPhone != "5491100009999" || byLID != byPhone {
+		t.Fatalf("chat segment: phone %q, lid %q — want both %q", byPhone, byLID, "5491100009999")
 	}
 	// a group is already its own namespace: the JID user, untouched
-	group := types.NewJID("120363429869958481", types.GroupServer)
+	group := types.NewJID("120363000000000481", types.GroupServer)
 	if got := chatSegment(session, types.MessageSource{Chat: group, IsGroup: true}); got != group.User {
 		t.Errorf("group chat segment = %q, want %q", got, group.User)
 	}
@@ -155,9 +156,9 @@ func TestChatSegmentIsCanonicalInBothNamespaces(t *testing.T) {
 // consumer resolves it to "elsewhere", and the model reads a correction without ever
 // seeing what was corrected — with the original sitting two rows above it.
 func TestKeySenderReadsFromMeInTheCarriersFrame(t *testing.T) {
-	session := &Session{Address: "5491133585694"}
-	group := types.MessageSource{Chat: types.NewJID("120363025580475259", types.GroupServer), IsGroup: true}
-	peer := "5492616514662"
+	session := &Session{Address: "5491100005694"}
+	group := types.MessageSource{Chat: types.NewJID("120363000000000259", types.GroupServer), IsGroup: true}
+	peer := "5491100004662"
 
 	// their edit, of their own message: the key's "mine" is theirs
 	if got := keySender(session, group, peer, true, ""); got != peer {
@@ -168,9 +169,14 @@ func TestKeySenderReadsFromMeInTheCarriersFrame(t *testing.T) {
 		t.Errorf("our own edit = %q, want %q", got, session.Address)
 	}
 	// a key that names its participant says so outright, whoever carries it
-	other := "5491199999999"
+	other := "5491100009999"
 	if got := keySender(session, group, peer, false, other+"@s.whatsapp.net"); got != other {
 		t.Errorf("keyed participant = %q, want %q", got, other)
+	}
+	// one that names nobody says the group, by its bare id: with its server, the dot of
+	// `g.us` would cut the external id in two
+	if got := keySender(session, group, session.Address, false, ""); got != group.Chat.User {
+		t.Errorf("a key that names nobody = %q, want %q", got, group.Chat.User)
 	}
 }
 
@@ -181,15 +187,15 @@ func TestKeySenderReadsFromMeInTheCarriersFrame(t *testing.T) {
 // by LID, the peer is named the way chatSegment names it, through the alternate JID —
 // read off the bare chat it was the LID digits, an id no row carries.
 func TestKeySenderInADMNamesTheOtherParty(t *testing.T) {
-	session := &Session{Address: "5491133585694"}
-	peer := types.NewJID("5492616514662", types.DefaultUserServer)
+	session := &Session{Address: "5491100005694"}
+	peer := types.NewJID("5491100004662", types.DefaultUserServer)
 
 	theirs := types.MessageSource{Chat: peer, Sender: peer}
 	if got := keySender(session, theirs, peer.User, false, ""); got != session.Address {
 		t.Errorf("the peer's key on our message = %q, want us %q", got, session.Address)
 	}
 
-	lid := types.NewJID("220104256131100", types.HiddenUserServer)
+	lid := types.NewJID("100000000001100", types.HiddenUserServer)
 	ours := types.MessageSource{Chat: lid, IsFromMe: true, RecipientAlt: peer}
 	if got := keySender(session, ours, session.Address, false, ""); got != peer.User {
 		t.Errorf("our key on the peer's message = %q, want the peer %q", got, peer.User)
@@ -198,8 +204,8 @@ func TestKeySenderInADMNamesTheOtherParty(t *testing.T) {
 
 // Who wrote an event, as an id segment — the value the frame above is read against.
 func TestAuthorSegmentIsTheWriterNotTheAccount(t *testing.T) {
-	session := &Session{Address: "5491133585694"}
-	sender := types.NewJID("5492616514662", types.DefaultUserServer)
+	session := &Session{Address: "5491100005694"}
+	sender := types.NewJID("5491100004662", types.DefaultUserServer)
 
 	ours := types.MessageInfo{MessageSource: types.MessageSource{IsFromMe: true, Sender: sender}}
 	if got := authorSegment(session, ours); got != session.Address {
@@ -285,29 +291,40 @@ func TestRedialWait(t *testing.T) {
 // and in order, and nothing held once it has been handed over. Posted message by message
 // instead, a backlog reads to the consumer as a conversation happening now.
 func TestOfflineQueueIsHeldAndHandedBackWhole(t *testing.T) {
-	s := &Session{Address: "5491100000000"}
+	m, s := pullHarness(t)
 	one := WebhookBatch{Messages: []WebhookMessage{{ExternalID: "a"}}}
 
 	// with no drain open, a batch is the caller's to post
-	if s.holdOffline(one) {
-		t.Fatalf("a live message must not be held")
+	if held, err := m.holdOffline(s, one); held || err != nil {
+		t.Fatalf("a live message must not be held (%v)", err)
 	}
 
-	s.beginDrain(3)
+	s.beginDrain()
 	for _, id := range []string{"a", "b", "c"} {
-		if !s.holdOffline(WebhookBatch{Messages: []WebhookMessage{{ExternalID: id}}}) {
-			t.Fatalf("a queued message must be held")
+		if held, err := m.holdOffline(s, WebhookBatch{Messages: []WebhookMessage{{ExternalID: id}}}); !held || err != nil {
+			t.Fatalf("a queued message must be held (%v)", err)
 		}
 	}
-
-	held := s.endDrain()
-	if len(held) != 3 || held[0].ExternalID != "a" || held[2].ExternalID != "c" {
-		t.Fatalf("the queue must come back whole and in order, got %+v", held)
+	if early := readStream(t, m.stream, s.key().String(), "", 0); len(early) != 0 {
+		t.Fatalf("held messages reached the consumer before the drain ended: %+v", early)
 	}
-	if again := s.endDrain(); len(again) != 0 {
+
+	if err := m.flushOffline(s); err != nil {
+		t.Fatal(err)
+	}
+	items := readStream(t, m.stream, s.key().String(), "", 0)
+	var batch WebhookBatch
+	if len(items) != 1 || json.Unmarshal(items[0].Body, &batch) != nil || len(batch.Messages) != 3 ||
+		batch.Messages[0].ExternalID != "a" || batch.Messages[2].ExternalID != "c" {
+		t.Fatalf("the queue must come back whole and in order, as one batch: %+v", items)
+	}
+	if err := m.flushOffline(s); err != nil {
+		t.Fatal(err)
+	}
+	if again := readStream(t, m.stream, s.key().String(), "", 0); len(again) != 1 {
 		t.Fatalf("a drained queue holds nothing, got %+v", again)
 	}
-	if s.holdOffline(one) {
+	if held, _ := m.holdOffline(s, one); held {
 		t.Fatalf("the drain is closed — live messages post again")
 	}
 }

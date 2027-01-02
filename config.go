@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 )
@@ -28,15 +29,36 @@ type Config struct {
 	// its posts to whatsapp-web-webhook / whatsapp-web-management with it,
 	// and requires it on calls to its own HTTP endpoints.
 	BridgeToken string
-	// HTTP listen address for dispatcher/management calls.
+	// HTTP listen address for dispatcher/management calls: host:port, or
+	// unix:<path> for a socket the bridge's own user alone may open.
 	ListenAddr string
-	// Report a paired session's link state to the management function:
-	// `disconnected` when its socket drops, `connected` when whatsmeow has it
-	// back (the pair brackets the outage). Off ⇒ only the pairing
-	// `connected` and `logged_out` are posted, which is all OpenBSP's
-	// management function accepts.
-	LinkEvents bool
+	// EXIT_WITH_STDIN set: the bridge exits when its stdin closes, so a
+	// parent holding the other end takes the bridge with it when it goes.
+	ExitWithStdin bool
+	// The largest history sync imported, in MB as it inflates (HISTORY_MAX_MB):
+	// what one takes in memory is many times that.
+	HistoryMaxMB int
+	// The delivery window of a session that asks none (WINDOW_HOURS), and the
+	// longest one a session may ask (WINDOW_MAX_HOURS), in hours.
+	WindowHours    int
+	WindowMaxHours int
+	// What seals the devices' long-term keys (SEALER, sealer.go).
+	Sealer SealerConfig
 }
+
+// DEFAULT_WINDOW_HOURS is the window a session has when neither it nor
+// WINDOW_HOURS names one: the 12 hours v0.3.0 gave every session.
+// DEFAULT_WINDOW_MAX_HOURS is the most a session may ask when WINDOW_MAX_HOURS
+// says nothing: a week, which a session pays for in disk with the media nobody has
+// acknowledged.
+const (
+	DEFAULT_WINDOW_HOURS     = 12
+	DEFAULT_WINDOW_MAX_HOURS = 168
+)
+
+// DEFAULT_HISTORY_MAX_MB is the largest history sync imported when HISTORY_MAX_MB
+// says nothing.
+const DEFAULT_HISTORY_MAX_MB = 128
 
 func ConfigFromEnv() (*Config, error) {
 	cfg := &Config{
@@ -44,6 +66,8 @@ func ConfigFromEnv() (*Config, error) {
 		OpenBSPURL:  os.Getenv("OPENBSP_URL"),
 		BridgeToken: os.Getenv("BRIDGE_TOKEN"),
 		ListenAddr:  os.Getenv("LISTEN_ADDR"),
+
+		ExitWithStdin: os.Getenv("EXIT_WITH_STDIN") != "",
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -52,12 +76,17 @@ func ConfigFromEnv() (*Config, error) {
 	if cfg.BridgeToken == "" {
 		return nil, fmt.Errorf("BRIDGE_TOKEN is required")
 	}
-	if raw := os.Getenv("LINK_EVENTS"); raw != "" {
-		on, err := strconv.ParseBool(raw)
-		if err != nil {
-			return nil, fmt.Errorf("LINK_EVENTS: %w", err)
-		}
-		cfg.LinkEvents = on
+	var err error
+	if cfg.HistoryMaxMB, err = historyMaxMB(os.Getenv("HISTORY_MAX_MB")); err != nil {
+		return nil, err
+	}
+	if cfg.WindowHours, cfg.WindowMaxHours, err = windowHours(
+		os.Getenv("WINDOW_HOURS"), os.Getenv("WINDOW_MAX_HOURS"),
+	); err != nil {
+		return nil, err
+	}
+	if cfg.Sealer, err = sealerConfigFromEnv(); err != nil {
+		return nil, err
 	}
 	if cfg.ListenAddr == "" {
 		// PaaS convention (Zeabur/Heroku/...): the platform announces the
@@ -72,4 +101,52 @@ func ConfigFromEnv() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// isHTTP answers whether raw is an address the bridge can post to, or fetch from: an
+// absolute http or https URL.
+func isHTTP(raw string) bool {
+	at, err := url.Parse(raw)
+	return err == nil && (at.Scheme == "http" || at.Scheme == "https") && at.Host != ""
+}
+
+// historyMaxMB reads HISTORY_MAX_MB: a whole number of MB, at least one, and
+// DEFAULT_HISTORY_MAX_MB when unset.
+func historyMaxMB(raw string) (int, error) {
+	if raw == "" {
+		return DEFAULT_HISTORY_MAX_MB, nil
+	}
+	mb, err := strconv.ParseUint(raw, 10, 16)
+	if err != nil || mb == 0 {
+		return 0, fmt.Errorf("HISTORY_MAX_MB must be a whole number of MB, 1 or more (got %q)", raw)
+	}
+	return int(mb), nil
+}
+
+// windowHours reads WINDOW_HOURS and WINDOW_MAX_HOURS: whole numbers of hours,
+// at least one, the default no longer than the most a session may ask, each its
+// DEFAULT_ when unset.
+func windowHours(rawDefault, rawMax string) (int, int, error) {
+	read := func(name, raw string, fallback int) (int, error) {
+		if raw == "" {
+			return fallback, nil
+		}
+		hours, err := strconv.Atoi(raw)
+		if err != nil || hours < 1 {
+			return 0, fmt.Errorf("%s must be a whole number of hours, 1 or more (got %q)", name, raw)
+		}
+		return hours, nil
+	}
+	def, err := read("WINDOW_HOURS", rawDefault, DEFAULT_WINDOW_HOURS)
+	if err != nil {
+		return 0, 0, err
+	}
+	most, err := read("WINDOW_MAX_HOURS", rawMax, max(DEFAULT_WINDOW_MAX_HOURS, def))
+	if err != nil {
+		return 0, 0, err
+	}
+	if def > most {
+		return 0, 0, fmt.Errorf("WINDOW_HOURS (%d) is longer than WINDOW_MAX_HOURS (%d)", def, most)
+	}
+	return def, most, nil
 }

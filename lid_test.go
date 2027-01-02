@@ -26,7 +26,7 @@ func TestLIDOnlyPeerKeepsItsServer(t *testing.T) {
 	defer st.DB.Close()
 
 	device := st.Container.NewDevice()
-	own := types.JID{User: "60102454715", Device: 3, Server: types.DefaultUserServer}
+	own := types.JID{User: "60100004715", Device: 3, Server: types.DefaultUserServer}
 	device.ID = &own
 	device.Account = &waAdv.ADVSignedDeviceIdentity{
 		Details:             []byte{0x01},
@@ -38,7 +38,7 @@ func TestLIDOnlyPeerKeepsItsServer(t *testing.T) {
 		t.Fatalf("PutDevice: %v", err)
 	}
 	mapped := types.NewJID("102030405060708", types.HiddenUserServer)
-	phone := types.NewJID("60123456789", types.DefaultUserServer)
+	phone := types.NewJID("60100006789", types.DefaultUserServer)
 	if err := device.LIDs.PutLIDMapping(ctx, mapped, phone); err != nil {
 		t.Fatalf("PutLIDMapping: %v", err)
 	}
@@ -48,10 +48,10 @@ func TestLIDOnlyPeerKeepsItsServer(t *testing.T) {
 		t.Errorf("mapped LID = %q, want the phone %q", got, phone.User)
 	}
 
-	unmapped := types.JID{User: "120460981321756", Device: 12, Server: types.HiddenUserServer}
+	unmapped := types.JID{User: "100000000000077", Device: 12, Server: types.HiddenUserServer}
 	address := canonicalUser(session, unmapped, types.JID{})
-	if address != "120460981321756@lid" {
-		t.Fatalf("unmapped LID = %q, want 120460981321756@lid", address)
+	if address != "100000000000077@lid" {
+		t.Fatalf("unmapped LID = %q, want 100000000000077@lid", address)
 	}
 
 	var req dispatchRequest
@@ -71,7 +71,42 @@ func TestLIDOnlyPeerKeepsItsServer(t *testing.T) {
 	if chat, _ := dispatchChatJID(req); chat != phone {
 		t.Errorf("dispatch to %q went to %s, want the phone number", phone.User, chat)
 	}
-	if got := addressJID("120363413059075642@g.us"); got.Server != types.GroupServer {
+	if got := addressJID("120363000000000001@g.us"); got.Server != types.GroupServer {
 		t.Errorf("a group address parsed to %s", got)
+	}
+
+	// the client never connected: an answer here came from the store alone
+	if named, known, err := resolveChat(ctx, session, phone); err != nil || !known || named != phone {
+		t.Errorf("a number with its LID on file: resolveChat = %s, %v, %v; want itself, true, from the store", named, known, err)
+	}
+	if named, known, err := resolveChat(ctx, session, unmapped.ToNonAD()); err != nil || !known || named != unmapped.ToNonAD() {
+		t.Errorf("a LID chat: resolveChat = %s, %v, %v; want itself, true", named, known, err)
+	}
+
+	// a written number the session resolved before is answered from memory
+	written := types.NewJID("5588900001568", types.DefaultUserServer)
+	filed := types.NewJID("558800001568", types.DefaultUserServer)
+	session.spellings.Store(written.User, filed)
+	if named, known, err := resolveChat(ctx, session, written); err != nil || !known || named != filed {
+		t.Errorf("a number resolved before: resolveChat = %s, %v, %v; want %s, true", named, known, err, filed)
+	}
+}
+
+// A number reaches WhatsApp as bare digits, written with its + or without; any other
+// spelling is refused before the session is asked anything.
+func TestDispatchNumberIsDigits(t *testing.T) {
+	for address, want := range map[string]string{
+		"5491100000100": "5491100000100", "+5491100000100": "5491100000100",
+		"54 9 11 0000-0100": "", "(11) 00000100": "", "+": "", "++5491100000100": "",
+	} {
+		var req dispatchRequest
+		req.Record.ConversationAddress = address
+		chat, err := dispatchChatJID(req)
+		if want == "" && err == nil {
+			t.Errorf("dispatchChatJID(%q) = %s, want a refusal", address, chat)
+		}
+		if want != "" && (err != nil || chat != types.NewJID(want, types.DefaultUserServer)) {
+			t.Errorf("dispatchChatJID(%q) = %s, %v; want %s", address, chat, err, want)
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,18 +9,30 @@ import (
 	"strings"
 	"time"
 
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// handleEvent translates whatsmeow's typed events into connector-webhook
-// batches. The bridge deliberately posts EVERYTHING, including its own sends
-// echoed back (IsFromMe): the webhook upserts on external_id, so bridge-sent
-// messages dedupe against the row the dispatcher committed, and phone-sent
-// messages land as outgoing rows — the smb_message_echoes equivalent.
-func (m *Manager) handleEvent(session *Session, evt any) {
+// handle translates whatsmeow's typed events into connector-webhook batches. The
+// bridge deliberately posts EVERYTHING, the account's own messages included
+// (IsFromMe): what its phone and its other devices send lands as outgoing rows — the
+// smb_message_echoes equivalent. What this device sends is not among them, since WhatsApp
+// returns nothing to the device that sent it: whatsmeow encrypts a direct message for
+// every device but this one, and of a group it is how WhatsApp is known to behave, not
+// tried with a real number. handle answers the error of the write that failed, nil once
+// every one it made is durable: a message is reported handled only then (handleEvent,
+// intake.go).
+func (m *Manager) handle(session *Session, evt any) error {
+	if session.retired.Load() {
+		return nil // its number was paired again: the new session speaks for the account
+	}
+	if session.locked.Load() {
+		return nil // nothing it hears without its keys is the account's word, a logout least of all
+	}
 	switch v := evt.(type) {
 	case *events.PairSuccess:
 		if session.Address == "" {
@@ -28,9 +41,18 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 
 	case *events.Connected:
 		if session.Address != "" {
+			// first, so that what is judged from here on waits for the sizes of the
+			// account's groups, read whole now (groups.go)
+			m.watchGroups(session)
 			m.postLinkState(session, "connected")
+			session.online.reassert(time.Now())
 		} else if session.Client.Store.ID != nil {
 			m.completePairing(session, *session.Client.Store.ID)
+			m.watchGroups(session)
+		}
+		if session.Address != "" {
+			m.watchOwnProfile(session)
+			m.importHistory(session)
 		}
 
 	case *events.Disconnected:
@@ -39,104 +61,374 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 		// `disconnected` is always answered by a `connected`.
 		if session.Address != "" {
 			m.postLinkState(session, "disconnected")
-			return
+			return nil
 		}
 		// A pairing socket that drops is DEAD, not slow: WhatsApp ends the
 		// stream ~3 minutes after issuing a phone code, and the code dies with
 		// it. Fail the pending session now — otherwise the poll keeps
 		// answering "pending" until the 10-minute TTL, promising a code the
 		// server has already forgotten.
-		m.failPending(session, "pairing window closed — request a new code")
+		m.failPending(session, pairTimeout, "pairing window closed — request a new code")
 
 	case *events.StreamError:
-		m.failPending(session, "pairing stream error: "+v.Code)
+		m.failPending(session, pairRejected, "pairing stream error: "+v.Code)
+
+	case *events.PairError:
+		m.linkEnded(session)
+		m.failPending(session, pairRejected, fmt.Sprintf("pairing failed: %v", v.Error))
 
 	case *events.LoggedOut:
+		if session.Address == "" {
+			// a pairing WhatsApp logs out before it paired is a pairing refused;
+			// 406 is what WhatsApp's own client calls BANNED
+			reason := pairRejected
+			if v.Reason == events.ConnectFailureUnknownLogout {
+				reason = pairBanned
+			}
+			m.failPending(session, reason, fmt.Sprintf("logged out: %v", v.Reason))
+			return nil
+		}
+		// The word and what it ends are one step for a pairing of the number again:
+		// it comes after both, or it replaced the session and neither is said.
+		defer m.turn(session.key())()
+		if !m.holds(session) {
+			return nil
+		}
 		m.log.Warnf("Session %s logged out (reason %d)", session.Address, v.Reason)
-		if err := session.receiver.PostSessionEvent(SessionEvent{
-			Event:          "logged_out",
-			OrganizationID: session.OrganizationID,
-			Address:        session.Address,
-			Extra:          map[string]any{"reason": int(v.Reason)},
-		}); err != nil {
+		// what it held of a queue still draining is owed, before the word that ends it
+		if err := m.flushOffline(session); err != nil {
+			m.log.Errorf("Release the queue held for %s failed: %v", session.key(), err)
+		}
+		// the phone unlinked the device, or WhatsApp did; the code is WhatsApp's
+		// when the logout came as a connect failure
+		extra := map[string]any{"cause": "unlinked"}
+		if v.OnConnect {
+			extra["reason"] = int(v.Reason)
+		}
+		if err := session.delivery().receiver.PostSessionEvent(session.word("logged_out", extra)); err != nil {
 			m.log.Errorf("Notify logged_out for %s failed: %v", session.Address, err)
 		}
 		// The phone unlinked us: whatsmeow has already deleted the device, so
 		// our mapping goes with it. Nothing short of a new pairing brings this
 		// session back.
-		if err := m.forget(context.Background(), session); err != nil {
+		if err := m.forgetHeld(context.Background(), session); err != nil {
 			m.log.Errorf("Forget %s failed: %v", session.Address, err)
 		}
+
+	case *events.TemporaryBan:
+		if session.Address == "" {
+			m.failPending(session, pairBanned, v.String())
+			return nil
+		}
+		// WhatsApp barred the number for a while: nothing goes in or out until it
+		// lifts, and the receiver should say so rather than call it a drop.
+		m.log.Warnf("Session %s temporarily banned: %v", session.Address, v)
+		extra := map[string]any{"code": int(v.Code)}
+		if v.Expire > 0 {
+			extra["expire"] = int(v.Expire.Seconds())
+		}
+		_ = m.postSessionEvent(session, "temporary_ban", extra)
+
+	case *events.ClientOutdated:
+		// WhatsApp refuses this whatsmeow: no dial takes until the bridge is upgraded.
+		m.failPending(session, pairRejected, "WhatsApp refuses this client: it is outdated")
+		m.log.Errorf("WhatsApp refused %s: the client is outdated", session.Address)
+		if session.Address != "" && session.outdated.CompareAndSwap(false, true) {
+			_ = m.postSessionEvent(session, "client_outdated", nil)
+		}
+
+	case *events.StreamReplaced:
+		// Another connection took the session over, and whatsmeow leaves it to it. A
+		// deploy does this too — the new container connects before the old one stops,
+		// and the old one hears this after the new one said the account was up — so
+		// it is said only once the process has outlived the overlap.
+		m.log.Warnf("Session %s was taken over by another connection", session.Address)
+		if session.Address != "" {
+			time.AfterFunc(REPLACED_GRACE, func() {
+				if session.Client.IsConnected() {
+					return
+				}
+				_ = m.postSessionEvent(session, "replaced", nil)
+			})
+		}
+
+	case *events.UndecryptableMessage:
+		return m.handleUndecryptable(session, v)
+
+	case *events.AppStateSyncError:
+		m.recoverAppState(session, v)
 
 	case *events.OfflineSyncPreview:
 		if v.Messages > 0 {
 			m.log.Infof("Draining %d queued message(s) for %s", v.Messages, session.Address)
-			session.beginDrain(v.Messages)
+			session.beginDrain()
 			// The queue must never strand the backlog: if the server stops mid-drain, or
 			// never says it finished, what is held still has to reach the consumer.
 			go m.drainDeadline(session, v.Messages)
 		}
 
 	case *events.OfflineSyncCompleted:
-		m.flushOffline(session)
+		return m.flushOffline(session)
 
 	case *events.Message:
-		m.handleMessage(session, v)
+		return m.handleMessage(session, v)
+
+	case *unbuffered:
+		return fmt.Errorf("whatsmeow could not keep it: %w", v.err)
+
+	case *unmarked:
+		return v.again()
 
 	case *events.Receipt:
-		m.handleReceipt(session, v)
+		return m.handleReceipt(session, v)
+
+	case *events.ChatPresence:
+		return m.handleChatPresence(session, v)
 
 	case *events.GroupInfo:
-		if change, ok := groupChange(session, v); ok {
-			m.postGroupChange(session, change)
-		}
+		return m.handleGroupInfo(session, v)
 
 	case *events.JoinedGroup:
-		m.postGroupChange(session, joinedGroup(session, v))
+		// the account's own arrival is a membership line, judged by mode and lists
+		group := v.JID.ToNonAD()
+		verdict, err := m.admit(session, sighting{chat: group, line: lineMembership, at: m.now(),
+			name: v.Name, members: max(v.ParticipantCount, len(v.Participants))})
+		if err != nil {
+			return err
+		}
+		// its facts are read afresh by its next line, but its size is the event's
+		session.forgetGroup(group.String())
+		session.noteGroupSize(group.String(), max(v.ParticipantCount, len(v.Participants)))
+		if verdict.admits() {
+			return m.postRoom(session, joinedGroup(session, v))
+		}
 
-	case *events.HistorySync:
-		// Runs in its own goroutine: a sync can carry thousands of messages
-		// and must not block the event loop.
-		go m.handleHistorySync(session, v)
+	case *events.NewsletterJoin:
+		return m.joinedChannel(session, v)
+
+	case *events.NewsletterLeave:
+		session.forgetChannel(v.ID.ToNonAD().String())
+
+	case *events.Picture:
+		if v.JID.Server != types.GroupServer {
+			return m.personChanged(session, v.JID)
+		}
+		if verdict, err := m.admit(session, sighting{chat: v.JID, line: lineTraffic, at: changedAt(v.Timestamp)}); err != nil || !verdict.admits() {
+			return err
+		}
+		if change, ok := pictureChange(session, v); ok {
+			return m.postRoom(session, change)
+		}
+
+	case *events.UserAbout:
+		return m.personChanged(session, v.JID)
+
+	case *events.Archive, *events.Mute, *events.Pin, *events.MarkChatAsRead,
+		*events.ClearChat, *events.DeleteChat, *events.LabelAssociationChat, *events.Star:
+		return m.postView(session, v)
+
+	case *events.LabelEdit:
+		session.rooms.noteLabel(v.LabelID, v.Action.GetName(), v.Action.GetDeleted())
+
+	case *events.AppState:
+		// the bare mutation, which every typed one above also arrives as: only the
+		// lock and the favorites have nothing else to arrive as
+		if err := m.postView(session, v); err != nil {
+			return err
+		}
+		// the whole list is the baseline, refused chats in it too; only the lines
+		// are judged, and the list is kept once they are written
+		rooms, list := favoriteChanges(session, v)
+		if err := m.postAdmitted(session, false, rooms...); err != nil {
+			return err
+		}
+		session.rooms.keepFavorites(list)
+
+	case *events.Blocklist:
+		if v.Action == events.BlocklistActionModify {
+			m.log.Warnf("Blocklist for %s changed without saying how — no line", session.Address)
+		}
+		return m.postAdmitted(session, false, blockChanges(session, v)...)
+
+	case *events.CallOffer, *events.CallAccept, *events.CallTerminate,
+		*events.CallReject, *events.CallOfferNotice:
+		// a call rings and ends in different events, so each is followed whatever
+		// the rule says of its chat; only its line is judged, and the call is hung
+		// up once its line is written
+		if change, ok := callChange(session, v); ok {
+			if err := m.postAdmitted(session, true, change); err != nil {
+				return err
+			}
+		}
+		if id := callEnded(v); id != "" {
+			session.rooms.hangUp(id)
+		}
+	}
+	return nil
+}
+
+// handleGroupInfo posts a group's change as its room's line, judged by the facts
+// the session held of the group when the change came: the change makes them
+// forgotten, all but the group's size, which watch_only judges by. A change the
+// rule refuses as the group's traffic may still say who came or went, which a
+// membership line says under the rule's mode and lists alone.
+func (m *Manager) handleGroupInfo(session *Session, v *events.GroupInfo) error {
+	group := v.JID.ToNonAD()
+	seen := sighting{chat: group, line: lineTraffic, at: changedAt(v.Timestamp)}
+	if v.Name != nil {
+		seen.name = v.Name.Name
+	}
+	verdict, err := m.admit(session, seen)
+	if err != nil {
+		return err
+	}
+	// whatever moved, the group's facts are read afresh by its next line; its size
+	// is kept as last known until then
+	session.forgetGroup(group.String())
+	change, ok := groupChange(session, v)
+	if !ok {
+		return nil
+	}
+	if !verdict.admits() {
+		if len(change.Joined) == 0 && len(change.Left) == 0 {
+			return nil
+		}
+		seen.line = lineMembership
+		if verdict, err = m.admit(session, seen); err != nil || !verdict.admits() {
+			return err
+		}
+		change = membershipOf(change)
+	}
+	return m.postRoom(session, change)
+}
+
+// membershipOf is the part of a group's change that says who came in or went
+// out, and who did it.
+func membershipOf(change WebhookRoom) WebhookRoom {
+	return WebhookRoom{
+		Address:   change.Address,
+		Joined:    change.Joined,
+		Left:      change.Left,
+		By:        change.By,
+		Reason:    change.Reason,
+		Timestamp: change.Timestamp,
 	}
 }
 
-// postGroupChange posts a group's change on the groups feed. A new subject is
-// kept first, so the messages after it carry the name it now has.
-func (m *Manager) postGroupChange(session *Session, change WebhookGroup) {
-	session.noteGroupName(change.Address, change.Name)
-	chat, err := types.ParseJID(change.Address)
-	if err == nil {
-		change.Muted, change.Archived = chatMarks(session, chat, time.Now())
+// postView posts the account's own view of a chat changing, when the rule admits
+// the chat: judged on the chat the event names, before the line is shaped, which
+// for a channel reads whether the account runs it.
+func (m *Manager) postView(session *Session, evt any) error {
+	chat, ok := viewChat(evt)
+	if !ok {
+		return nil
 	}
-	batch := WebhookBatch{
-		OrganizationAddress: session.Address,
-		Groups:              []WebhookGroup{change},
+	// the account's own view of the chat is no traffic in it
+	if verdict, err := m.admit(session, sighting{chat: chat, line: lineTraffic}); err != nil || !verdict.admits() {
+		return err
 	}
-	if err := m.outbox.Deliver(session, batch); err != nil {
-		m.log.Errorf("Post group change for %s failed: %v", change.Address, err)
+	if change, ok := viewChange(session, evt); ok {
+		return m.postRoom(session, change)
 	}
+	return nil
+}
+
+// postAdmitted posts each room's line whose chat the rule admits, judged by the
+// line's address. traffic says the lines are the chat's traffic (a call), not the
+// account's own view of it (a favorite, a block).
+func (m *Manager) postAdmitted(session *Session, traffic bool, rooms ...WebhookRoom) error {
+	for _, room := range rooms {
+		seen := sighting{chat: addressJID(room.Address), line: lineTraffic}
+		if traffic {
+			seen.at, _ = time.Parse(time.RFC3339, room.Timestamp)
+		}
+		verdict, err := m.admit(session, seen)
+		if err != nil {
+			return err
+		}
+		if !verdict.admits() {
+			continue
+		}
+		if err := m.postRoom(session, room); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// meetAuthor is the account meeting whoever it exchanged a message with: the
+// author of somebody else's, the peer of its own in a direct chat.
+func meetAuthor(m *Manager, session *Session, info types.MessageInfo) {
+	switch {
+	case !info.IsFromMe:
+		m.meet(session, info.Sender, info.SenderAlt)
+	case !chatByJID(info.MessageSource):
+		m.meet(session, info.Chat, info.RecipientAlt)
+	}
+}
+
+// REPLACED_GRACE is how long a process that lost its session to another
+// connection waits before saying so: longer than a deploy keeps the old container
+// beside the new one.
+var REPLACED_GRACE = 2 * time.Minute
+
+// postSessionEvent tells a session's consumer of its state, under either contract, and
+// only while the bridge holds the session: once its number was paired again, or logged
+// out, what a timer or a call to WhatsApp comes back with is not the account's state, and
+// it is errSessionGone. Both take the key's turn, so neither falls in between. The words
+// that begin and end a session are said by them, in the turn they have.
+func (m *Manager) postSessionEvent(session *Session, event string, extra map[string]any) error {
+	defer m.turn(session.key())()
+	if !m.holds(session) {
+		return errSessionGone
+	}
+	err := session.delivery().receiver.PostSessionEvent(session.word(event, extra))
+	if err != nil {
+		m.log.Errorf("Notify %s for %s failed: %v", event, session.key(), err)
+	}
+	return err
 }
 
 // canonicalUser resolves a JID to the canonical address used as
-// contact_address: bare phone digits. LID (hidden user) JIDs are mapped back
-// to the phone number via the alt JID the event carries, falling back to the
-// store's LID map. A LID-only peer the store has never seen a mapping for keeps
-// its server — `<lid>@lid` — because bare digits are a phone number to every
-// reader, this bridge's sends included, and a LID read as one addresses a
-// number that does not exist. addressJID reverses it.
+// contact_address, by one rule: bare digits are a phone number and nothing else,
+// because that is what every reader takes them for, this bridge's sends included.
+// So a number is its digits; a LID (hidden user) is the number it stands for, by
+// the alt JID the event carries, else by the store's LID map; and whatever is no
+// number keeps its server: a LID with no known number (`<lid>@lid`), and a user of
+// any other server of WhatsApp's (`<id>@bot`). addressJID reverses it. A JID with
+// no user names nobody, and has no address.
 func canonicalUser(session *Session, jid, alt types.JID) string {
-	if jid.Server != types.HiddenUserServer {
-		return jid.User
+	jid, alt = plainJID(jid), plainJID(alt)
+	if jid.User == "" {
+		return ""
 	}
-	if alt.Server == types.DefaultUserServer && alt.User != "" {
-		return alt.User
+	if jid.Server == types.HiddenUserServer {
+		if alt.Server == types.DefaultUserServer && alt.User != "" {
+			return alt.User
+		}
+		if session.Client != nil && session.Client.Store != nil && session.Client.Store.LIDs != nil {
+			pn, err := session.Client.Store.LIDs.GetPNForLID(context.Background(), jid)
+			if err == nil && !pn.IsEmpty() {
+				return pn.User
+			}
+		}
 	}
-	pn, err := session.Client.Store.LIDs.GetPNForLID(context.Background(), jid.ToNonAD())
-	if err == nil && !pn.IsEmpty() {
-		return pn.User
+	return jidKey(jid)
+}
+
+// plainJID is whom or what a JID names, on the server WhatsApp files them under.
+// It takes off what only says the device: its number, and `hosted` and
+// `hosted.lid`, the servers of the devices a business's provider hosts for a phone
+// number and for a LID. `c.us` is a phone number's server under its old name.
+func plainJID(jid types.JID) types.JID {
+	jid = jid.ToNonAD()
+	switch jid.Server {
+	case types.LegacyUserServer, types.HostedServer:
+		jid.Server = types.DefaultUserServer
+	case types.HostedLIDServer:
+		jid.Server = types.HiddenUserServer
 	}
-	return jid.ToNonAD().String()
+	return jid
 }
 
 // addressJID is the JID a canonical address names: bare digits are a phone
@@ -151,13 +443,27 @@ func addressJID(address string) types.JID {
 	return types.NewJID(address, types.DefaultUserServer)
 }
 
-// conversationAddressFor is the chat's address: the group JID for groups,
-// the peer's canonical bare number for direct chats — the value of
-// messages.conversation_address. senderAddressFor is the message author —
-// the group participant, the DM peer, or the session's own number when the
-// account itself spoke (IsFromMe): we know our address, so we stamp it.
+// chatByJID is whether a chat is addressed by its own JID rather than by a
+// person: a group, a broadcast list and a channel. A list's message names its
+// author as a participant, as a group's does; the live wire flags a list as a
+// group, and the history import does not.
+func chatByJID(source types.MessageSource) bool {
+	switch source.Chat.Server {
+	case types.GroupServer, types.BroadcastServer, types.NewsletterServer:
+		return true
+	}
+	return source.IsGroup
+}
+
+// conversationAddressFor is the chat's address: the JID for a group, a
+// broadcast list and a channel, the peer's canonical address for direct
+// chats — the value of messages.conversation_address. senderAddressFor is the
+// message author — the participant, the DM peer, or the session's own number
+// when the account itself spoke (IsFromMe): we know our address, so we stamp
+// it. A list's message from somebody else keeps the list's address; that it
+// shows in the direct chat with its author is the consumer's to place.
 func conversationAddressFor(session *Session, source types.MessageSource) string {
-	if source.IsGroup {
+	if chatByJID(source) {
 		return source.Chat.String()
 	}
 	if source.IsFromMe {
@@ -166,14 +472,15 @@ func conversationAddressFor(session *Session, source types.MessageSource) string
 	return canonicalUser(session, source.Chat, source.SenderAlt)
 }
 
-// chatSegment is the CHAT half of an external id, in the same canonical namespace as
-// conversationAddressFor (bare, since ids carry users not JIDs). A LID-addressed chat
-// speaks lids on the wire, and an id minted from one matches nothing the consumer stored
-// from the other side: our own sends address the peer by phone number, so a reply-to, a
-// reaction and a receipt all came back naming a chat that did not exist here (live,
-// 2026-08-18 — the quoted approval that answered nothing).
+// chatSegment is the CHAT half of an external id: a direct chat's canonical address, as
+// conversationAddressFor has it, and the id alone of a group, a list or a channel, which
+// nothing reads back as an address. A LID-addressed chat speaks lids on the wire, and an
+// id minted from one matches nothing the consumer stored from the other side: our own
+// sends address the peer by phone number, so a reply-to, a reaction and a receipt all
+// came back naming a chat that did not exist here (live, 2026-08-18 — the quoted
+// approval that answered nothing).
 func chatSegment(session *Session, source types.MessageSource) string {
-	if source.IsGroup {
+	if chatByJID(source) {
 		return source.Chat.User
 	}
 	if source.IsFromMe {
@@ -186,7 +493,7 @@ func senderAddressFor(session *Session, source types.MessageSource) string {
 	if source.IsFromMe {
 		return session.Address
 	}
-	if source.IsGroup {
+	if source.IsGroup || source.Chat.Server == types.BroadcastServer {
 		return canonicalUser(session, source.Sender, source.SenderAlt)
 	}
 	return canonicalUser(session, source.Chat, source.SenderAlt)
@@ -280,32 +587,49 @@ func chatMarks(session *Session, chat types.JID, now time.Time) (muted, archived
 	return marksOf(settings, now)
 }
 
-// mediaKinds maps a detected media message to the FilePart metadata OpenBSP
-// expects; the actual bytes are resolved separately via DownloadAny.
+// inboundMedia maps a detected media message to the FilePart metadata OpenBSP
+// expects; the bytes are fetched separately, by source.
 type inboundMedia struct {
 	kind    string
 	mime    string
 	name    string
 	caption string
+	size    uint64 // as its sender declares it
+	source  whatsmeow.DownloadableMessage
+	// What tells a voice note, a round video and a GIF from a sound and a video.
+	voice, round, animation bool
 }
 
 func inboundMediaInfo(msg *waE2E.Message) *inboundMedia {
 	switch {
 	case msg.GetImageMessage() != nil:
 		img := msg.GetImageMessage()
-		return &inboundMedia{kind: "image", mime: img.GetMimetype(), caption: img.GetCaption()}
+		return &inboundMedia{kind: "image", mime: img.GetMimetype(), caption: img.GetCaption(), size: img.GetFileLength(), source: img}
+	case msg.GetInstantImageMessage() != nil:
+		// an instant photo: a photo to every reader
+		img := msg.GetInstantImageMessage()
+		return &inboundMedia{kind: "image", mime: img.GetMimetype(), caption: img.GetCaption(), size: img.GetFileLength(), source: img}
 	case msg.GetAudioMessage() != nil:
 		aud := msg.GetAudioMessage()
-		return &inboundMedia{kind: "audio", mime: aud.GetMimetype()}
+		return &inboundMedia{kind: "audio", mime: aud.GetMimetype(), size: aud.GetFileLength(), source: aud, voice: aud.GetPTT()}
 	case msg.GetVideoMessage() != nil:
+		// a GIF is a video that plays by itself, over and over
 		vid := msg.GetVideoMessage()
-		return &inboundMedia{kind: "video", mime: vid.GetMimetype(), caption: vid.GetCaption()}
+		return &inboundMedia{kind: "video", mime: vid.GetMimetype(), caption: vid.GetCaption(), size: vid.GetFileLength(), source: vid, animation: vid.GetGifPlayback()}
+	case msg.GetPtvMessage() != nil:
+		// a video note, the round video recorded in the chat
+		ptv := msg.GetPtvMessage()
+		return &inboundMedia{kind: "video", mime: ptv.GetMimetype(), caption: ptv.GetCaption(), size: ptv.GetFileLength(), source: ptv, round: true}
+	case msg.GetInstantVideoMessage() != nil:
+		// an instant video: a video to every reader
+		vid := msg.GetInstantVideoMessage()
+		return &inboundMedia{kind: "video", mime: vid.GetMimetype(), caption: vid.GetCaption(), size: vid.GetFileLength(), source: vid}
 	case msg.GetDocumentMessage() != nil:
 		doc := msg.GetDocumentMessage()
-		return &inboundMedia{kind: "document", mime: doc.GetMimetype(), name: doc.GetFileName(), caption: doc.GetCaption()}
+		return &inboundMedia{kind: "document", mime: doc.GetMimetype(), name: doc.GetFileName(), caption: doc.GetCaption(), size: doc.GetFileLength(), source: doc}
 	case msg.GetStickerMessage() != nil:
 		stk := msg.GetStickerMessage()
-		return &inboundMedia{kind: "sticker", mime: stk.GetMimetype()}
+		return &inboundMedia{kind: "sticker", mime: stk.GetMimetype(), size: stk.GetFileLength(), source: stk}
 	}
 	return nil
 }
@@ -321,7 +645,9 @@ func mentionsIn(session *Session, msg *waE2E.Message, text string) (string, []Me
 	for _, ctx := range []*waE2E.ContextInfo{
 		msg.GetExtendedTextMessage().GetContextInfo(),
 		msg.GetImageMessage().GetContextInfo(),
+		msg.GetInstantImageMessage().GetContextInfo(),
 		msg.GetVideoMessage().GetContextInfo(),
+		msg.GetInstantVideoMessage().GetContextInfo(),
 		msg.GetDocumentMessage().GetContextInfo(),
 	} {
 		jids := ctx.GetMentionedJID()
@@ -335,8 +661,8 @@ func mentionsIn(session *Session, msg *waE2E.Message, text string) (string, []Me
 				continue
 			}
 			address := canonicalUser(session, jid, types.JID{})
-			// The inline token is digits; a LID-only address has no other
-			// digits to put there, so the wire's stay.
+			// The inline token is digits; an address with its server has no
+			// other digits to put there, so the wire's stay.
 			if address != jid.User && !strings.Contains(address, "@") {
 				text = strings.ReplaceAll(text, "@"+jid.User, "@"+address)
 			}
@@ -347,26 +673,52 @@ func mentionsIn(session *Session, msg *waE2E.Message, text string) (string, []Me
 	return text, nil
 }
 
-// quotedRef pulls the reply target (quoted message id + its sender JID) out
-// of whichever message type carries the ContextInfo.
-func quotedRef(msg *waE2E.Message) (stanzaID, participant string) {
-	for _, ctx := range []*waE2E.ContextInfo{
+// contextInfos is every ContextInfo a message can carry, one per message type;
+// the type the message is carries the one that is set.
+func contextInfos(msg *waE2E.Message) []*waE2E.ContextInfo {
+	return []*waE2E.ContextInfo{
 		msg.GetExtendedTextMessage().GetContextInfo(),
 		msg.GetImageMessage().GetContextInfo(),
+		msg.GetInstantImageMessage().GetContextInfo(),
 		msg.GetAudioMessage().GetContextInfo(),
 		msg.GetVideoMessage().GetContextInfo(),
+		msg.GetPtvMessage().GetContextInfo(),
+		msg.GetInstantVideoMessage().GetContextInfo(),
 		msg.GetDocumentMessage().GetContextInfo(),
 		msg.GetStickerMessage().GetContextInfo(),
 		msg.GetLocationMessage().GetContextInfo(),
 		msg.GetContactMessage().GetContextInfo(),
 		msg.GetContactsArrayMessage().GetContextInfo(),
 		pollCreation(msg).GetContextInfo(),
-	} {
+		msg.GetButtonsResponseMessage().GetContextInfo(),
+		msg.GetListResponseMessage().GetContextInfo(),
+		msg.GetInteractiveResponseMessage().GetContextInfo(),
+		msg.GetTemplateButtonReplyMessage().GetContextInfo(),
+		msg.GetOrderMessage().GetContextInfo(),
+		msg.GetGroupInviteMessage().GetContextInfo(),
+	}
+}
+
+// quotedRef pulls the reply target (quoted message id + its sender JID) out
+// of whichever message type carries the ContextInfo.
+func quotedRef(msg *waE2E.Message) (stanzaID, participant string) {
+	for _, ctx := range contextInfos(msg) {
 		if ctx.GetStanzaID() != "" {
 			return ctx.GetStanzaID(), ctx.GetParticipant()
 		}
 	}
 	return "", ""
+}
+
+// isForwarded says whether the sender forwarded the message from elsewhere,
+// as WhatsApp marks it under the message's words.
+func isForwarded(msg *waE2E.Message) bool {
+	for _, ctx := range contextInfos(msg) {
+		if ctx.GetIsForwarded() {
+			return true
+		}
+	}
+	return false
 }
 
 // pollCreation is the poll msg carries, whichever generation of the message
@@ -408,7 +760,8 @@ func authorSegment(session *Session, info types.MessageInfo) string {
 // the author's is the other one's — ours when the peer carries the key, the peer's
 // when we do, named the way chatSegment names the peer.
 func keySender(session *Session, source types.MessageSource, author string, fromMe bool, participant string) string {
-	if fromMe {
+	// every post in a channel the account runs is the account's
+	if fromMe || isChannel(source.Chat) {
 		return author
 	}
 	if participant != "" {
@@ -416,17 +769,17 @@ func keySender(session *Session, source types.MessageSource, author string, from
 			return canonicalUser(session, jid, types.JID{})
 		}
 	}
-	if source.IsGroup {
-		return canonicalUser(session, source.Chat, types.JID{})
-	}
-	if author != session.Address {
+	if !source.IsGroup && author != session.Address {
 		return session.Address
 	}
 	return chatSegment(session, source)
 }
 
-// parseVcard extracts the fields OpenBSP's ContactData carries (FN and TEL
-// lines) from a vCard blob.
+// parseVcard extracts the fields OpenBSP's ContactData carries from a vCard
+// blob: FN, and every TEL with its number, its `waid` parameter and its first
+// `type`. A property name may carry a group prefix (`item1.TEL`, the shape an
+// iPhone gives a labelled line); the group names nothing and is dropped. Values
+// are unescaped as vcardText escapes them, so "Pérez\, Juan" reads "Pérez, Juan".
 func parseVcard(displayName, vcard string) ContactData {
 	var contact ContactData
 	contact.Name.FormattedName = displayName
@@ -437,8 +790,12 @@ func parseVcard(displayName, vcard string) ContactData {
 		if !found {
 			continue
 		}
-		key = strings.ToUpper(strings.SplitN(key, ";", 2)[0])
-		switch key {
+		name, params, _ := strings.Cut(key, ";")
+		if _, property, grouped := strings.Cut(name, "."); grouped {
+			name = property
+		}
+		value = vcardUnescape(value)
+		switch strings.ToUpper(name) {
 		case "FN":
 			if contact.Name.FormattedName == "" {
 				contact.Name.FormattedName = value
@@ -450,6 +807,17 @@ func parseVcard(displayName, vcard string) ContactData {
 				Type  string `json:"type,omitempty"`
 			}
 			phone.Phone = value
+			for param := range strings.SplitSeq(params, ";") {
+				k, v, _ := strings.Cut(param, "=")
+				switch strings.ToUpper(k) {
+				case "WAID":
+					phone.WaID = v
+				case "TYPE":
+					if phone.Type == "" {
+						phone.Type = v
+					}
+				}
+			}
 			contact.Phones = append(contact.Phones, phone)
 		}
 	}
@@ -471,13 +839,17 @@ var errMediaNotImported = errors.New(
 )
 
 // buildContent extracts a v1 content Part from the event. A media message
-// becomes a FilePart only when downloadMedia is set AND the bytes reach
-// storage; every other path returns a media_placeholder and the reason in
+// becomes a FilePart only when downloadMedia is set AND its medium is named
+// (mediumOf); every other path returns a media_placeholder and the reason in
 // mediaErr, for the caller to put in the message's status.
 func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMedia bool) (content *MessageContent, mediaErr error) {
 	text := evt.Message.GetConversation()
 	if text == "" {
 		text = evt.Message.GetExtendedTextMessage().GetText()
+	}
+	if text == "" {
+		// a press on a bot's buttons reads as the option it names
+		text, _ = responseText(evt.Message)
 	}
 	if text != "" {
 		body, mentions := mentionsIn(session, evt.Message, whatsappToMarkdown(text))
@@ -548,10 +920,7 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 	}
 
 	if update := evt.Message.GetPollUpdateMessage(); update != nil {
-		if vote := m.pollVote(session, evt, update); vote != nil {
-			return vote, nil
-		}
-		return nil, nil
+		return m.pollVote(session, evt, update), nil
 	}
 
 	if poll := pollCreation(evt.Message); poll != nil {
@@ -566,6 +935,31 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 		})
 	}
 
+	if body, choices, header := interactiveOf(evt.Message); choices != nil {
+		// Choices under a picture, a video, a document or a place ride on its own part,
+		// with the bot's words for its text.
+		headed := &events.Message{Info: evt.Info, Message: header}
+		if part, err := m.buildContent(session, headed, downloadMedia); part != nil {
+			part.Text = cmp.Or(whatsappToMarkdown(body), part.Text)
+			part.Interactive = choices
+			return part, err
+		}
+		part, err := dataPart("interactive", choices)
+		if err != nil {
+			return nil, err
+		}
+		part.Text = whatsappToMarkdown(body)
+		return part, nil
+	}
+
+	if order := evt.Message.GetOrderMessage(); order != nil {
+		return m.orderPart(session, order), nil
+	}
+
+	if invite := evt.Message.GetGroupInviteMessage(); invite != nil {
+		return groupInvitePart(invite)
+	}
+
 	media := inboundMediaInfo(evt.Message)
 	if media == nil {
 		return nil, nil
@@ -574,23 +968,27 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 	captionText, captionMentions := mentionsIn(
 		session, evt.Message, whatsappToMarkdown(media.caption),
 	)
-	// A FilePart is a promise of bytes, and a consumer takes it as one: it
-	// renders an attachment and offers to open it. With no URI to open there
-	// is nothing to render, so an unstored medium is a media_placeholder
-	// instead — what the Cloud API sends when it cannot hand the media over,
-	// so consumers already know the shape.
+	// A FilePart has a URI to open, and a consumer takes it as one: it renders
+	// an attachment and offers to open it. With none there is nothing to
+	// render, so such a medium is a media_placeholder instead — what the Cloud
+	// API sends when it cannot hand the media over, so consumers already know
+	// the shape.
 	//
 	// Data stays empty, as the Cloud API leaves it; what whatsmeow knows that
-	// the Cloud API does not — the type and name of the medium — rides in
+	// the Cloud API does not — the type, name and size of the medium — rides in
 	// File, minus the URI. The caption survives either way; it is the part
 	// the peer actually wrote.
+	file := FilePayload{
+		MimeType: media.mime, Name: media.name, Size: int64(media.size),
+		Voice: media.voice, Round: media.round, Animation: media.animation,
+	}
 	placeholder := &MessageContent{
 		Version:  "1",
 		Type:     "data",
 		Kind:     "media_placeholder",
 		Text:     captionText,
 		Data:     json.RawMessage("{}"),
-		File:     &FilePayload{MimeType: media.mime, Name: media.name},
+		File:     &file,
 		Mentions: captionMentions,
 	}
 
@@ -600,27 +998,18 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 		return placeholder, errMediaNotImported
 	}
 
-	data, err := session.Client.DownloadAny(context.Background(), evt.Message)
+	uri, size, err := m.mediumOf(session, evt.Info.ID, media)
 	if err != nil {
-		return placeholder, fmt.Errorf("download media: %w", err)
+		return placeholder, err
 	}
-
-	uri, err := session.receiver.UploadMedia(session.Address, media.name, data)
-	if err != nil {
-		return placeholder, fmt.Errorf("store media: %w", err)
-	}
+	file.URI, file.Size = uri, size
 
 	return &MessageContent{
-		Version: "1",
-		Type:    "file",
-		Kind:    media.kind,
-		Text:    captionText,
-		File: &FilePayload{
-			MimeType: media.mime,
-			Name:     media.name,
-			URI:      uri,
-			Size:     int64(len(data)),
-		},
+		Version:  "1",
+		Type:     "file",
+		Kind:     media.kind,
+		Text:     captionText,
+		File:     &file,
 		Mentions: captionMentions,
 	}, nil
 }
@@ -652,20 +1041,6 @@ func editBody(session *Session, edited *waE2E.Message) (body string, mentions []
 // the consumer from hearing what did arrive, so the hold gives up after this and posts.
 const DRAIN_GRACE = 90 * time.Second
 
-// flushOffline posts everything the hold kept, as one batch: the whole queue is one
-// arrival. A drain that held nothing posts nothing — the consumer stays asleep.
-func (m *Manager) flushOffline(session *Session) {
-	held := session.endDrain()
-	if len(held) == 0 {
-		return
-	}
-	m.log.Infof("Queue drained for %s — posting %d message(s) as one", session.Address, len(held))
-	batch := WebhookBatch{OrganizationAddress: session.Address, Messages: held}
-	if err := m.outbox.Deliver(session, batch); err != nil {
-		m.log.Errorf("Post drained queue for %s failed: %v", session.Address, err)
-	}
-}
-
 // drainDeadline is the hold's backstop — see DRAIN_GRACE.
 func (m *Manager) drainDeadline(session *Session, expected int) {
 	time.Sleep(DRAIN_GRACE)
@@ -677,7 +1052,7 @@ func (m *Manager) drainDeadline(session *Session, expected int) {
 	}
 	m.log.Warnf("Queue for %s never finished (%d announced) — posting what arrived",
 		session.Address, expected)
-	m.flushOffline(session)
+	_ = m.flushOffline(session)
 }
 
 // fieldsOf names the fields a message carries, values omitted — enough to say what a
@@ -708,7 +1083,7 @@ func (m *Manager) editFor(
 		return nil
 	}
 	muted, archived := chatMarks(session, evt.Info.Chat, evt.Info.Timestamp)
-	return &WebhookEdit{
+	edit := &WebhookEdit{
 		ExternalID:          ownID,
 		OriginalMessageID:   original,
 		ConversationAddress: conversation,
@@ -719,29 +1094,65 @@ func (m *Manager) editFor(
 		Muted:               muted,
 		Archived:            archived,
 	}
+	if evt.Info.Chat.Server == types.GroupServer {
+		if facts, ok := groupOf(session, evt.Info.Chat); ok {
+			stampEdit(session, edit, facts)
+		}
+	}
+	edit.ConversationBroadcast = isChannel(evt.Info.Chat)
+	// The pushname is the author's, so it names the chat of a peer's own edit alone.
+	live := ""
+	if !evt.Info.IsFromMe {
+		live = evt.Info.PushName
+	}
+	chat, alt := messageChat(evt.Info.MessageSource)
+	if address, kind, ok := seenAddress(session, chat, alt); ok {
+		edit.ConversationName = knownName(session, address, kind, live)
+	}
+	return edit
 }
 
 // handleSecretEncrypted translates the message-secret envelope — the shape WhatsApp
-// wraps an edit in, keyed to the message it edits and encrypted under that message's
-// secret. Only the client holding the original's secret can read it.
+// wraps a change to an earlier message in, keyed to that message and encrypted under
+// its secret. Only the client holding the original's secret can read it: an edit
+// reads as one, an option added to a poll is kept for the votes that pick it, and
+// any other change — an event's or a poll's edit — reaches the consumer as an
+// unsupported row pointing at the message it changes.
 func (m *Manager) handleSecretEncrypted(
 	session *Session, evt *events.Message, enc *waE2E.SecretEncryptedMessage,
-) {
-	if enc.GetSecretEncType() != waE2E.SecretEncryptedMessage_MESSAGE_EDIT {
-		m.log.Warnf("Skipping secret-encrypted %s (%s)", evt.Info.ID, enc.GetSecretEncType())
-		return
+) error {
+	key := enc.GetTargetMessageKey()
+	switch enc.GetSecretEncType() {
+	case waE2E.SecretEncryptedMessage_MESSAGE_EDIT:
+	case waE2E.SecretEncryptedMessage_POLL_ADD_OPTION:
+		opened, err := session.Client.DecryptSecretEncryptedMessage(context.Background(), evt)
+		if err != nil {
+			m.log.Errorf("Decrypt option added to a poll %s failed: %v", evt.Info.ID, err)
+			return nil
+		}
+		if add := opened.GetPollAddOptionMessage(); add != nil {
+			if add.GetPollCreationMessageKey().GetID() != "" {
+				key = add.GetPollCreationMessageKey()
+			}
+			return m.addPollOption(session, evt, key, add.GetAddOption().GetOptionName())
+		}
+		return m.postUnreadChange(session, evt, key, "secretEncrypted")
+	case waE2E.SecretEncryptedMessage_EVENT_EDIT, waE2E.SecretEncryptedMessage_POLL_EDIT:
+		return m.postUnreadChange(session, evt, key, "edit")
+	default:
+		m.log.Warnf("Secret-encrypted %s is a %s", evt.Info.ID, enc.GetSecretEncType())
+		return m.postUnreadChange(session, evt, key, "secretEncrypted")
 	}
 	edited, err := session.Client.DecryptSecretEncryptedMessage(context.Background(), evt)
 	if err != nil {
 		m.log.Errorf("Decrypt edit %s failed: %v", evt.Info.ID, err)
-		return
+		return m.postUnreadChange(session, evt, key, "edit")
 	}
 	m.log.Debugf("Decrypted edit envelope on %s", evt.Info.ID)
 
 	// The envelope holds the edit proper: the protocol message the old wire shape sent
 	// in the clear, now sealed under the target's secret. Its editedMessage is the new
 	// content, and its key names the message being replaced.
-	key := enc.GetTargetMessageKey()
 	if pm := edited.GetProtocolMessage(); pm.GetType() == waE2E.ProtocolMessage_MESSAGE_EDIT {
 		edited = pm.GetEditedMessage()
 		if pm.GetKey().GetID() != "" {
@@ -764,14 +1175,32 @@ func (m *Manager) handleSecretEncrypted(
 		senderAddressFor(session, evt.Info.MessageSource),
 	)
 	if edit == nil {
-		return
+		return m.postUnreadChange(session, evt, key, "edit")
 	}
 	batch := WebhookBatch{OrganizationAddress: session.Address, Edits: []WebhookEdit{*edit}}
-	if err := m.outbox.Deliver(session, batch); err != nil {
-		m.log.Errorf("Post edit for %s failed: %v", original, err)
-		return
+	if err := m.deliver(session, batch); err != nil {
+		return fmt.Errorf("post edit for %s: %w", original, err)
 	}
 	m.log.Infof("Queued edit of %s (%d mentions)", original, len(edit.Mentions))
+	return nil
+}
+
+// postUnreadChange posts a change to an earlier message that the bridge cannot
+// read as its own row: unsupported, of the kind given, pointing at the message it
+// changes — what the Cloud API does with an edit it cannot deliver. key names that
+// message in the changer's frame.
+func (m *Manager) postUnreadChange(session *Session, evt *events.Message, key *waCommon.MessageKey, kind string) error {
+	m.log.Warnf("Unreadable %s %s on %s", kind, evt.Info.ID, key.GetID())
+	content := unsupportedPart(kind)
+	content.ReMessageID = externalID(
+		session.Address, chatSegment(session, evt.Info.MessageSource),
+		keySender(
+			session, evt.Info.MessageSource, authorSegment(session, evt.Info),
+			key.GetFromMe(), key.GetParticipant(),
+		),
+		key.GetID(),
+	)
+	return m.postMessage(session, evt, content, nil)
 }
 
 // openReaction reads a reaction sealed under the secret of the message it lands on — the
@@ -795,10 +1224,10 @@ func (m *Manager) openReaction(
 }
 
 // handleProtocolMessage translates edits and revokes into the webhook's
-// edits/revokes arrays (applied as in-place updates keyed by the ORIGINAL
-// external id). Other protocol messages (app state, key distribution, ...)
-// are internal noise and ignored.
-func (m *Manager) handleProtocolMessage(session *Session, evt *events.Message, pm *waE2E.ProtocolMessage) {
+// edits/revokes arrays (keyed by the ORIGINAL external id, and carrying its chat
+// and sender, so the consumer can keep one that comes before its original), and
+// a direct chat's disappearing timer into its room's line.
+func (m *Manager) handleProtocolMessage(session *Session, evt *events.Message, pm *waE2E.ProtocolMessage) error {
 	batch := WebhookBatch{OrganizationAddress: session.Address}
 	key := pm.GetKey()
 	// the edit/revoke's OWN identity: the carrier protocol message, addressed like any
@@ -830,59 +1259,144 @@ func (m *Manager) handleProtocolMessage(session *Session, evt *events.Message, p
 	case waE2E.ProtocolMessage_MESSAGE_EDIT:
 		edit := m.editFor(session, evt, pm.GetEditedMessage(), ownID, original, conversation, sender)
 		if edit == nil {
-			return
+			return m.postUnreadChange(session, evt, key, "edit")
 		}
 		batch.Edits = append(batch.Edits, *edit)
+	case waE2E.ProtocolMessage_EPHEMERAL_SETTING:
+		if change, ok := disappearingChange(session, evt, pm); ok {
+			return m.postRoom(session, change)
+		}
+		return nil
 	default:
-		return
+		m.log.Debugf("Protocol message %s (%s) has no content of its own", evt.Info.ID, pm.GetType())
+		return nil
 	}
 
-	if err := m.outbox.Deliver(session, batch); err != nil {
-		m.log.Errorf("Post edit/revoke for %s failed: %v", original, err)
+	if err := m.deliver(session, batch); err != nil {
+		return fmt.Errorf("post edit/revoke for %s: %w", original, err)
 	}
+	return nil
 }
 
-func (m *Manager) handleMessage(session *Session, evt *events.Message) {
+// chatProtocol is whether a protocol message is something said in its chat: an
+// edit, a revoke, a direct chat's disappearing timer. The rest (a history sync,
+// app-state keys, key distribution, …) are the devices' own bookkeeping, no
+// traffic of any chat, and are neither judged nor posted.
+func chatProtocol(pm *waE2E.ProtocolMessage) bool {
+	switch pm.GetType() {
+	case waE2E.ProtocolMessage_REVOKE, waE2E.ProtocolMessage_MESSAGE_EDIT, waE2E.ProtocolMessage_EPHEMERAL_SETTING:
+		return true
+	}
+	return false
+}
+
+func (m *Manager) handleMessage(session *Session, evt *events.Message) error {
 	if session.Address == "" {
-		return // still pairing
+		return nil // still pairing
+	}
+	// a message that failed to decrypt has come back: its placeholder is not needed
+	session.decrypted(evt.Info.ID)
+
+	// WhatsApp Status (stories) is no conversation — drop it. status@broadcast
+	// notably is NOT a group: GetGroupInfo on it times out and would stall the
+	// event loop. A channel's post is the account's when it runs the channel,
+	// and dropped when it only follows it (channels.go).
+	if evt.Info.Chat == types.StatusBroadcastJID {
+		return nil
 	}
 
-	// WhatsApp Status (stories) and newsletters are not conversations —
-	// drop them. status@broadcast notably is NOT a group: GetGroupInfo on
-	// it times out and would stall the event loop.
-	if evt.Info.Chat == types.StatusBroadcastJID ||
-		evt.Info.Chat.Server == types.NewsletterServer {
-		return
+	// Whatever wraps the message — a spoiler, a status mention, a group's status —
+	// it is read as what it wraps.
+	message, wrappers := unwrap(evt.Message)
+	if len(wrappers) > 0 {
+		m.log.Debugf("Message %s unwrapped from %s", evt.Info.ID, strings.Join(wrappers, " > "))
+		evt.Message = message
 	}
 
-	if pm := evt.Message.GetProtocolMessage(); pm != nil {
-		m.handleProtocolMessage(session, evt, pm)
-		return
+	pm := evt.Message.GetProtocolMessage()
+	// A history sync rides a message in the account's own chat, from its phone; it
+	// is kept for import, where each of its conversations is judged by its chat.
+	if notif := pm.GetHistorySyncNotification(); notif != nil && evt.Info.IsFromMe {
+		return m.keepHistorySync(session, notif)
+	}
+	if pm != nil && !chatProtocol(pm) {
+		m.log.Debugf("Protocol message %s (%s) has no content of its own", evt.Info.ID, pm.GetType())
+		return nil
+	}
+	// nor is a message with nothing to say (a group's sender key alone, a copy)
+	if reason := saysNothing(evt.Message); reason != "" {
+		m.log.Debugf("Message %s has no content of its own: %s", evt.Info.ID, reason)
+		return nil
+	}
+
+	// The rule judges the message by its chat before anything costs: a channel's
+	// role, a medium, a group's facts, a poll kept, a person met.
+	chat, alt := messageChat(evt.Info.MessageSource)
+	seen := sighting{chat: chat, alt: alt, line: lineTraffic, at: evt.Info.Timestamp}
+	if chat == evt.Info.Chat {
+		// a list's message is in the list on the phone, not in the chat judged
+		seen.anchor = messageAnchor(evt)
+	}
+	verdict, err := m.admit(session, seen)
+	if err != nil {
+		return err
+	}
+	if !verdict.admits() {
+		return nil
+	}
+
+	if isChannel(evt.Info.Chat) {
+		if evt = m.channelPost(session, evt); evt == nil {
+			return nil
+		}
+	}
+
+	if pm != nil {
+		return m.handleProtocolMessage(session, evt, pm)
 	}
 
 	if enc := evt.Message.GetSecretEncryptedMessage(); enc != nil {
-		m.handleSecretEncrypted(session, evt, enc)
-		return
+		return m.handleSecretEncrypted(session, evt, enc)
 	}
 
 	if enc := evt.Message.GetEncReactionMessage(); enc != nil {
 		if evt = m.openReaction(session, evt, enc); evt == nil {
-			return
+			return nil
 		}
 	}
 
-	content, mediaErr := m.buildContent(session, evt, true)
-	if content == nil {
-		// A group's sender key rides its own enc block beside the words, and that leg
-		// carries no content by design — nothing is lost when it says nothing.
-		if evt.Message.GetSenderKeyDistributionMessage() != nil {
-			return
+	// A pin changes the chat rather than saying something in it: the room's line.
+	if pin := evt.Message.GetPinInChatMessage(); pin != nil {
+		if room, ok := pinChange(session, evt, pin); ok {
+			return m.postRoom(session, room)
 		}
-		// Everything else is loud on purpose: an inbound message the bridge cannot read
-		// is one the consumer will never hear about, and a wire shape that changes under
-		// us looks exactly like silence until someone goes looking.
-		m.log.Warnf("Skipping unreadable message %s (type %s)", evt.Info.ID, evt.Info.Type)
-		return
+		return nil
+	}
+
+	if add := evt.Message.GetPollAddOptionMessage(); add != nil {
+		return m.addPollOption(session, evt, add.GetPollCreationMessageKey(), add.GetAddOption().GetOptionName())
+	}
+
+	content, mediaErr := m.buildContent(session, evt, true)
+	if errors.Is(mediaErr, errStore) {
+		return mediaErr
+	}
+	if content == nil {
+		// Something was said that the bridge cannot read: the consumer hears that,
+		// and what kind of thing it was, instead of silence.
+		kind := kindOf(evt.Message)
+		m.log.Warnf("Unreadable message %s (type %s, kind %s)", evt.Info.ID, evt.Info.Type, kind)
+		content = unsupportedPart(kind)
+	}
+	return m.postMessage(session, evt, content, mediaErr)
+}
+
+// postMessage posts what a message says as the chat's row: addressed, named and
+// marked as the chat stands, its quote and forward read off the envelope.
+func (m *Manager) postMessage(session *Session, evt *events.Message, content *MessageContent, mediaErr error) error {
+	if session.replacesPlaceholder(evt.Info.ID) && len(content.Data) == 0 {
+		// the row holds the undecryptable placeholder's data, and a merge would keep it
+		content.Data = json.RawMessage("null")
 	}
 
 	chat := evt.Info.Chat
@@ -901,8 +1415,15 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) {
 			)
 		}
 	}
+	content.Forwarded = isForwarded(evt.Message)
 
-	muted, archived := chatMarks(session, chat, evt.Info.Timestamp)
+	// a list's message from somebody else shows in the direct chat with them,
+	// under that chat's marks
+	marked := chat
+	if evt.Info.IsIncomingBroadcast() && !evt.Info.Sender.IsEmpty() {
+		marked = evt.Info.Sender.ToNonAD()
+	}
+	muted, archived := chatMarks(session, marked, evt.Info.Timestamp)
 	message := WebhookMessage{
 		ExternalID: externalID(
 			session.Address, chatSegment(session, evt.Info.MessageSource),
@@ -916,6 +1437,7 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) {
 		Archived:            archived,
 	}
 	m.rememberPoll(message.ExternalID, content)
+	m.rememberInteractive(message.ExternalID, content)
 
 	// The event's pushname is the AUTHOR's, so it only speaks for the author:
 	// on an echo it is our own name, and lending it to the peer (`live` names
@@ -928,9 +1450,21 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) {
 		live = evt.Info.PushName
 		message.SenderName, message.SenderSaved = contactName(session, message.SenderAddress, live)
 	}
-	if evt.Info.IsGroup {
+	switch {
+	case chat.Server == types.GroupServer:
+		// Every message of a group says how many are in it, whether the account
+		// is an admin there, and the community it sits in; the first one this
+		// process sees of the group waits for the read that tells.
+		if facts, ok := groupOf(session, chat); ok {
+			stampGroup(session, &message, facts)
+		}
 		message.ConversationName = session.groupName(chat.String())
-	} else {
+	case isChannel(chat):
+		message.ConversationName = session.channelName(chat.String())
+		message.ConversationBroadcast = true
+	case evt.Info.IsGroup:
+		message.ConversationName = session.groupName(chat.String())
+	default:
 		// A direct chat IS its peer, so the peer's name names the room — the
 		// only name a DM will ever have (WhatsApp has no subject for one).
 		message.ConversationName, _ = contactName(session, message.ConversationAddress, live)
@@ -948,32 +1482,21 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) {
 
 	batch := WebhookBatch{OrganizationAddress: session.Address}
 
-	if evt.Info.IsGroup {
-		// First message from this group this process lifetime: send the
-		// subject so the webhook can name the conversation. Off the event
-		// loop — GetGroupInfo is a server round-trip.
-		if session.markGroupSent(chat.String()) {
-			go func() {
-				info, err := session.Client.GetGroupInfo(context.Background(), chat)
-				if err != nil {
-					m.log.Warnf("GetGroupInfo %s failed: %v", chat, err)
-					return
-				}
-				session.noteGroupName(chat.String(), info.Name)
-				if err := m.outbox.Deliver(session, WebhookBatch{
-					OrganizationAddress: session.Address,
-					Groups: []WebhookGroup{
-						{Address: chat.String(), Name: info.Name},
-					},
-				}); err != nil {
-					m.log.Errorf("Post group subject for %s failed: %v", chat, err)
-				}
-			}()
+	// First message from this group this process lifetime: send the subject on
+	// the rooms feed too, for a consumer that names conversations from it.
+	if name := message.ConversationName; chat.Server == types.GroupServer && name != "" &&
+		session.markGroupSent(chat.String()) {
+		if err := m.deliver(session, WebhookBatch{
+			OrganizationAddress: session.Address,
+			Rooms:               []WebhookRoom{{Address: chat.String(), Name: name}},
+		}); err != nil {
+			m.log.Errorf("Post group subject for %s failed: %v", chat, err)
+			session.forgetGroupSent(chat.String()) // sent with the message's replay
 		}
 	}
 
 	if evt.Info.IsFromMe {
-		// Echo (bridge- or phone-sent): explicit status keeps it inert.
+		// Sent from the account's phone: explicit status keeps it inert.
 		if message.Status == nil {
 			message.Status = map[string]any{}
 		}
@@ -989,29 +1512,75 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) {
 	}
 
 	batch.Messages = append(batch.Messages, message)
+	meetAuthor(m, session, evt.Info)
 
-	// An offline queue is ONE arrival, however many messages it holds: everything said
-	// while the host slept lands at once, and posted one by one it reads to the consumer
-	// as a conversation happening now — a wake per message, each turn answering the
-	// backlog as it grows. Held until the sync completes, it is a single batch: one
-	// commit, one wake, one window with all of it.
-	if session.holdOffline(batch) {
-		return
+	if err := m.deliver(session, batch); err != nil {
+		return fmt.Errorf("post message %s: %w", message.ExternalID, err)
 	}
-
-	if err := m.outbox.Deliver(session, batch); err != nil {
-		m.log.Errorf("Post message %s failed: %v", message.ExternalID, err)
-	}
+	return nil
 }
 
-func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) {
+// handleChatPresence forwards a typing state. Each one is logged: WhatsApp sends
+// chat states only to clients it deems present, and the log is what says which
+// reach a session that never declared itself available.
+func (m *Manager) handleChatPresence(session *Session, evt *events.ChatPresence) error {
 	if session.Address == "" {
-		return
+		return nil
+	}
+	m.log.Infof("Typing %s%s in %s from %s", evt.State, mediaNote(evt.Media), evt.Chat, evt.Sender)
+	typing, ok := typingOf(session, evt, time.Now())
+	if !ok {
+		return nil
+	}
+	chat, alt := messageChat(evt.MessageSource)
+	if verdict, err := m.admit(session, sighting{chat: chat, alt: alt, line: lineTraffic, at: m.now()}); err != nil || !verdict.admits() {
+		return err
+	}
+	batch := WebhookBatch{OrganizationAddress: session.Address, Typing: []WebhookTyping{typing}}
+	if err := m.deliver(session, batch); err != nil {
+		return fmt.Errorf("post typing for %s: %w", evt.Chat, err)
+	}
+	return nil
+}
+
+func mediaNote(media types.ChatPresenceMedia) string {
+	if media == "" {
+		return ""
+	}
+	return " (" + string(media) + ")"
+}
+
+// typingOf is the webhook's line for a chat state, addressed like a message from
+// the same writer; a status broadcast and a channel have no typing to tell.
+func typingOf(session *Session, evt *events.ChatPresence, at time.Time) (WebhookTyping, bool) {
+	if evt.Chat == types.StatusBroadcastJID || isChannel(evt.Chat) {
+		return WebhookTyping{}, false
+	}
+	switch evt.State {
+	case types.ChatPresenceComposing, types.ChatPresencePaused:
+	default:
+		return WebhookTyping{}, false
+	}
+	typing := WebhookTyping{
+		ConversationAddress: conversationAddressFor(session, evt.MessageSource),
+		SenderAddress:       senderAddressFor(session, evt.MessageSource),
+		State:               string(evt.State),
+		Timestamp:           at.UTC().Format(time.RFC3339),
+	}
+	if evt.State == types.ChatPresenceComposing {
+		typing.Media = string(evt.Media)
+	}
+	return typing, true
+}
+
+func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) error {
+	if session.Address == "" {
+		return nil
 	}
 
-	if evt.Chat == types.StatusBroadcastJID ||
-		evt.Chat.Server == types.NewsletterServer {
-		return
+	// a channel's followers are anonymous: a receipt there names nobody
+	if evt.Chat == types.StatusBroadcastJID || isChannel(evt.Chat) {
+		return nil
 	}
 
 	var key string
@@ -1020,8 +1589,18 @@ func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) {
 		key = "delivered"
 	case types.ReceiptTypeRead, types.ReceiptTypeReadSelf:
 		key = "read"
+	case types.ReceiptTypePlayed, types.ReceiptTypePlayedSelf:
+		// a voice note listened to, a view-once medium opened
+		key = "played"
 	default:
-		return
+		// the devices' own bookkeeping: retries, the sender's other devices, errors
+		m.log.Debugf("Receipt %s for %v says nothing of the message", evt.Type, evt.MessageIDs)
+		return nil
+	}
+
+	chat, alt := messageChat(evt.MessageSource)
+	if verdict, err := m.admit(session, sighting{chat: chat, alt: alt, line: lineTraffic, at: evt.Timestamp}); err != nil || !verdict.admits() {
+		return err
 	}
 
 	// The message AUTHOR segment of the external ID. Receipts from others are
@@ -1034,7 +1613,7 @@ func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) {
 	if evt.IsFromMe {
 		if evt.IsGroup {
 			if evt.MessageSender.IsEmpty() {
-				return // unattributable: don't mint IDs no row can match
+				return nil // unattributable: don't mint IDs no row can match
 			}
 			author = canonicalUser(session, evt.MessageSender, types.JID{})
 		} else {
@@ -1044,15 +1623,22 @@ func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) {
 
 	batch := WebhookBatch{OrganizationAddress: session.Address}
 
+	reader := session.Address
+	if !evt.IsFromMe {
+		reader = canonicalUser(session, evt.Sender, evt.SenderAlt)
+	}
+	by := reader
+	if key == "delivered" {
+		by = "" // it reached a phone, and nobody has looked yet
+	}
+
 	// Group receipts are per participant, so the value is a map keyed by the
 	// reader's canonical digits — OpenBSP's status merge is recursive, so
 	// readers accumulate key by key. Direct chats keep the scalar: one peer,
 	// one fact.
 	var value any = evt.Timestamp.Format(time.RFC3339)
 	if evt.IsGroup {
-		value = map[string]any{
-			canonicalUser(session, evt.Sender, evt.SenderAlt): evt.Timestamp.Format(time.RFC3339),
-		}
+		value = map[string]any{reader: value}
 	}
 
 	for _, id := range evt.MessageIDs {
@@ -1060,11 +1646,13 @@ func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) {
 			ExternalID:          externalID(session.Address, chatSegment(session, evt.MessageSource), author, id),
 			ConversationAddress: conversationAddressFor(session, evt.MessageSource),
 			Status:              map[string]any{key: value},
+			By:                  by,
 		}
 		batch.Statuses = append(batch.Statuses, status)
 	}
 
-	if err := m.outbox.Deliver(session, batch); err != nil {
-		m.log.Errorf("Post receipts for %s failed: %v", evt.Chat, err)
+	if err := m.deliver(session, batch); err != nil {
+		return fmt.Errorf("post receipts for %s: %w", evt.Chat, err)
 	}
+	return nil
 }

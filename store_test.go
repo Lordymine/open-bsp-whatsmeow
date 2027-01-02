@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,7 +61,7 @@ func TestSQLiteStoreRoundTrip(t *testing.T) {
 
 	m := SessionMapping{
 		DeviceJID: "5491100000000.0:1@s.whatsapp.net", OrganizationID: "org", Address: "5491100000000",
-		WebhookURL: "http://localhost:8794",
+		WebhookURL: "http://localhost:8794", Delivery: deliveryPull,
 	}
 	if err := st.SaveMapping(ctx, m); err != nil {
 		t.Fatalf("SaveMapping: %v", err)
@@ -75,7 +76,7 @@ func TestSQLiteStoreRoundTrip(t *testing.T) {
 	}
 
 	// The `on conflict do update` half of the upsert.
-	m.Address = "5491199999999"
+	m.Address = "5491100009999"
 	if err := st.SaveMapping(ctx, m); err != nil {
 		t.Fatalf("SaveMapping (update): %v", err)
 	}
@@ -83,13 +84,133 @@ func TestSQLiteStoreRoundTrip(t *testing.T) {
 		t.Fatalf("GetMapping after update = %+v (err %v), want address %s", got, err, m.Address)
 	}
 
-	if err := st.DeleteMapping(ctx, m.DeviceJID); err != nil {
-		t.Fatalf("DeleteMapping: %v", err)
+	if err := st.ForgetAccount(ctx, m.DeviceJID, sessionKey{owner: m.OrganizationID, address: m.Address}); err != nil {
+		t.Fatalf("ForgetAccount: %v", err)
 	}
 	if got, err = st.GetMapping(ctx, m.DeviceJID); err != nil {
-		t.Fatalf("GetMapping after delete: %v", err)
+		t.Fatalf("GetMapping after forget: %v", err)
 	} else if got != nil {
-		t.Fatalf("GetMapping after delete = %+v, want nil", got)
+		t.Fatalf("GetMapping after forget = %+v, want nil", got)
+	}
+}
+
+// A table that lacks a column of a later version is given it, and one that cannot be ends
+// the start, saying which. Catches a bridge that starts all the same, and fails at each
+// statement that names the column.
+func TestAColumnThatCannotBeAddedEndsTheStart(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		path := newStore()
+		reopened := func(statements ...string) error {
+			st := openStore(t, path)
+			for _, statement := range statements {
+				if _, err := st.DB.Exec(statement); err != nil {
+					t.Fatalf("%s: %v", statement, err)
+				}
+			}
+			st.DB.Close()
+			st, err := OpenStore(context.Background(), storeURL(path), waLog.Noop)
+			if err == nil {
+				defer st.DB.Close()
+				_, err = st.DB.Exec(`select items from bridge_pushes`)
+			}
+			return err
+		}
+		if err := reopened(`alter table bridge_pushes drop column items`); err != nil {
+			t.Errorf("a store of an earlier version: %v", err)
+		}
+		// A view takes no column, and is there for a table of its name.
+		err := reopened(`drop table bridge_pushes`, `create view bridge_pushes as select '' as session, '' as device_jid, '' as url`)
+		if err == nil || !strings.Contains(err.Error(), "add items to bridge_pushes") {
+			t.Errorf("a column that cannot be added: %v", err)
+		}
+	})
+}
+
+// A logged-out session leaves nothing in the bridge's tables but the batches it
+// still owes OpenBSP, and takes nothing of another account's — not even one whose
+// number starts with its own. Of another owner's session of the same number it
+// takes its own profiles read and nothing else: the polls, choices and votes are
+// the number's, and a vote the other owner hears next still reads.
+func TestForgetAccountDropsItsRowsAndNoOneElses(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(ctx, "file:"+filepath.Join(t.TempDir(), "bridge.db"), waLog.Noop)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.DB.Close()
+
+	gone, kept, shared := "5491100000000", "54911000000001", "5491100003333"
+	now := time.Now()
+	for _, key := range []sessionKey{
+		{owner: "org", address: gone}, {owner: "org", address: kept},
+		{owner: "org", address: shared}, {owner: "other", address: shared},
+	} {
+		address := key.address
+		if err := st.SaveMapping(ctx, SessionMapping{
+			DeviceJID: address + ".0:1@s.whatsapp.net/" + key.owner, OrganizationID: key.owner, Address: address,
+		}); err != nil {
+			t.Fatalf("SaveMapping: %v", err)
+		}
+		if err := st.SaveProfileRead(ctx, key.String(), "5491100002222", now, "1", "internal://media/x"); err != nil {
+			t.Fatalf("SaveProfileRead: %v", err)
+		}
+		if _, err := st.DB.ExecContext(ctx, `
+			insert into bridge_outbox (address, webhook_url, payload, queued_at)
+			values ($1, '', '{}', $2)`, key.String(), now.UnixMilli()); err != nil {
+			t.Fatalf("queue a batch: %v", err)
+		}
+		if key.owner == "other" {
+			continue // the number's own rows are the number's, kept once
+		}
+		poll := externalID(address, "5491100002222", address, "POLL")
+		if err := st.SavePoll(ctx, poll, PollData{Question: "¿Sí?", Options: []string{"Sí", "No"}}); err != nil {
+			t.Fatalf("SavePoll: %v", err)
+		}
+		if err := st.SaveVote(ctx, poll, "5491100002222", []string{"Sí"}, now); err != nil {
+			t.Fatalf("SaveVote: %v", err)
+		}
+		interactive := externalID(address, "5491100002222", address, "MENU")
+		if err := st.SaveInteractive(ctx, interactive, json.RawMessage(`{"body":"Elegí"}`)); err != nil {
+			t.Fatalf("SaveInteractive: %v", err)
+		}
+	}
+
+	for _, key := range []sessionKey{{owner: "org", address: gone}, {owner: "org", address: shared}} {
+		if err := st.ForgetAccount(ctx, key.address+".0:1@s.whatsapp.net/"+key.owner, key); err != nil {
+			t.Fatalf("ForgetAccount: %v", err)
+		}
+	}
+
+	count := func(query, arg string) int {
+		t.Helper()
+		var n int
+		if err := st.DB.QueryRowContext(ctx, query, arg).Scan(&n); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+		return n
+	}
+	for _, c := range []struct {
+		table, query string
+		// rows left for the forgotten account, for the other account, and for
+		// the number another owner still holds
+		gone, kept, shared int
+	}{
+		{"bridge_sessions", `select count(*) from bridge_sessions where address = $1`, 0, 1, 1},
+		{"bridge_polls", `select count(*) from bridge_polls where external_id like 'wmw.' || $1 || '.%'`, 0, 1, 1},
+		{"bridge_poll_votes", `select count(*) from bridge_poll_votes where poll_id like 'wmw.' || $1 || '.%'`, 0, 1, 1},
+		{"bridge_interactive", `select count(*) from bridge_interactive where external_id like 'wmw.' || $1 || '.%'`, 0, 1, 1},
+		{"bridge_profiles", `select count(*) from bridge_profiles where account like $1 || '@%'`, 0, 1, 1},
+		{"bridge_outbox", `select count(*) from bridge_outbox where address like $1 || '@%'`, 1, 1, 2},
+	} {
+		if n := count(c.query, gone); n != c.gone {
+			t.Errorf("%s: %d rows left for the forgotten account, want %d", c.table, n, c.gone)
+		}
+		if n := count(c.query, kept); n != c.kept {
+			t.Errorf("%s: %d rows left for the other account, want %d", c.table, n, c.kept)
+		}
+		if n := count(c.query, shared); n != c.shared {
+			t.Errorf("%s: %d rows left for the number another owner holds, want %d", c.table, n, c.shared)
+		}
 	}
 }
 
@@ -119,18 +240,18 @@ func TestContactNameReadsTheStore(t *testing.T) {
 	if err := st.Container.PutDevice(ctx, device); err != nil {
 		t.Fatalf("PutDevice: %v", err)
 	}
-	peer := types.NewJID("15613518605", types.DefaultUserServer)
-	if err := device.Contacts.PutContactName(ctx, peer, "Gianvito Sobisch", ""); err != nil {
+	peer := types.NewJID("15615550105", types.DefaultUserServer)
+	if err := device.Contacts.PutContactName(ctx, peer, "Bruno Ejemplo", ""); err != nil {
 		t.Fatalf("PutContactName: %v", err)
 	}
 
 	session := &Session{Client: whatsmeow.NewClient(device, waLog.Noop), Address: own.User}
-	if got, saved := contactName(session, peer.User, "gv"); got != "Gianvito Sobisch" || !saved {
+	if got, saved := contactName(session, peer.User, "bru"); got != "Bruno Ejemplo" || !saved {
 		t.Errorf("contactName = %q/%v, want the address-book name, saved", got, saved)
 	}
 	// nobody by that number: the live pushname is all there is, and a total
 	// miss must stay empty so the consumer falls back to the address
-	if got, saved := contactName(session, "5490000000000", "sol tru"); got != "sol tru" || saved {
+	if got, saved := contactName(session, "5490000000000", "la vecina"); got != "la vecina" || saved {
 		t.Errorf("contactName(unknown) = %q/%v, want the live pushname, unsaved", got, saved)
 	}
 	if got, _ := contactName(session, "5490000000000", ""); got != "" {
@@ -203,16 +324,16 @@ func TestContactsLookupAnswersTheBook(t *testing.T) {
 	if err := st.Container.PutDevice(ctx, device); err != nil {
 		t.Fatalf("PutDevice: %v", err)
 	}
-	saved := types.NewJID("5492616104507", types.DefaultUserServer)
-	if err := device.Contacts.PutContactName(ctx, saved, "Verónica Sesto", ""); err != nil {
+	saved := types.NewJID("5491100004507", types.DefaultUserServer)
+	if err := device.Contacts.PutContactName(ctx, saved, "Verónica Muestra", ""); err != nil {
 		t.Fatalf("PutContactName: %v", err)
 	}
-	other := types.NewJID("5491155512345", types.DefaultUserServer)
-	if err := device.Contacts.PutContactName(ctx, other, "Verónica Paz", ""); err != nil {
+	other := types.NewJID("5491100012345", types.DefaultUserServer)
+	if err := device.Contacts.PutContactName(ctx, other, "Verónica Ejemplo", ""); err != nil {
 		t.Fatalf("PutContactName: %v", err)
 	}
 	// known to the wire, never saved: the endpoint must not answer with them
-	stranger := types.NewJID("15613518605", types.DefaultUserServer)
+	stranger := types.NewJID("15615550105", types.DefaultUserServer)
 	if _, _, err := device.Contacts.PutPushName(ctx, stranger, "Verónica the stranger"); err != nil {
 		t.Fatalf("PutPushName: %v", err)
 	}
@@ -222,13 +343,13 @@ func TestContactsLookupAnswersTheBook(t *testing.T) {
 	if err := device.LIDs.PutLIDMapping(ctx, lid, saved); err != nil {
 		t.Fatalf("PutLIDMapping: %v", err)
 	}
-	if err := device.Contacts.PutContactName(ctx, lid, "Verónica Sesto", ""); err != nil {
+	if err := device.Contacts.PutContactName(ctx, lid, "Verónica Muestra", ""); err != nil {
 		t.Fatalf("PutContactName(lid): %v", err)
 	}
 
 	manager := NewManager(st, nil, waLog.Noop)
 	session := &Session{Client: whatsmeow.NewClient(device, waLog.Noop), Address: own.User}
-	manager.sessions[session.Address] = session
+	manager.sessions[session.key()] = session
 	server := NewServer(&Config{}, manager, waLog.Noop)
 
 	// through the real route table, so the pattern is exercised along with the
@@ -255,27 +376,27 @@ func TestContactsLookupAnswersTheBook(t *testing.T) {
 	if len(found) != 2 {
 		t.Fatalf("lookup(verónica) = %d entries, want the 2 saved ones: %+v", len(found), found)
 	}
-	if nameOf(found[0]) != "Verónica Paz" || found[0].Address != other.User {
-		t.Errorf("first hit = %q/%s, want Verónica Paz", nameOf(found[0]), found[0].Address)
+	if nameOf(found[0]) != "Verónica Ejemplo" || found[0].Address != other.User {
+		t.Errorf("first hit = %q/%s, want Verónica Ejemplo", nameOf(found[0]), found[0].Address)
 	}
-	if nameOf(found[1]) != "Verónica Sesto" || found[1].Address != saved.User {
-		t.Errorf("second hit = %q/%s, want Verónica Sesto", nameOf(found[1]), found[1].Address)
+	if nameOf(found[1]) != "Verónica Muestra" || found[1].Address != saved.User {
+		t.Errorf("second hit = %q/%s, want Verónica Muestra", nameOf(found[1]), found[1].Address)
 	}
 
 	// the consumer's name rule: case and accents folded, words in any order — the
 	// calendar's `APELLIDO NOMBRE` finds the phone's `Nombre Apellido`
-	if _, found := ask("SESTO VERONICA"); len(found) != 1 || found[0].Address != saved.User {
-		t.Errorf("lookup(SESTO VERONICA) = %+v, want Verónica Sesto alone", found)
+	if _, found := ask("MUESTRA VERONICA"); len(found) != 1 || found[0].Address != saved.User {
+		t.Errorf("lookup(MUESTRA VERONICA) = %+v, want Verónica Muestra alone", found)
 	}
-	if _, found := ask("veronica paz"); len(found) != 1 || found[0].Address != other.User {
-		t.Errorf("lookup(veronica paz) = %+v, want Verónica Paz alone", found)
+	if _, found := ask("veronica ejemplo"); len(found) != 1 || found[0].Address != other.User {
+		t.Errorf("lookup(veronica ejemplo) = %+v, want Verónica Ejemplo alone", found)
 	}
-	if _, found := ask("Verónica Mori"); len(found) != 0 {
-		t.Errorf("lookup(Verónica Mori) = %+v, want none: one word of two is a miss", found)
+	if _, found := ask("Verónica Prueba"); len(found) != 0 {
+		t.Errorf("lookup(Verónica Prueba) = %+v, want none: one word of two is a miss", found)
 	}
 
 	// a number as written by hand finds whoever wears it
-	if _, found := ask("+54 9 261 610-4507"); len(found) != 1 || found[0].Address != saved.User {
+	if _, found := ask("+54 9 11 0000-4507"); len(found) != 1 || found[0].Address != saved.User {
 		t.Errorf("lookup by number = %+v, want the one entry", found)
 	}
 	if _, found := ask("nobody at all"); len(found) != 0 {
@@ -289,5 +410,22 @@ func TestContactsLookupAnswersTheBook(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Errorf("queryless lookup = HTTP %d, want 422", rec.Code)
+	}
+
+	// a profile is asked of WhatsApp, so what can be refused is refused first:
+	// a number in any spelling but digits, a session nobody holds, and a
+	// session that is not connected (this client never dialled)
+	for path, want := range map[string]int{
+		"/profiles/" + own.User + "/" + url.PathEscape("+5491100008202"): http.StatusUnprocessableEntity,
+		"/profiles/5490000000000/5491100008202":                          http.StatusNotFound,
+		"/profiles/" + own.User + "/5491100008202":                       http.StatusServiceUnavailable,
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer ")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Errorf("GET %s = HTTP %d, want %d", path, rec.Code, want)
+		}
 	}
 }

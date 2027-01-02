@@ -12,25 +12,36 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
-// Outbox is how a batch reaches whatsapp-web-webhook. whatsmeow acks a message
-// to WhatsApp before our handler sees it, so a post that fails is a message no
-// one will ever send again: the batch is written to bridge_outbox first, and the
-// handler returns. A lane per session posts its rows oldest first and deletes
-// each one the receiver took or refused for good; anything that may clear on its
-// own is posted again on DELIVERY_BACKOFF. The rows live in the session store,
-// so a restart resumes where the last process stopped.
+// Outbox is contract 1's push, how a batch reaches whatsapp-web-webhook (contract
+// 2's is the stream, posted: push.go). WhatsApp is told a message arrived once the
+// handler is done with it (intake.go), and never sends it again after: so the batch
+// is written to bridge_outbox first, the handler returns, and the post is the outbox's.
+// A lane per session posts its rows oldest first and deletes each one the receiver took
+// or refused for good; anything that may clear on its own is posted again on
+// DELIVERY_BACKOFF. The rows live in the session store, so a restart resumes where the
+// last process stopped.
 //
-// Order is the session's: a lane never posts a row while an older one is owed,
-// so an edit never lands before its original and a receipt never before its
-// message. The webhook upserts on external_id, so a batch posted twice — a
-// timeout the receiver went on to finish — is one batch.
+// One that failed waits out its own backoff while those behind it go on. Whose failure it
+// was, the post before it says: when that one was taken it is the batch's own, and the
+// batch goes on after the others, so one the receiver never takes holds up none; when that
+// one failed too it may be the receiver's, and once a post is taken the batch is back in
+// its place, so what an outage held comes in its order. A row out of its order does no
+// harm: each carries its own timestamps, and OpenBSP keeps a change that comes before its
+// message (an edit, a revoke, a receipt). The webhook upserts on external_id, so a batch
+// posted twice — a timeout the receiver went on to finish — is one batch.
 type Outbox struct {
 	db      *sql.DB
 	openbsp *OpenBSP
 	log     waLog.Logger
 
-	mu    sync.Mutex
-	lanes map[string]chan struct{} // by session address
+	mu     sync.Mutex
+	lanes  map[string]chan struct{} // by session key
+	closed bool
+
+	// Closed by Close: every lane returns at its next look. running counts the
+	// lanes still going.
+	done    chan struct{}
+	running sync.WaitGroup
 }
 
 // DELIVERY_BACKOFF is the wait before post number N+1 of a row, by posts already failed;
@@ -47,17 +58,35 @@ var DELIVERY_BACKOFF = []time.Duration{
 	1 * time.Minute,
 }
 
-// DELIVERY_WINDOW is how long a row is owed: an outage longer than this costs the
-// messages it held, the same 12 hours the dispatch cron gives an outbound row.
-// FAULT_WINDOW is how long a row the receiver keeps answering 500 for is owed. A 500
-// is the webhook throwing — a database blip clears in minutes, a batch it cannot read
-// never does — and the lane behind it waits for as long as it is retried.
+// DELIVERY_WINDOW is how long a row is owed when its session asks no window of its
+// own: an outage longer than this costs the messages it held, the same 12 hours
+// the dispatch cron gives an outbound row; WINDOW_HOURS sets it. WINDOW_MAX is the
+// longest window a session may ask (WINDOW_MAX_HOURS). FAULT_WINDOW is how long a
+// row the receiver keeps answering 500 for is owed. A 500 is the webhook throwing:
+// a database blip clears in minutes, a batch it cannot read never does.
 var (
-	DELIVERY_WINDOW = 12 * time.Hour
+	DELIVERY_WINDOW = DEFAULT_WINDOW_HOURS * time.Hour
+	WINDOW_MAX      = DEFAULT_WINDOW_MAX_HOURS * time.Hour
 	FAULT_WINDOW    = 5 * time.Minute
 )
 
-const webhookPath = "/whatsapp-web-webhook"
+// BATCH_LINES and BATCH_BYTES are the most one batch carries: how many things it says
+// (a message, a name, one reader's receipt for one message: a big group's are what a
+// receiver takes longest over) and what they take as JSON. A receiver works through a
+// batch before it answers, and one it cannot get through in the time a post has fails
+// each time it is posted, then goes whole: what WhatsApp kept over a long outage has no
+// other bound. History's own batches (historyBatchSize) are well under it.
+var (
+	BATCH_LINES = 500
+	BATCH_BYTES = 1 << 20
+)
+
+// Where a row is posted, by what it is: a batch to the webhook, a word (a gap)
+// where every session event goes.
+const (
+	webhookPath       = "/whatsapp-web-webhook"
+	sessionEventsPath = "/whatsapp-web-management/sessions/events"
+)
 
 func NewOutbox(db *sql.DB, openbsp *OpenBSP, log waLog.Logger) *Outbox {
 	return &Outbox{
@@ -65,7 +94,23 @@ func NewOutbox(db *sql.DB, openbsp *OpenBSP, log waLog.Logger) *Outbox {
 		openbsp: openbsp,
 		log:     log,
 		lanes:   make(map[string]chan struct{}),
+		done:    make(chan struct{}),
 	}
+}
+
+// Close stops every lane and returns once each has: a post under way finishes
+// first, and what is still owed stays in bridge_outbox for the next Start. A batch
+// delivered after it is kept, not posted. Without it a lane outlives its outbox,
+// retrying against a store and a receiver that may be gone, and reading the
+// delivery knobs while whoever made the outbox goes on to change them.
+func (o *Outbox) Close() {
+	o.mu.Lock()
+	if !o.closed {
+		o.closed = true
+		close(o.done)
+	}
+	o.mu.Unlock()
+	o.running.Wait()
 }
 
 // Start resumes every lane a previous process left rows in.
@@ -76,56 +121,131 @@ func (o *Outbox) Start(ctx context.Context) error {
 	}
 	defer rows.Close()
 
-	var addresses []string
+	var sessions []string
 	for rows.Next() {
-		var address string
-		if err := rows.Scan(&address); err != nil {
+		var session string
+		if err := rows.Scan(&session); err != nil {
 			return err
 		}
-		addresses = append(addresses, address)
+		sessions = append(sessions, session)
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
 
-	for _, address := range addresses {
-		o.wake(address)
+	for _, session := range sessions {
+		o.wake(session)
 	}
 	return nil
 }
 
-// Deliver queues batch for session's receiver and returns once it is durable. A store
-// that refuses the write gets the batch posted right here instead — on the event loop,
-// with no retry, but still sent.
+// Deliver queues batch for session's receiver and returns once it is durable, the
+// batch stamped with the session it is of. Contract 2's goes to the session's
+// stream, which is pulled or posted from there. Contract 1's is kept in the outbox
+// under the session's key, and its lane is the session's; a store that
+// refuses the write gets the batch posted right here instead, on the event loop
+// with no retry. An error is the batch neither kept nor sent: the message it came
+// from is left for WhatsApp to send again (intake.go).
+//
+// One that says more than a batch carries is queued as several (parts), all of them or
+// none: what is left to be delivered again is never half kept.
 func (o *Outbox) Deliver(session *Session, batch WebhookBatch) error {
-	payload, err := json.Marshal(batch)
+	key := session.key().String()
+	batch.Session = key
+	parts, err := batch.parts()
 	if err != nil {
 		return err
 	}
 
-	if _, err := o.db.Exec(`
-		insert into bridge_outbox (address, webhook_url, payload, queued_at)
-		values ($1, $2, $3, $4)`,
-		session.Address, session.WebhookURL, string(payload), time.Now().UnixMilli(),
-	); err != nil {
-		o.log.Errorf("Queue batch for %s failed, posting it now: %v", session.Address, err)
-		return session.receiver.postJSON(webhookPath, payload)
+	how := session.delivery()
+	if stream, ok := how.receiver.(*Stream); ok {
+		return stream.Append(key, itemBatch, parts...)
 	}
 
-	o.wake(session.Address)
+	if err := o.queue(key, how.base, parts); err != nil {
+		o.log.Errorf("Queue batch for %s failed, posting it now: %v", key, err)
+		for _, part := range parts {
+			if err := o.openbsp.at(how.base).postJSON(webhookPath, part); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	o.wake(key)
 	return nil
 }
 
-// wake tells address's lane there is a row, starting the lane if it has none. The
+func (o *Outbox) queue(session, webhookURL string, parts [][]byte) error {
+	tx, err := o.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, part := range parts {
+		if _, err := tx.Exec(`
+			insert into bridge_outbox (address, webhook_url, payload, queued_at)
+			values ($1, $2, $3, $4)`,
+			session, webhookURL, string(part), time.Now().UnixMilli()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// parts is b as JSON: whole, or when it says more than a batch carries (BATCH_LINES,
+// BATCH_BYTES) as several, each half before the other, in the order a batch is read: a
+// message is never behind what acts on it. A line too large by itself is one of its own.
+func (b WebhookBatch) parts() ([][]byte, error) {
+	lines := b.lines()
+	if lines <= BATCH_LINES {
+		whole, err := json.Marshal(b)
+		if err != nil || len(whole) <= BATCH_BYTES || lines <= 1 {
+			return [][]byte{whole}, err
+		}
+	}
+	first, err := b.take(lines / 2).parts()
+	if err != nil {
+		return nil, err
+	}
+	rest, err := b.parts()
+	return append(first, rest...), err
+}
+
+// QueueWord queues a word that must reach the receiver at webhookURL as surely as the
+// batches of the session key names do (a gap): posted where every session event goes,
+// retried, and owed for the session's window like a batch.
+func (o *Outbox) QueueWord(key, webhookURL string, word SessionEvent) error {
+	payload, err := json.Marshal(word)
+	if err != nil {
+		return err
+	}
+	if _, err := o.db.Exec(`
+		insert into bridge_outbox (address, webhook_url, kind, payload, queued_at)
+		values ($1, $2, $3, $4, $5)`,
+		key, webhookURL, itemEvent, string(payload), time.Now().UnixMilli(),
+	); err != nil {
+		return err
+	}
+	o.wake(key)
+	return nil
+}
+
+// wake tells session's lane there is a row, starting the lane if it has none. The
 // signal is a one-slot buffer: a lane busy posting finds it on its next look, and
-// any number of wakes meanwhile are the one look.
-func (o *Outbox) wake(address string) {
+// any number of wakes meanwhile are the one look. A closed outbox starts none.
+func (o *Outbox) wake(session string) {
 	o.mu.Lock()
-	lane, ok := o.lanes[address]
+	if o.closed {
+		o.mu.Unlock()
+		return
+	}
+	lane, ok := o.lanes[session]
 	if !ok {
 		lane = make(chan struct{}, 1)
-		o.lanes[address] = lane
-		go o.drain(address, lane)
+		o.lanes[session] = lane
+		o.running.Add(1)
+		go o.drain(session, lane)
 	}
 	o.mu.Unlock()
 
@@ -138,31 +258,166 @@ func (o *Outbox) wake(address string) {
 type outboxRow struct {
 	id         int64
 	webhookURL string
+	kind       string
 	payload    []byte
 	queuedAt   time.Time
 }
 
-// head is address's oldest row, or nil when the lane owes nothing.
-func (o *Outbox) head(address string) (*outboxRow, error) {
+// path is where the row is posted under its receiver.
+func (r *outboxRow) path() string {
+	if r.kind == itemEvent {
+		return sessionEventsPath
+	}
+	return webhookPath
+}
+
+// retry is what a lane knows of a row it could not post yet. It lives in the lane:
+// a restart posts every owed row again at once, which a receiver that upserts takes.
+type retry struct {
+	failed     int
+	next       time.Time // zero once it is back in its place
+	own        bool      // the post before its last one was taken: the failure is the batch's
+	faultSince time.Time
+}
+
+// due is the row session's lane posts next: the oldest that never failed or is back in its
+// place, and with none left the one whose retry has been due the longest. When the last
+// post failed, those that never did go before those back in their place, which may be many
+// that are never taken: they are back each time another is. It is nil with how long until
+// the soonest retry when all of them wait (negative when the lane owes nothing).
+func (o *Outbox) due(session string, retries map[int64]*retry, failed bool) (*outboxRow, time.Duration, error) {
+	rows, err := o.db.Query(`select id from bridge_outbox where address = $1 order by id`, session)
+	if err != nil {
+		return nil, 0, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	owed := make(map[int64]bool, len(ids))
+	pick, retried := int64(-1), int64(-1)
+	for _, id := range ids {
+		owed[id] = true
+		if r := retries[id]; r == nil || r.next.IsZero() {
+			if pick < 0 || failed && r == nil && retries[pick] != nil {
+				pick = id
+			}
+		} else if retried < 0 || r.next.Before(retries[retried].next) {
+			retried = id
+		}
+	}
+	soonest := time.Duration(-1)
+	if pick < 0 && retried >= 0 {
+		if soonest = time.Until(retries[retried].next); soonest <= 0 {
+			pick = retried
+		}
+	}
+	for id := range retries {
+		if !owed[id] {
+			delete(retries, id)
+		}
+	}
+	if pick < 0 {
+		return nil, soonest, nil
+	}
+
 	var (
-		row      outboxRow
+		row      = outboxRow{id: pick}
 		payload  string
 		queuedAt int64
 	)
-	err := o.db.QueryRow(`
-		select id, webhook_url, payload, queued_at from bridge_outbox
-		where address = $1 order by id limit 1`,
-		address,
-	).Scan(&row.id, &row.webhookURL, &payload, &queuedAt)
+	err = o.db.QueryRow(`
+		select webhook_url, kind, payload, queued_at from bridge_outbox where id = $1`,
+		pick,
+	).Scan(&row.webhookURL, &row.kind, &payload, &queuedAt)
 	if err == sql.ErrNoRows {
-		return nil, nil
+		return o.due(session, retries, failed)
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	row.payload = []byte(payload)
 	row.queuedAt = time.UnixMilli(queuedAt)
-	return &row, nil
+	return &row, 0, nil
+}
+
+// expire drops session's rows queued before cutoff and queues, in the same
+// transaction, the gap each receiver they were owed to is owed in their place: a
+// drop is never silent, and the gap is posted, retried, and given its own window,
+// as the rows were. A session paired again to another receiver owes each its own.
+func (o *Outbox) expire(session string, terms owedTerms, cutoff time.Time) error {
+	ctx := context.Background()
+	tx, err := o.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `
+		select id, webhook_url, kind, payload, queued_at from bridge_outbox
+		where address = $1 and queued_at < $2 order by id`, session, cutoff.UnixMilli())
+	if err != nil {
+		return err
+	}
+	var (
+		receivers []string
+		lost      = map[string]*loss{}
+		last      int64
+	)
+	for rows.Next() {
+		var (
+			url, kind, payload string
+			queuedAt           int64
+		)
+		if err := rows.Scan(&last, &url, &kind, &payload, &queuedAt); err != nil {
+			rows.Close()
+			return err
+		}
+		if lost[url] == nil {
+			lost[url] = &loss{}
+			receivers = append(receivers, url)
+		}
+		lost[url].add(kind, []byte(payload), time.UnixMilli(queuedAt))
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if last == 0 {
+		return nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		delete from bridge_outbox where address = $1 and queued_at < $2 and id <= $3`,
+		session, cutoff.UnixMilli(), last); err != nil {
+		return err
+	}
+	for _, url := range receivers {
+		if !lost[url].reported(terms.mapped) {
+			continue
+		}
+		gap, err := json.Marshal(keyWord(session, terms.agentID, "gap", lost[url].extra(gapWindow)))
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			insert into bridge_outbox (address, webhook_url, kind, payload, queued_at)
+			values ($1, $2, $3, $4, $5)`,
+			session, url, itemEvent, string(gap), time.Now().UnixMilli()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (o *Outbox) remove(id int64) error {
@@ -170,66 +425,120 @@ func (o *Outbox) remove(id int64) error {
 	return err
 }
 
-// drain is address's lane: post the head, settle it, repeat; sleep when there is none.
-func (o *Outbox) drain(address string, lane <-chan struct{}) {
-	failed := 0
-	var faultSince time.Time
+// drain is session's lane: post the row due next and settle it, repeat; with none
+// due, wait for a wake or the soonest retry. It returns once the outbox closes.
+func (o *Outbox) drain(session string, lane <-chan struct{}) {
+	defer o.running.Done()
+	retries := make(map[int64]*retry)
+	failed, readFailed := false, 0 // the last post, and the reads in a row
 
 	for {
-		row, err := o.head(address)
+		select {
+		case <-o.done:
+			return
+		default:
+		}
+		row, wait, err := o.due(session, retries, failed)
 		if err != nil {
-			o.log.Errorf("Read outbox for %s failed: %v", address, err)
-			time.Sleep(deliveryWait(failed))
-			failed++
+			o.log.Errorf("Read outbox for %s failed: %v", session, err)
+			if !awaitWake(o.done, nil, deliveryWait(readFailed)) {
+				return
+			}
+			readFailed++
 			continue
 		}
+		readFailed = 0
 		if row == nil {
-			<-lane
+			if !awaitWake(o.done, lane, wait) {
+				return
+			}
 			continue
 		}
 
-		err = o.openbsp.at(row.webhookURL).postJSON(webhookPath, row.payload)
-		settled := true
-		switch deliveryVerdict(err) {
+		r := retries[row.id]
+		if r == nil {
+			r = &retry{}
+		}
+
+		err = o.openbsp.at(row.webhookURL).postJSON(row.path(), row.payload)
+		settled, verdict := true, deliveryVerdict(err)
+		r.own = !failed
+		failed = verdict == faulted || verdict == unreachable
+		if !failed { // the receiver is there
+			for _, held := range retries {
+				if !held.own {
+					held.next = time.Time{}
+				}
+			}
+		}
+		switch verdict {
 		case delivered:
 		case refused:
-			o.log.Errorf("Receiver refused batch %d for %s, dropping it: %v", row.id, address, err)
+			o.log.Errorf("Receiver refused batch %d for %s, dropping it: %v", row.id, session, err)
 		case faulted:
-			if faultSince.IsZero() {
-				faultSince = time.Now()
+			if r.faultSince.IsZero() {
+				r.faultSince = time.Now()
 			}
-			if time.Since(faultSince) < FAULT_WINDOW {
+			if time.Since(r.faultSince) < FAULT_WINDOW {
 				settled = false
 			} else {
 				o.log.Errorf("Receiver kept failing batch %d for %s since %s, dropping it: %v",
-					row.id, address, faultSince.Format(time.RFC3339), err)
+					row.id, session, r.faultSince.Format(time.RFC3339), err)
 			}
 		case unreachable:
-			if time.Since(row.queuedAt) < DELIVERY_WINDOW {
+			terms, termsErr := termsOf(context.Background(), o.db, session)
+			if termsErr != nil || time.Since(row.queuedAt) < terms.window {
 				settled = false
-			} else {
-				o.log.Errorf("Batch %d for %s went undelivered since %s, dropping it: %v",
-					row.id, address, row.queuedAt.Format(time.RFC3339), err)
+				break
 			}
-		}
-
-		if !settled {
-			wait := deliveryWait(failed)
-			failed++
-			o.log.Warnf("Post batch %d for %s failed (attempt %d), retrying in %s: %v",
-				row.id, address, failed, wait, err)
-			time.Sleep(wait)
+			// Past the session's window: every row of it as old goes now, and
+			// the receiver is owed a gap that says so, as surely as the rows were.
+			if err := o.expire(session, terms, time.Now().Add(-terms.window)); err != nil {
+				o.log.Errorf("Drop batches of %s past their window failed: %v", session, err)
+				settled = false
+				break
+			}
+			o.log.Errorf("Batch %d for %s went undelivered since %s, dropped it and every one as old: %v",
+				row.id, session, row.queuedAt.Format(time.RFC3339), err)
+			delete(retries, row.id)
 			continue
 		}
 
+		if !settled {
+			wait := deliveryWait(r.failed)
+			r.failed++
+			r.next = time.Now().Add(wait)
+			retries[row.id] = r
+			o.log.Warnf("Post batch %d for %s failed (attempt %d), retrying in %s: %v",
+				row.id, session, r.failed, wait, err)
+			continue
+		}
+
+		delete(retries, row.id)
 		if err := o.remove(row.id); err != nil {
 			// Posted again on the next look; the receiver upserts, so twice is once.
-			o.log.Errorf("Remove batch %d for %s failed: %v", row.id, address, err)
-			time.Sleep(deliveryWait(failed))
+			o.log.Errorf("Remove batch %d for %s failed: %v", row.id, session, err)
+			retries[row.id] = &retry{failed: 1, next: time.Now().Add(deliveryWait(0)), own: true}
 		}
-		failed = 0
-		faultSince = time.Time{}
 	}
+}
+
+// awaitWake returns on a wake, or once wait is over; a negative wait is a wake alone.
+// It answers false when done closes first.
+func awaitWake(done, lane <-chan struct{}, wait time.Duration) bool {
+	var over <-chan time.Time
+	if wait >= 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		over = timer.C
+	}
+	select {
+	case <-done:
+		return false
+	case <-lane:
+	case <-over:
+	}
+	return true
 }
 
 func deliveryWait(failed int) time.Duration {
@@ -245,10 +554,13 @@ const (
 	// The receiver threw on it: a blip, or a batch it will never take.
 	faulted
 	// The batch never reached a receiver able to answer: the network, a timeout, a
-	// gateway with nothing behind it, a rate limit.
+	// gateway with nothing behind it, a rate limit, a host that stopped the receiver
+	// (Supabase answers 546 for a function past its CPU or its memory).
 	unreachable
 )
 
+// deliveryVerdict is what a post's answer says of its batch. Only a 4xx is about the
+// content. Every 5xx means later, whatever its number.
 func deliveryVerdict(err error) verdict {
 	if err == nil {
 		return delivered
@@ -257,12 +569,12 @@ func deliveryVerdict(err error) verdict {
 	if !errors.As(err, &response) {
 		return unreachable
 	}
-	switch response.Status {
-	case http.StatusRequestTimeout, http.StatusTooManyRequests,
-		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return unreachable
-	case http.StatusInternalServerError:
+	switch status := response.Status; {
+	case status == http.StatusInternalServerError:
 		return faulted
+	case status > http.StatusInternalServerError,
+		status == http.StatusRequestTimeout, status == http.StatusTooManyRequests:
+		return unreachable
 	}
 	return refused
 }

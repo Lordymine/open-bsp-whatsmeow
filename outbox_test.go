@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -67,15 +70,18 @@ func testOutbox(t *testing.T) (*Outbox, *Store) {
 		t.Fatalf("OpenStore: %v", err)
 	}
 	t.Cleanup(func() { st.DB.Close() })
-	return NewOutbox(st.DB, NewOpenBSP(&Config{BridgeToken: "t"}), waLog.Noop), st
+	o := NewOutbox(st.DB, NewOpenBSP(&Config{BridgeToken: "t"}), waLog.Noop)
+	t.Cleanup(o.Close) // before the knobs are put back and the store closes
+	return o, st
 }
 
 func sessionFor(o *Outbox, r *scriptedReceiver) *Session {
-	return &Session{
-		Address:    "5491100000000",
-		WebhookURL: r.server.URL,
-		receiver:   o.openbsp.at(r.server.URL),
-	}
+	return &Session{Address: "5491100000000", how: contract1(o.openbsp, r.server.URL)}
+}
+
+// contract1 is contract 1's push to the receiver at url.
+func contract1(openbsp *OpenBSP, url string) delivery {
+	return delivery{receiver: openbsp.at(url), base: url}
 }
 
 func batchOf(id string) WebhookBatch {
@@ -115,11 +121,13 @@ func assertPosts(t *testing.T, got []string, want ...string) {
 	}
 }
 
-// A session's batches arrive in the order they happened, and a batch the receiver
-// could not take yet holds the ones behind it rather than being overtaken.
-func TestOutboxDeliversInOrderThroughOutages(t *testing.T) {
+// A batch the receiver could not take yet waits out its own backoff, and the ones
+// behind it go on meanwhile.
+func TestOutboxDeliversPastABatchItCannotPostYet(t *testing.T) {
 	o, st := testOutbox(t)
-	r := newScriptedReceiver(t, http.StatusServiceUnavailable, http.StatusGatewayTimeout)
+	DELIVERY_BACKOFF = []time.Duration{50 * time.Millisecond}
+	r := newScriptedReceiver(t)
+	r.always = map[string]int{"a": http.StatusServiceUnavailable}
 	session := sessionFor(o, r)
 
 	for _, id := range []string{"a", "b", "c"} {
@@ -128,7 +136,109 @@ func TestOutboxDeliversInOrderThroughOutages(t *testing.T) {
 		}
 	}
 
-	assertPosts(t, waitFor(t, st, r, 5), "a", "a", "a", "b", "c")
+	deadline := time.Now().Add(5 * time.Second)
+	for len(r.received()) < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	assertPosts(t, r.received()[:3], "a", "b", "c")
+
+	r.mu.Lock()
+	delete(r.always, "a")
+	r.mu.Unlock()
+
+	got := waitFor(t, st, r, 4)
+	if got[len(got)-1] != "a" {
+		t.Fatalf("posts = %v, want a delivered last, once the receiver takes it", got)
+	}
+}
+
+// Once a receiver that was out takes a batch, the ones that failed meanwhile come at once,
+// oldest first, before the ones that came after. Catches the newest messages of an outage
+// read before the ones they follow, and the held ones shuffled by what is left of each
+// one's wait.
+func TestWhatAnOutageHeldComesInItsOrder(t *testing.T) {
+	o, st := testOutbox(t)
+	DELIVERY_BACKOFF = []time.Duration{0, time.Hour} // each is posted twice, and then waits
+	r := newScriptedReceiver(t)
+	r.always = map[string]int{"1": 503, "2": 503, "3": 503, "4": 503, "5": 503}
+	session := sessionFor(o, r)
+	deliver := func(ids ...string) {
+		t.Helper()
+		for _, id := range ids {
+			if err := o.Deliver(session, batchOf(id)); err != nil {
+				t.Fatalf("Deliver %s: %v", id, err)
+			}
+		}
+	}
+
+	deliver("1", "2", "3", "4", "5")
+	for deadline := time.Now().Add(30 * time.Second); len(r.received()) < 10; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("posts = %v, want each of the five twice", r.received())
+		}
+	}
+	r.mu.Lock()
+	r.always = nil
+	r.mu.Unlock()
+	deliver("6", "7", "8")
+
+	// 6 is what finds the receiver back
+	assertPosts(t, waitFor(t, st, r, 18)[10:], "6", "1", "2", "3", "4", "5", "7", "8")
+}
+
+// Batches the receiver never takes, each due again as soon as it failed, hold up no other:
+// neither one that has not been posted yet nor one that failed once. Catches a few of them
+// that take turns at the lane, as three that time out do, until the window drops the rest.
+func TestBatchesNeverTakenLetTheOthersThrough(t *testing.T) {
+	o, st := testOutbox(t)
+	DELIVERY_BACKOFF = []time.Duration{0}
+	r := newScriptedReceiver(t, http.StatusServiceUnavailable) // the first of the others, once
+	r.always = map[string]int{"never1": 546, "never2": 546, "never3": 546}
+	session := sessionFor(o, r)
+
+	for _, id := range []string{"never1", "never2", "never3", "once", "b", "c", "d"} {
+		if err := o.Deliver(session, batchOf(id)); err != nil {
+			t.Fatalf("Deliver %s: %v", id, err)
+		}
+	}
+
+	owed := 7
+	for deadline := time.Now().Add(5 * time.Second); owed > 3 && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if err := st.DB.QueryRow(`select count(*) from bridge_outbox`).Scan(&owed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if owed != 3 {
+		t.Errorf("%d batches are owed still, want the 3 the receiver never takes", owed)
+	}
+}
+
+// However many batches are never taken, once each has failed a new one waits for one of
+// their posts at most, and not for one of each: they are back in their place every time
+// another is taken, and after a post that failed one that never did goes first. Catches
+// messages hours late behind dozens of batches that time out, each for its 30 seconds.
+func TestANewBatchWaitsForOneOfThoseNeverTakenAtMost(t *testing.T) {
+	o, st := testOutbox(t)
+	DELIVERY_BACKOFF = []time.Duration{time.Hour}
+	r := newScriptedReceiver(t)
+	r.always = map[string]int{"n1": 546, "n2": 546, "n3": 546, "n4": 546, "n5": 546}
+	session := sessionFor(o, r)
+	o.Close() // it keeps what follows, and the next one posts it
+	for _, id := range []string{"n1", "n2", "n3", "n4", "n5", "a", "b", "c", "d"} {
+		if err := o.Deliver(session, batchOf(id)); err != nil {
+			t.Fatalf("Deliver %s: %v", id, err)
+		}
+	}
+
+	next := NewOutbox(st.DB, o.openbsp, waLog.Noop)
+	t.Cleanup(next.Close)
+	if err := next.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	want := []string{"n1", "n2", "n3", "n4", "n5", "a", "n2", "b", "n3", "c", "n4", "d", "n5"}
+	for deadline := time.Now().Add(5 * time.Second); len(r.received()) < len(want) && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+	}
+	assertPosts(t, r.received(), want...)
 }
 
 // A refusal is the receiver's last word on that batch: it is dropped, and the lane
@@ -144,8 +254,8 @@ func TestOutboxDropsWhatTheReceiverRefuses(t *testing.T) {
 	assertPosts(t, waitFor(t, st, r, 2), "capped", "next")
 }
 
-// A 500 is retried while it may be a blip; one that outlasts FAULT_WINDOW is a batch
-// the receiver will never take, and the lane behind it must not wait forever.
+// A 500 is retried while it may be a blip, without holding the batches behind it; one
+// that outlasts FAULT_WINDOW is a batch the receiver will never take, and is dropped.
 func TestOutboxGivesUpOnAPersistentFault(t *testing.T) {
 	o, st := testOutbox(t)
 	FAULT_WINDOW = 20 * time.Millisecond
@@ -157,14 +267,135 @@ func TestOutboxGivesUpOnAPersistentFault(t *testing.T) {
 	_ = o.Deliver(session, batchOf("poison"))
 	_ = o.Deliver(session, batchOf("next"))
 
-	got := waitFor(t, st, r, 2)
-	if got[len(got)-1] != "next" {
-		t.Fatalf("posts = %v, want the poison batch dropped and then next", got)
+	got := waitFor(t, st, r, 3)
+	if got[0] != "poison" || got[1] != "next" {
+		t.Fatalf("posts = %v, want next posted right after poison first failed", got)
 	}
-	for _, id := range got[:len(got)-1] {
+	for _, id := range got[2:] {
 		if id != "poison" {
-			t.Fatalf("posts = %v, want only poison retries before next", got)
+			t.Fatalf("posts = %v, want only poison retries after next", got)
 		}
+	}
+}
+
+// What WhatsApp kept over a long outage goes in batches a receiver gets through, in the
+// order a batch is read, and one it never takes costs what it carries and nothing else.
+// Catches the whole queue in one batch: too much for the time a post has, it failed
+// each time it was posted, and five minutes of 500 lost all the outage.
+func TestALongQueueIsSeveralBatches(t *testing.T) {
+	lines, fault, backoff := BATCH_LINES, FAULT_WINDOW, DELIVERY_BACKOFF
+	t.Cleanup(func() { BATCH_LINES, FAULT_WINDOW, DELIVERY_BACKOFF = lines, fault, backoff })
+	BATCH_LINES, FAULT_WINDOW, DELIVERY_BACKOFF = 5, 20*time.Millisecond, []time.Duration{5 * time.Millisecond}
+
+	m, session := pullHarness(t)
+	var (
+		mu    sync.Mutex
+		taken []string
+	)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch WebhookBatch
+		_ = json.NewDecoder(r.Body).Decode(&batch)
+		if batch.lines() > 5 || batch.Session == "" || batch.OrganizationAddress != session.Address {
+			t.Errorf("posted %d lines of %q, session %q", batch.lines(), batch.OrganizationAddress, batch.Session)
+		}
+		var said []string
+		for _, contact := range batch.Contacts {
+			said = append(said, "name "+contact.Address)
+		}
+		for _, message := range batch.Messages {
+			if message.ExternalID == "m7" {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			said = append(said, message.ExternalID)
+		}
+		for _, status := range batch.Statuses {
+			said = append(said, "read "+status.ExternalID)
+		}
+		mu.Lock()
+		taken = append(taken, said...)
+		mu.Unlock()
+	}))
+	t.Cleanup(receiver.Close)
+	session.deliverBy(contract1(m.openbsp, receiver.URL))
+
+	session.beginDrain()
+	want := []string{"name ana"}
+	for i := range 12 {
+		id := fmt.Sprintf("m%d", i)
+		batch := batchOf(id)
+		if i == 0 {
+			batch.Contacts = []WebhookContact{{Address: "ana"}}
+		}
+		if err := m.deliver(session, batch); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.deliver(session, WebhookBatch{OrganizationAddress: session.Address, Statuses: []WebhookStatus{{ExternalID: id}}}); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, id)
+	}
+	for i := range 12 {
+		want = append(want, fmt.Sprintf("read m%d", i))
+	}
+	if err := m.flushOffline(session); err != nil {
+		t.Fatal(err)
+	}
+
+	owed := 1
+	for deadline := time.Now().Add(5 * time.Second); owed > 0 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if err := m.store.DB.QueryRow(`select count(*) from bridge_outbox`).Scan(&owed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var lost []string
+	at := 0
+	for _, line := range want {
+		if at < len(taken) && taken[at] == line {
+			at++
+			continue
+		}
+		lost = append(lost, line)
+	}
+	if owed != 0 || at != len(taken) || len(lost) == 0 || len(lost) > 5 || !slices.Contains(lost, "m7") {
+		t.Errorf("the receiver took %v and is owed %d; lost %v, want the one batch of m7 and the rest in order", taken, owed, lost)
+	}
+}
+
+// A batch is bounded in bytes too, whoever reads it, and a line larger than that by
+// itself goes alone. Catches a halving that never ends, or that drops a line.
+func TestABatchOfLongMessagesIsSeveral(t *testing.T) {
+	most := BATCH_BYTES
+	t.Cleanup(func() { BATCH_BYTES = most })
+	BATCH_BYTES = 10_000
+
+	m, session := pullHarness(t)
+	whole := WebhookBatch{OrganizationAddress: session.Address, History: true, Request: "r1"}
+	for i, size := range []int{3000, 3000, 3000, 3000, 30_000, 3000, 10} {
+		whole.Messages = append(whole.Messages, WebhookMessage{ExternalID: fmt.Sprint(i),
+			Content: MessageContent{Version: "1", Type: "text", Text: strings.Repeat("a", size)}})
+	}
+	if err := m.outbox.Deliver(session, whole); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	items := readStream(t, m.stream, session.key().String(), "", 0)
+	for _, item := range items {
+		var batch WebhookBatch
+		if err := json.Unmarshal(item.Body, &batch); err != nil || !batch.History || batch.Request != "r1" {
+			t.Errorf("a batch lost what it is of: %.120s (%v)", item.Body, err)
+		}
+		if len(item.Body) > 10_000 && len(batch.Messages) > 1 {
+			t.Errorf("%d messages in a batch of %d bytes", len(batch.Messages), len(item.Body))
+		}
+		for _, message := range batch.Messages {
+			ids = append(ids, message.ExternalID)
+		}
+	}
+	if got := strings.Join(ids, ""); got != "0123456" || len(items) == len(ids) {
+		t.Errorf("%d batches carry %q, want all seven in order, the short ones together", len(items), got)
 	}
 }
 
@@ -178,17 +409,53 @@ func TestOutboxResumesAfterRestart(t *testing.T) {
 	if _, err := st.DB.Exec(`
 		insert into bridge_outbox (address, webhook_url, payload, queued_at)
 		values ($1, $2, $3, $4)`,
-		session.Address, session.WebhookURL, string(payload), time.Now().UnixMilli(),
+		session.Address, r.server.URL, string(payload), time.Now().UnixMilli(),
 	); err != nil {
 		t.Fatalf("seed outbox: %v", err)
 	}
 
 	restarted := NewOutbox(st.DB, o.openbsp, waLog.Noop)
+	t.Cleanup(restarted.Close)
 	if err := restarted.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
 	assertPosts(t, waitFor(t, st, r, 1), "left-behind")
+}
+
+// A lane retrying a batch its receiver cannot take stops when its outbox closes,
+// and the batch stays owed, as does one delivered after. A lane that never stopped
+// outlived the test that started it, retrying against a closed store and receiver
+// and reading DELIVERY_BACKOFF and DELIVERY_WINDOW while later tests set them,
+// which -race reported as a data race.
+func TestAClosedOutboxStopsItsLanes(t *testing.T) {
+	o, st := testOutbox(t)
+	r := newScriptedReceiver(t)
+	r.always = map[string]int{"held": http.StatusServiceUnavailable}
+	session := sessionFor(o, r)
+	_ = o.Deliver(session, batchOf("held"))
+	for deadline := time.Now().Add(5 * time.Second); len(r.received()) < 2; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the lane never retried: %v", r.received())
+		}
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		o.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return: a lane is still running")
+	}
+
+	_ = o.Deliver(session, batchOf("after"))
+	var owed int
+	if err := st.DB.QueryRow(`select count(*) from bridge_outbox`).Scan(&owed); err != nil || owed != 2 {
+		t.Errorf("after Close the outbox owes %d batch(es) (%v), want the held one and the one delivered after", owed, err)
+	}
 }
 
 func TestDeliveryVerdict(t *testing.T) {
@@ -204,6 +471,8 @@ func TestDeliveryVerdict(t *testing.T) {
 		{&ResponseError{Status: http.StatusBadGateway}, unreachable},
 		{&ResponseError{Status: http.StatusServiceUnavailable}, unreachable},
 		{&ResponseError{Status: http.StatusGatewayTimeout}, unreachable},
+		{&ResponseError{Status: 546}, unreachable}, // a Supabase function past its CPU
+		{&ResponseError{Status: http.StatusNotImplemented}, unreachable},
 		{&ResponseError{Status: http.StatusInternalServerError}, faulted},
 		{&ResponseError{Status: http.StatusBadRequest}, refused},
 		{&ResponseError{Status: http.StatusUnauthorized}, refused},
