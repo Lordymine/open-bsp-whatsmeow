@@ -22,9 +22,10 @@ type waWire interface {
 	Download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
 	Logout(ctx context.Context) error // a session's, or of a device none holds (unlink)
 
-	// the account's groups, read whole (groups.go), and the writes on a group
-	// (chatlist.go)
+	// the account's groups, read whole (groups.go), and a group's invite link and the
+	// writes on it (chatlist.go)
 	GetJoinedGroups(ctx context.Context) ([]*types.GroupInfo, error)
+	GetGroupInviteLink(ctx context.Context, jid types.JID, reset bool) (string, error)
 	CreateGroup(ctx context.Context, req whatsmeow.ReqCreateGroup) (*types.GroupInfo, error)
 	SetGroupName(ctx context.Context, jid types.JID, name string) error
 	LeaveGroup(ctx context.Context, jid types.JID) error

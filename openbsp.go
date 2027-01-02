@@ -147,8 +147,8 @@ type WebhookTyping struct {
 //
 // Call is a call in the chat: started (a group call), answered on another of
 // the account's devices, ended, missed or rejected, its kind and, once ended,
-// its length. View is how the account's
-// own app shows the chat, changed on the phone; nobody else in it sees that.
+// its length. View is how the account's own app shows the chat, changed on the
+// phone; nobody else in it sees that.
 //
 // Timestamp is when the change happened. Muted and Archived are the chat's
 // marks then, as on a message, on every line but the one that archives or

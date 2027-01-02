@@ -839,8 +839,9 @@ it (canonical digits; absent when WhatsApp itself did, and on the account's own
 - `pinned`: a message pinned for everyone in the chat (`false`, unpinned),
   `message` its external id, `until` when the pin lapses, `by` who pinned it.
 - `call: {state, kind, seconds}`: a call offered to the account is one line
-  when it is over, `ended` (seconds from its answer), `missed` or `rejected`;
-  a group call is `started` when it is offered.
+  when it is over, `ended` (seconds from its answer), `missed` or `rejected`,
+  or when another of the account's devices takes it, `answered`: WhatsApp says
+  nothing more of that one here. A group call is `started` when it is offered.
 - `view`, how the account's own app shows the chat, from app state:
   `archived`, `muted` (`until`, RFC 3339, unless it is for always), `pinned`,
   `read`, `cleared`, `deleted`, `blocked` (in the contact's direct chat),

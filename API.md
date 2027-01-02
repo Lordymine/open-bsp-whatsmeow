@@ -12,7 +12,10 @@ consumer that does not ask for contract 2 ([Contract 1](#contract-1)).
 This copy is contract 2.2. What 2.1 adds to 2.0, which open-bsp-whatsmeow v0.4.0
 serves, is listed in [Since 2.0](#since-20), and what 2.2 adds to 2.1 in
 [Since 2.1](#since-21). From v0.7.6 on open-bsp-whatsmeow also serves one thing of
-contract 2.5: who may send in a group, `announce` ([Items](#items)).
+contract 2.5: who may send in a group, `announce` ([Items](#items)). From v0.7.7 on it
+serves two things of its own: a group's invite link, `chats.invite_link`
+([Rooms](#rooms)), and `answered`, the `state` of a call that another of the account's
+devices took.
 
 ## Principles
 
@@ -110,12 +113,12 @@ The two declarations, open-bsp-whatsmeow's:
 {
   "contract": "2.2",
   "platform": "whatsapp",
-  "bridge": "open-bsp-whatsmeow/0.7.6",
+  "bridge": "open-bsp-whatsmeow/0.7.7",
   "delivery": ["push", "pull"],
   "pairing": {"methods": ["qr", "phone"], "steps": []},
   "window": {"default_hours": 12, "max_hours": 168},
   "filter": {"watch_only": ["broadcast", "min_members"]},
-  "chats": {"list": "seen", "join": [], "create": ["group", "channel"], "picture": true},
+  "chats": {"list": "seen", "join": [], "create": ["group", "channel"], "picture": true, "invite_link": true},
   "history": {"at_pairing": true, "read": null, "request": "before_message"},
   "members": {"roles": ["creator", "admin", "member"], "joined_at": false, "invited_by": false, "paged": false},
   "people": {"kinds": ["phone", "lid"], "about": true, "picture_visibility": false},
@@ -165,6 +168,7 @@ open-bsp-gotd's:
 | `chats.join` | none | by invite link or `@handle` | |
 | `chats.create` | not declared at 2.1; `group`, `channel` | `group`, `channel` | What `POST …/chats` makes ([Making a channel](#making-a-channel)) |
 | `chats.picture` | not declared at 2.1; yes | yes | `GET …/chats/{chat}/picture` ([Chats](#chats)) |
+| `chats.invite_link` | yes, from v0.7.7 | not declared | `GET …/chats/{chat}/invite_link`, and the link of a group just made ([Rooms](#rooms)) |
 | `filter.followed_channels` | not declared | `watched` | A channel the account follows and does not run is delivered only when the rule's `watch` names it, whatever the mode and with no rule too ([How a rule judges](#how-a-rule-judges)). On WhatsApp the bridge drops what comes of it, and nothing of it is ever delivered |
 | `history.read` | none | `page`: synchronous pages | WhatsApp history lives on the phone |
 | `history.request` | `before_message`: through the phone, best effort | `since`: from the server, complete | |
@@ -1194,6 +1198,14 @@ Writes on chats, where the platform allows:
 | `DELETE /sessions/{session}/chats/{chat}` | | Leave |
 | `POST /sessions/{session}/chats/{chat}/members` | `{members}` | Add |
 | `DELETE /sessions/{session}/chats/{chat}/members` | `{members}` | Remove |
+
+And one read, `GET /sessions/{session}/chats/{chat}/invite_link` (`chats.invite_link`):
+`{"invite_link": "https://chat.whatsapp.com/…"}`, the link the group has, by which whoever
+holds it joins, or asks to where an admin lets people in. Reading it changes nothing.
+WhatsApp says it to an admin, and in some groups to any member; where it does not, `403`. A
+consumer that means to share only what the account runs reads the chat's `admin` first. A
+group just made is answered with its own, `invite_link`; absent, WhatsApp did not say it in
+time: the group is made all the same, and the link is read here.
 
 #### Seats
 

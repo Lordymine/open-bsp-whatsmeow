@@ -35,6 +35,10 @@ const (
 	CHATS_PAGE_MAX = 200
 )
 
+// MADE_LINK_WAIT is how long a group just made waits for its invite link: the group
+// exists, and its answer is worth more than the link.
+const MADE_LINK_WAIT = 5 * time.Second
+
 // chatRoutes registers the chats on the session's routes.
 func (s *Server) chatRoutes(session *http.ServeMux) {
 	session.HandleFunc("GET /sessions/{session}/chats", s.auth2(s.handleChatList))
@@ -42,6 +46,7 @@ func (s *Server) chatRoutes(session *http.ServeMux) {
 	session.HandleFunc("POST /sessions/{session}/chats/join", s.auth2(s.handleChatJoin))
 	session.HandleFunc("GET /sessions/{session}/chats/{chat}", s.auth2(s.handleChat))
 	session.HandleFunc("GET /sessions/{session}/chats/{chat}/picture", s.auth2(s.handleChatPicture))
+	session.HandleFunc("GET /sessions/{session}/chats/{chat}/invite_link", s.auth2(s.handleInviteLink))
 	session.HandleFunc("PATCH /sessions/{session}/chats/{chat}", s.auth2(s.handleChatRename))
 	session.HandleFunc("DELETE /sessions/{session}/chats/{chat}", s.auth2(s.handleChatLeave))
 	session.HandleFunc("POST /sessions/{session}/chats/{chat}/members", s.auth2(s.handleChatAdd))
@@ -305,6 +310,32 @@ func (m *Manager) groupInfoOf(ctx context.Context, session *Session, jid types.J
 	return info, err
 }
 
+// inviteLinkOf reads the invite link a group has, within the account's limit for groups.
+// Who may have it is WhatsApp's to say: an admin, and in some groups any member.
+func (m *Manager) inviteLinkOf(ctx context.Context, session *Session, jid types.JID) (string, error) {
+	var link string
+	err := m.limited(ctx, session, familyGroups, 0, func() (err error) {
+		link, err = m.wireOf(session).GetGroupInviteLink(ctx, jid, false)
+		return err
+	})
+	return link, err
+}
+
+// handleInviteLink is GET /sessions/{session}/chats/{chat}/invite_link: the link by
+// which whoever holds it joins the group, or asks to.
+func (s *Server) handleInviteLink(w http.ResponseWriter, r *http.Request) {
+	session, jid, ok := s.roomOf(w, r)
+	if !ok {
+		return
+	}
+	link, err := s.manager.inviteLinkOf(r.Context(), session, jid)
+	if err != nil {
+		roomFailed(w, r, jid.String(), err)
+		return
+	}
+	writeJSON(w, map[string]any{"invite_link": link})
+}
+
 // notInGroup is WhatsApp saying the account is in no such group, or that there is no such
 // channel.
 func notInGroup(err error) bool {
@@ -442,8 +473,8 @@ func roomName(w http.ResponseWriter, r *http.Request, req groupRequest) (string,
 	return name, name != ""
 }
 
-// roomOf answers the session and the group a write on {chat} names: it needs the
-// session's link, and only a group's members and name are written on WhatsApp.
+// roomOf answers the session and the group that a write on {chat} names, or a read of its
+// invite link: it needs the session's link, and the chat to be a group.
 func (s *Server) roomOf(w http.ResponseWriter, r *http.Request) (*Session, types.JID, bool) {
 	session := s.readSession(w, r, true)
 	if session == nil {
@@ -452,16 +483,18 @@ func (s *Server) roomOf(w http.ResponseWriter, r *http.Request) (*Session, types
 	jid, err := groupJID(r.PathValue("chat"))
 	if err != nil || jid.User == "" {
 		apiError(w, r, http.StatusUnprocessableEntity, "invalid",
-			r.PathValue("chat")+" is not a group: only a group's name and members are written on WhatsApp", nil)
+			r.PathValue("chat")+" is not a group: only a group's name and members are written on WhatsApp, and only its invite link read", nil)
 		return nil, types.JID{}, false
 	}
 	return session, jid.ToNonAD(), true
 }
 
-// madeChat is the answer to a chat made: its facts, and whom WhatsApp would not seat.
+// madeChat is the answer to a chat made: its facts, a group's invite link where WhatsApp
+// said it in time, and whom WhatsApp would not seat.
 type madeChat struct {
 	chatFacts
-	NotAdded []seatRefusal `json:"not_added"`
+	InviteLink string        `json:"invite_link,omitempty"`
+	NotAdded   []seatRefusal `json:"not_added"`
 }
 
 // handleChatCreate is POST /sessions/{session}/chats {kind, name, members}: a group
@@ -522,7 +555,13 @@ func (s *Server) handleChatCreate(w http.ResponseWriter, r *http.Request) {
 	if refused == nil {
 		refused = []seatRefusal{}
 	}
-	writeJSON(w, madeChat{groupFactsOf(session, address, facts), refused})
+	asking, done := context.WithTimeout(r.Context(), MADE_LINK_WAIT)
+	defer done()
+	link, err := s.manager.inviteLinkOf(asking, session, made.JID.ToNonAD())
+	if err != nil {
+		s.log.Warnf("no invite link for the group just made, %s: %v", address, err)
+	}
+	writeJSON(w, madeChat{groupFactsOf(session, address, facts), link, refused})
 }
 
 // createChannel makes a channel with nobody in it but the account, whose channel it is.
@@ -549,13 +588,13 @@ func (s *Server) createChannel(w http.ResponseWriter, r *http.Request, session *
 	made.ViewerMeta = &types.NewsletterViewerMetadata{Role: types.NewsletterRoleOwner}
 	made.ThreadMeta.Name.Text = cmp.Or(made.ThreadMeta.Name.Text, name)
 	s.manager.heard(session, &events.NewsletterJoin{NewsletterMetadata: *made})
-	writeJSON(w, madeChat{chatFacts{
+	writeJSON(w, madeChat{chatFacts: chatFacts{
 		Address:   made.ID.ToNonAD().String(),
 		Kind:      chatChannel.String(),
 		Name:      made.ThreadMeta.Name.Text,
 		Admin:     new(true),
 		Broadcast: true,
-	}, []seatRefusal{}})
+	}, NotAdded: []seatRefusal{}})
 }
 
 // handleChatRename is PATCH /sessions/{session}/chats/{chat} {name}.

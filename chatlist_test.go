@@ -24,6 +24,17 @@ func (f *fakeWire) CreateGroup(_ context.Context, req whatsmeow.ReqCreateGroup) 
 	return f.create(req)
 }
 
+func (f *fakeWire) GetGroupInviteLink(ctx context.Context, jid types.JID, reset bool) (string, error) {
+	f.count("GetGroupInviteLink")
+	if reset {
+		f.count("a link reset")
+	}
+	if f.link == nil {
+		return "", errors.New("no invite link here")
+	}
+	return f.link(ctx, jid)
+}
+
 func (f *fakeWire) SetGroupName(_ context.Context, jid types.JID, _ string) error {
 	f.count("SetGroupName")
 	return f.write("SetGroupName", jid)
@@ -293,6 +304,72 @@ func TestWhatsAppsRefusalsOfAGroupWritePassThrough(t *testing.T) {
 	resp, data = contractCall(t, server, http.MethodPatch, base+"/"+anaJID.User, "", `{"name": "Ana"}`)
 	if code, _ := refusalOf(t, data); resp.StatusCode != http.StatusUnprocessableEntity || code != "invalid" {
 		t.Errorf("a rename of a direct chat: %d %s", resp.StatusCode, data)
+	}
+}
+
+// A group is answered with its invite link when it is made, and when it is asked for:
+// the one it has, never a new one, which would end the one people hold. A link WhatsApp
+// does not say leaves the group made and answered without it, and the wait for it is
+// bounded: a consumer that gives up on the answer would make the group again.
+func TestAGroupsInviteLinkIsSaidAndNeverReset(t *testing.T) {
+	_, session, wire, server := chatServer(t, "")
+	made := types.NewJID("120363000000000080", types.GroupServer)
+	const invite = "https://chat.whatsapp.com/AbCdEf"
+	wire.create = func(req whatsmeow.ReqCreateGroup) (*types.GroupInfo, error) {
+		return &types.GroupInfo{JID: made, GroupName: types.GroupName{Name: req.Name},
+			Participants: []types.GroupParticipant{{JID: ownJID, IsAdmin: true}, {JID: anaJID}}}, nil
+	}
+	base := "/sessions/" + session.key().String() + "/chats"
+	create := func() (int, map[string]any) {
+		resp, data := contractCall(t, server, http.MethodPost, base, "", `{"name": "Ops", "members": ["`+anaJID.User+`"]}`)
+		var answer map[string]any
+		if err := json.Unmarshal(data, &answer); err != nil {
+			t.Fatalf("a group made: %d %s", resp.StatusCode, data)
+		}
+		return resp.StatusCode, answer
+	}
+
+	wire.link = func(ctx context.Context, jid types.JID) (string, error) {
+		if _, bounded := ctx.Deadline(); !bounded || jid != made {
+			t.Errorf("the link of the group made is asked of %s, bounded %v", jid, bounded)
+		}
+		return invite, nil
+	}
+	if status, answer := create(); status != http.StatusOK || answer["invite_link"] != invite || answer["address"] != made.String() {
+		t.Errorf("a group made: %d %v", status, answer)
+	}
+	wire.link = func(context.Context, types.JID) (string, error) { return "", context.DeadlineExceeded }
+	status, answer := create()
+	if _, says := answer["invite_link"]; status != http.StatusOK || says || answer["address"] != made.String() {
+		t.Errorf("a group made whose link did not come: %d %v", status, answer)
+	}
+
+	link := base + "/" + made.String() + "/invite_link"
+	for _, row := range []struct {
+		chat, code string
+		err        error
+		status     int
+	}{
+		{link, "", nil, http.StatusOK},
+		{link, "forbidden", fmt.Errorf("%w: %w", whatsmeow.ErrGroupInviteLinkUnauthorized, whatsmeow.ErrIQNotAuthorized), http.StatusForbidden},
+		{link, "unknown_chat", fmt.Errorf("%w: %w", whatsmeow.ErrNotInGroup, whatsmeow.ErrIQForbidden), http.StatusNotFound},
+		{base + "/" + anaJID.User + "/invite_link", "invalid", nil, http.StatusUnprocessableEntity},
+	} {
+		wire.link = func(context.Context, types.JID) (string, error) { return invite, row.err }
+		resp, data := contractCall(t, server, http.MethodGet, row.chat, "", "")
+		if row.code == "" {
+			var said map[string]any
+			if err := json.Unmarshal(data, &said); err != nil || resp.StatusCode != row.status || said["invite_link"] != invite {
+				t.Errorf("the link of a group: %d %s", resp.StatusCode, data)
+			}
+			continue
+		}
+		if code, _ := refusalOf(t, data); resp.StatusCode != row.status || code != row.code {
+			t.Errorf("a link refused for %v: %d %s, want %d %s", row.err, resp.StatusCode, data, row.status, row.code)
+		}
+	}
+	if n := wire.asked("a link reset"); n != 0 {
+		t.Errorf("the group's link was reset %d time(s)", n)
 	}
 }
 

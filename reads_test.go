@@ -32,10 +32,11 @@ type fakeWire struct {
 	joined func() ([]*types.GroupInfo, error)
 	create func(whatsmeow.ReqCreateGroup) (*types.GroupInfo, error)
 	seats  func(types.JID, []types.JID, whatsmeow.ParticipantChange) ([]types.GroupParticipant, error)
-	write  func(call string, group types.JID) error // a rename, a leave
-	patch  func() error                             // of the address book
-	logout func() error                             // of the device
-	down   bool                                     // no link
+	link   func(context.Context, types.JID) (string, error) // a group's, as it stands
+	write  func(call string, group types.JID) error         // a rename, a leave
+	patch  func() error                                     // of the address book
+	logout func() error                                     // of the device
+	down   bool                                             // no link
 
 	// a channel made and read, and what is at a path on the media servers
 	createChannel func(name string) (*types.NewsletterMetadata, error)
